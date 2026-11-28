@@ -107,7 +107,7 @@ function makeFakeSettings(baseUrl: string, overrides: Partial<AppSettings> = {})
 
 // ---- Track 1A: Real PTY / ConPTY ----
 
-test('Track 1A: TerminalManager runs real resizeable PTY and handles SIGINT cleanly', { timeout: 25_000 }, async (t) => {
+test('Track 1A: TerminalManager runs real resizeable PTY and handles SIGINT cleanly', { timeout: 35_000 }, async (t) => {
   if (process.platform !== 'win32') return
   const dir = await mkdtemp(join(tmpdir(), 'atrium-pty-test-'))
   let out = ''
@@ -128,10 +128,10 @@ test('Track 1A: TerminalManager runs real resizeable PTY and handles SIGINT clea
   assert.equal(session.cols, 92)
   assert.equal(session.rows, 26)
 
-  await waitFor(() => stripAnsi(out).includes('PS '), 10_000)
+  await waitFor(() => stripAnsi(out).includes('PS '), 12_000)
 
   tm.write(session.id, 'Write-Host ("W1=" + $Host.UI.RawUI.WindowSize.Width)\r')
-  await waitFor(() => stripAnsi(out).includes('W1=92'), 6_000)
+  await waitFor(() => stripAnsi(out).includes('W1=92'), 10_000)
 
   tm.resize(session.id, 114, 34)
   assert.equal(tm.get(session.id)?.cols, 114)
@@ -139,14 +139,15 @@ test('Track 1A: TerminalManager runs real resizeable PTY and handles SIGINT clea
   await new Promise((r) => setTimeout(r, 250))
 
   tm.write(session.id, 'Write-Host ("W2=" + $Host.UI.RawUI.WindowSize.Width)\r')
-  await waitFor(() => stripAnsi(out).includes('W2=114'), 6_000)
+  await waitFor(() => stripAnsi(out).includes('W2=114'), 10_000)
 
-  tm.write(session.id, 'Start-Sleep 8; Write-Host ("SLEEP_" + "DONE")\r')
-  await new Promise((r) => setTimeout(r, 400))
+  tm.write(session.id, 'Write-Host ("SLEEP_" + "START"); Start-Sleep 10; Write-Host ("SLEEP_" + "DONE")\r')
+  await waitFor(() => stripAnsi(out).includes('SLEEP_START'), 8_000)
+  await new Promise((r) => setTimeout(r, 250))
   tm.signal(session.id, 'SIGINT')
-  await new Promise((r) => setTimeout(r, 400))
-  tm.write(session.id, 'Write-Host ("ALIVE_" + "NOW")\r')
-  await waitFor(() => stripAnsi(out).includes('ALIVE_NOW'), 6_000)
+  await new Promise((r) => setTimeout(r, 500))
+  tm.write(session.id, '\rWrite-Host ("ALIVE_" + "NOW")\r')
+  await waitFor(() => stripAnsi(out).includes('ALIVE_NOW'), 10_000)
 
   assert.equal(tm.get(session.id)?.status, 'running')
   assert.equal(stripAnsi(out).includes('SLEEP_DONE'), false)

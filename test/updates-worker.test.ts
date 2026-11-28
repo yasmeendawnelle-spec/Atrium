@@ -2,8 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   buildGitHubAssetUrls,
+  compareSemver,
   extractReleaseTagFromFilename,
   handleUpdateRequest,
+  injectReleaseNotesIntoYaml,
   parseRangeHeader,
   sanitizeAssetName,
   type UpdateObjectStore,
@@ -15,6 +17,9 @@ function createMockStore(entries: Record<string, string | Uint8Array>): UpdateOb
     async getJson(key: string) {
       const val = map.get(key)
       return typeof val === 'string' ? (JSON.parse(val) as Record<string, unknown>) : null
+    },
+    async putJson(key: string, value: unknown) {
+      map.set(key, JSON.stringify(value))
     },
     async getStream(key: string) {
       const val = map.get(key)
@@ -402,4 +407,159 @@ test('GitHub Releases proxy handles healthz, manifests, versioned/historical ass
   assert.equal(multiKv.status, 206)
   assert.equal(multiKv.headers.get('x-atrium-source'), 'kv')
   assert.match(multiKv.headers.get('content-type') ?? '', /^multipart\/byteranges; boundary=/)
+})
+
+test('compareSemver and injectReleaseNotesIntoYaml handle prereleases, existing notes, and CRLF', () => {
+  assert.equal(compareSemver('1.0.2', '1.0.1'), 1)
+  assert.equal(compareSemver('v1.0.1', '1.0.0'), 1)
+  assert.equal(compareSemver('1.0.0', '0.3.7'), 1)
+  assert.equal(compareSemver('v1.0.2', '1.0.2'), 0)
+  assert.equal(compareSemver('1.0.2-beta.1', '1.0.2'), -1)
+  assert.equal(compareSemver('1.0.2-beta.2', '1.0.2-beta.10'), -1)
+
+  const baseYml = "version: 1.0.0\npath: Atrium-Setup-1.0.0.exe\n"
+  const withNotes = injectReleaseNotesIntoYaml(baseYml, 'Line 1\r\n- Bullet\r\n<!-- hidden -->\r\n')
+  assert.match(withNotes, /releaseNotes: \|\n  Line 1\n  - Bullet\n/)
+  assert.doesNotMatch(withNotes, /hidden/)
+
+  const alreadyHasNotes = "version: 1.0.0\nreleaseNotes: existing\n"
+  assert.equal(injectReleaseNotesIntoYaml(alreadyHasNotes, 'New body'), alreadyHasNotes)
+})
+
+test('Worker resolves highest SemVer release per platform, skips drafts/prereleases, injects releaseNotes, caches API, and never downgrades to stale KV', async () => {
+  const staleWinYml = 'version: 0.3.4\npath: Atrium-Setup-0.3.4.exe\n'
+  const yml100 = "version: 1.0.0\npath: Atrium-Setup-1.0.0.exe\nreleaseDate: '2026-11-28T11:42:46.000Z'\n"
+  const linux101 = "version: 1.0.1\npath: Atrium-1.0.1-linux-x86_64.AppImage\nreleaseDate: '2026-11-28T12:36:51.468Z'\n"
+
+  const store = createMockStore({
+    'index:win': JSON.stringify({ latest: '0.3.4', updatedAt: '2026-11-23T14:42:10.701Z' }),
+    'meta:win:latest.yml': JSON.stringify({
+      kind: 'inline',
+      contentType: 'text/yaml; charset=utf-8',
+      size: Buffer.byteLength(staleWinYml),
+    }),
+    'blob:win:latest.yml': staleWinYml,
+  })
+
+  let apiCalls = 0
+  const mockFetch = async (url: string, init?: RequestInit) => {
+    const method = (init?.method ?? 'GET').toUpperCase()
+    if (url === 'https://api.github.com/repos/yasmeendawnelle-spec/Atrium/releases?per_page=25') {
+      apiCalls += 1
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: 'v1.0.3',
+            draft: true,
+            prerelease: false,
+            published_at: '2026-11-29T00:00:00Z',
+            body: 'Draft should be ignored',
+            assets: [{ name: 'latest.yml', browser_download_url: 'https://example.invalid/draft/latest.yml' }],
+          },
+          {
+            tag_name: 'v2.0.0-beta.1',
+            draft: false,
+            prerelease: true,
+            published_at: '2026-11-29T00:00:00Z',
+            body: 'Prerelease should be ignored',
+            assets: [{ name: 'latest.yml', browser_download_url: 'https://example.invalid/beta/latest.yml' }],
+          },
+          {
+            // Simulate v1.0.1 where Windows CI failed (no latest.yml), while Linux succeeded
+            tag_name: 'v1.0.1',
+            draft: false,
+            prerelease: false,
+            published_at: '2026-11-28T12:35:03Z',
+            body: 'Atrium v1.0.1\n- Silent upgrade',
+            assets: [
+              {
+                name: 'latest-linux.yml',
+                browser_download_url: 'https://github.com/yasmeendawnelle-spec/Atrium/releases/download/v1.0.1/latest-linux.yml',
+              },
+            ],
+          },
+          {
+            tag_name: 'v1.0.0',
+            draft: false,
+            prerelease: false,
+            published_at: '2026-11-28T11:39:59Z',
+            body: 'Atrium v1.0.0\n- Initial milestone',
+            assets: [
+              {
+                name: 'latest.yml',
+                browser_download_url: 'https://github.com/yasmeendawnelle-spec/Atrium/releases/download/v1.0.0/latest.yml',
+              },
+              {
+                name: 'latest-linux.yml',
+                browser_download_url: 'https://github.com/yasmeendawnelle-spec/Atrium/releases/download/v1.0.0/latest-linux.yml',
+              },
+            ],
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+
+    if (url === 'https://github.com/yasmeendawnelle-spec/Atrium/releases/download/v1.0.0/latest.yml') {
+      return new Response(method === 'HEAD' ? null : yml100, {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(Buffer.byteLength(yml100)) },
+      })
+    }
+
+    if (url === 'https://github.com/yasmeendawnelle-spec/Atrium/releases/download/v1.0.1/latest-linux.yml') {
+      return new Response(method === 'HEAD' ? null : linux101, {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(Buffer.byteLength(linux101)) },
+      })
+    }
+
+    return new Response('Not Found', { status: 404 })
+  }
+
+  const opts = { githubRepo: 'yasmeendawnelle-spec/Atrium', fetchImpl: mockFetch }
+
+  // 1. Windows resolves to v1.0.0 (highest published release with latest.yml), NEVER stale 0.3.4 KV!
+  const winRes = await handleUpdateRequest(new Request('https://updates.rpulse.top/latest/latest.yml'), store, opts)
+  assert.equal(winRes.status, 200)
+  assert.equal(winRes.headers.get('x-atrium-source'), 'github-releases')
+  assert.equal(winRes.headers.get('x-atrium-release-tag'), 'v1.0.0')
+  const winText = await winRes.text()
+  assert.match(winText, /version: 1\.0\.0/)
+  assert.match(winText, /releaseNotes: \|\n  Atrium v1\.0\.0\n  - Initial milestone/)
+  assert.equal(winRes.headers.get('content-length'), String(Buffer.byteLength(winText)))
+
+  // 2. Linux resolves to v1.0.1, cached releases avoid hitting GitHub API again
+  const linuxRes = await handleUpdateRequest(
+    new Request('https://updates.rpulse.top/latest/latest-linux.yml'),
+    store,
+    opts,
+  )
+  assert.equal(linuxRes.status, 200)
+  assert.equal(linuxRes.headers.get('x-atrium-release-tag'), 'v1.0.1')
+  const linuxText = await linuxRes.text()
+  assert.match(linuxText, /version: 1\.0\.1/)
+  assert.match(linuxText, /Atrium v1\.0\.1/)
+  assert.equal(apiCalls, 1)
+
+  // 3. macOS returns 404 when no release has latest-mac.yml (does NOT fall back to KV)
+  const macRes = await handleUpdateRequest(
+    new Request('https://updates.rpulse.top/latest/latest-mac.yml'),
+    store,
+    opts,
+  )
+  assert.equal(macRes.status, 404)
+
+  // 4. /healthz reports per-platform latest versions accurately
+  const healthRes = await handleUpdateRequest(new Request('https://updates.rpulse.top/healthz'), store, opts)
+  assert.equal(healthRes.status, 200)
+  const healthJson = (await healthRes.json()) as {
+    source: string
+    latest: string
+    platforms: { win: string | null; linux: string | null; mac: string | null }
+  }
+  assert.equal(healthJson.source, 'github-releases')
+  assert.equal(healthJson.latest, '1.0.0')
+  assert.deepEqual(healthJson.platforms, { win: '1.0.0', linux: '1.0.1', mac: null })
+  assert.equal(apiCalls, 1)
 })

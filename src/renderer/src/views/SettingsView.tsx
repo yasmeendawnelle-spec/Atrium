@@ -2114,7 +2114,7 @@ function UpdatesCard() {
               </button>
             </>
           )}
-          {!available && (
+          {!downloading && (
             <button type="button" className="btn btn-small" disabled={checking || downloading} onClick={() => void onCheck()}>
               <RefreshCw size={14} className={checking ? 'spin' : undefined} />
               {checking ? t('updates.checking') : t('updates.check')}
@@ -2155,10 +2155,6 @@ function UpdatesCard() {
             <strong>{t('updates.availableTitle', { version: updateState.version ?? '' })}</strong>
             <p className="small muted update-notes-pre">{updateState.releaseNotes}</p>
           </div>
-          <button type="button" className="btn btn-small" disabled={checking} onClick={() => void onCheck()}>
-            <RefreshCw size={13} className={checking ? 'spin' : undefined} />
-            {t('updates.check')}
-          </button>
         </div>
       )}
 

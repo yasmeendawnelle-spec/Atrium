@@ -171,6 +171,55 @@ export interface AutoUpdaterLike {
   quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void
 }
 
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/i
+
+function parseSemverParts(raw?: string) {
+  if (typeof raw !== 'string') return null
+  const match = SEMVER_RE.exec(raw.trim())
+  if (!match) return null
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    pre: match[4] ? match[4].split('.') : [],
+  }
+}
+
+export function compareVersions(a?: string, b?: string): number {
+  const pa = parseSemverParts(a)
+  const pb = parseSemverParts(b)
+  if (!pa && !pb) return 0
+  if (!pa) return -1
+  if (!pb) return 1
+
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1
+
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0
+  if (pa.pre.length === 0) return 1
+  if (pb.pre.length === 0) return -1
+
+  const len = Math.max(pa.pre.length, pb.pre.length)
+  for (let i = 0; i < len; i += 1) {
+    const ia = pa.pre[i]
+    const ib = pb.pre[i]
+    if (ia === undefined) return -1
+    if (ib === undefined) return 1
+    const na = /^\d+$/.test(ia)
+    const nb = /^\d+$/.test(ib)
+    if (na && nb) {
+      const diff = Number(ia) - Number(ib)
+      if (diff !== 0) return diff > 0 ? 1 : -1
+    } else if (na !== nb) {
+      return na ? -1 : 1
+    } else if (ia !== ib) {
+      return ia > ib ? 1 : -1
+    }
+  }
+  return 0
+}
+
 export interface UpdaterControllerOptions {
   updater: AutoUpdaterLike
   currentVersion: string
@@ -190,6 +239,7 @@ export class AppUpdaterController {
   private readonly beforeInstall?: () => Promise<void> | void
 
   private state: UpdateState
+  private lastDownloadedState?: UpdateState
   private appliedFeedUrl?: string
   private skippedUpdateVersion?: string
   private installing = false
@@ -219,12 +269,22 @@ export class AppUpdaterController {
 
     this.handlers = {
       'checking-for-update': () => {
-        if (this.state.status === 'downloaded') return
+        if (this.state.status === 'downloaded' && this.backgroundCheck) return
         this.setState({ status: 'checking', source: this.checkSource, error: undefined, checkedAt: Date.now() })
       },
       'update-available': (info: { version?: string; releaseNotes?: unknown; releaseDate?: unknown; files?: unknown } | undefined) => {
         const version = info?.version
-        if (this.state.status === 'downloaded' && this.state.version === version) return
+        if (
+          version &&
+          this.lastDownloadedState?.version &&
+          compareVersions(version, this.lastDownloadedState.version) <= 0
+        ) {
+          if (this.state.status !== 'downloaded') {
+            this.setState({ ...this.lastDownloadedState, source: this.checkSource, error: undefined })
+          }
+          return
+        }
+        this.lastDownloadedState = undefined
         if (this.backgroundCheck && version && version === this.skippedUpdateVersion) {
           this.updater.autoDownload = false
         }
@@ -240,6 +300,10 @@ export class AppUpdaterController {
         })
       },
       'update-not-available': (info: { version?: string } | undefined) => {
+        if (this.lastDownloadedState) {
+          this.setState({ ...this.lastDownloadedState, checkedAt: Date.now() })
+          return
+        }
         if (this.state.status === 'downloaded') return
         this.setState({
           status: 'not-available',
@@ -254,12 +318,12 @@ export class AppUpdaterController {
         })
       },
       'download-progress': (info: { percent?: number } | undefined) => {
-        if (this.state.status === 'downloaded') return
+        if (this.state.status === 'downloaded' && this.lastDownloadedState) return
         const pct = typeof info?.percent === 'number' && Number.isFinite(info.percent) ? Math.max(0, Math.min(100, Math.round(info.percent))) : 0
         this.setState({ status: 'downloading', percent: pct, error: undefined })
       },
       'update-downloaded': (info: { version?: string; releaseNotes?: unknown; releaseDate?: unknown; files?: unknown } | undefined) => {
-        this.setState({
+        const next = this.setState({
           status: 'downloaded',
           version: info?.version ?? this.state.version,
           percent: 100,
@@ -268,6 +332,7 @@ export class AppUpdaterController {
           downloadSize: extractDownloadSize(info) ?? this.state.downloadSize,
           error: undefined,
         })
+        this.lastDownloadedState = { ...next }
       },
       error: (err: unknown) => {
         this.handleUpdaterError(err)
@@ -296,7 +361,13 @@ export class AppUpdaterController {
   }
 
   private handleUpdaterError(err: unknown): void {
-    // Never clobber an already downloaded update during background checks.
+    // Never clobber an already downloaded update if a newer check fails.
+    if (this.lastDownloadedState) {
+      if (this.state.status !== 'downloaded') {
+        this.setState({ ...this.lastDownloadedState })
+      }
+      return
+    }
     if (this.state.status === 'downloaded') return
     if (this.backgroundCheck) {
       this.setState({ status: 'idle', error: undefined })

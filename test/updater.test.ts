@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   AppUpdaterController,
+  compareVersions,
   formatReleaseNotes,
   isPlaceholderFeedUrl,
   normalizeFeedUrl,
@@ -15,6 +16,7 @@ import {
   resolveUpdateConfig,
   type AutoUpdaterLike,
 } from '../src/main/updater.ts'
+import { mergeMacManifests } from '../scripts/merge-mac-manifest.mjs'
 import type { UpdateState } from '../src/shared/types.ts'
 
 class MockAutoUpdater extends EventEmitter implements AutoUpdaterLike {
@@ -316,4 +318,107 @@ test('Windows NSIS installer config enforces silent --updated upgrades and skips
 
   const builderYml = readFileSync(ymlPath, 'utf8')
   assert.match(builderYml, /include:\s*build\/installer\.nsh/)
+})
+
+test('AppUpdaterController allows strictly newer release to supersede already-downloaded version while preserving equal/empty checks', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'atrium-updater-supersede-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, 'settings.json'), JSON.stringify({ updateUrl: 'https://updates.rpulse.top/latest', autoUpdate: false }))
+
+  let mode: '1.0.1' | 'same' | 'none' | '1.0.2' = '1.0.1'
+  const mock = new MockAutoUpdater()
+  mock.onCheck = () => {
+    mock.emit('checking-for-update')
+    if (mode === '1.0.1' || mode === 'same') {
+      mock.emit('update-available', { version: '1.0.1', releaseNotes: 'v1.0.1 notes' })
+    } else if (mode === 'none') {
+      mock.emit('update-not-available', { version: '1.0.0' })
+    } else if (mode === '1.0.2') {
+      mock.emit('update-available', { version: '1.0.2', releaseNotes: 'v1.0.2 notes' })
+    }
+  }
+  let downloadTarget = '1.0.1'
+  mock.onDownload = () => {
+    mock.emit('download-progress', { percent: 50 })
+    mock.emit('update-downloaded', { version: downloadTarget, releaseNotes: `v${downloadTarget} notes` })
+  }
+
+  const ctrl = new AppUpdaterController({
+    updater: mock,
+    currentVersion: '1.0.0',
+    userDataDir: dir,
+  })
+  t.after(() => ctrl.dispose())
+
+  assert.equal(compareVersions('1.0.2', '1.0.1'), 1)
+  assert.equal(compareVersions('1.0.1', '1.0.1'), 0)
+
+  await ctrl.checkForUpdates()
+  await ctrl.downloadUpdate()
+  assert.equal(ctrl.getState().status, 'downloaded')
+  assert.equal(ctrl.getState().version, '1.0.1')
+
+  // Checking again and receiving the same downloaded version (1.0.1) or update-not-available preserves 'downloaded' (1.0.1)
+  mode = 'same'
+  await ctrl.checkForUpdates()
+  assert.equal(ctrl.getState().status, 'downloaded')
+  assert.equal(ctrl.getState().version, '1.0.1')
+
+  mode = 'none'
+  await ctrl.checkForUpdates()
+  assert.equal(ctrl.getState().status, 'downloaded')
+  assert.equal(ctrl.getState().version, '1.0.1')
+
+  // Checking again and discovering strictly newer 1.0.2 supersedes 1.0.1 so user can update directly to 1.0.2
+  mode = '1.0.2'
+  downloadTarget = '1.0.2'
+  const availableNext = await ctrl.checkForUpdates()
+  assert.equal(availableNext.status, 'available')
+  assert.equal(availableNext.version, '1.0.2')
+  assert.equal(availableNext.releaseNotes, 'v1.0.2 notes')
+
+  const downloadedNext = await ctrl.downloadUpdate()
+  assert.equal(mock.downloadCalls, 2)
+  assert.equal(downloadedNext.status, 'downloaded')
+  assert.equal(downloadedNext.version, '1.0.2')
+})
+
+test('mergeMacManifests combines arm64 and x64 latest-mac.yml manifests cleanly', () => {
+  const arm64 = [
+    'version: 1.0.2',
+    'files:',
+    '  - url: Atrium-1.0.2-mac-arm64.zip',
+    '    sha512: sha-arm64-zip',
+    '    size: 180000000',
+    '  - url: Atrium-1.0.2-mac-arm64.dmg',
+    '    sha512: sha-arm64-dmg',
+    '    size: 188000000',
+    'path: Atrium-1.0.2-mac-arm64.zip',
+    'sha512: sha-arm64-zip',
+    "releaseDate: '2026-11-28T16:10:00.000Z'",
+    '',
+  ].join('\n')
+
+  const x64 = [
+    'version: 1.0.2',
+    'files:',
+    '  - url: Atrium-1.0.2-mac-x64.zip',
+    '    sha512: sha-x64-zip',
+    '    size: 184000000',
+    '  - url: Atrium-1.0.2-mac-x64.dmg',
+    '    sha512: sha-x64-dmg',
+    '    size: 192000000',
+    'path: Atrium-1.0.2-mac-x64.zip',
+    'sha512: sha-x64-zip',
+    "releaseDate: '2026-11-28T16:15:00.000Z'",
+    '',
+  ].join('\n')
+
+  const merged = mergeMacManifests([arm64, x64])
+  assert.match(merged, /^version: 1\.0\.2$/m)
+  assert.match(merged, /url: Atrium-1\.0\.2-mac-arm64\.zip/)
+  assert.match(merged, /url: Atrium-1\.0\.2-mac-arm64\.dmg/)
+  assert.match(merged, /url: Atrium-1\.0\.2-mac-x64\.zip/)
+  assert.match(merged, /url: Atrium-1\.0\.2-mac-x64\.dmg/)
+  assert.match(merged, /releaseDate: '2026-11-28T16:15:00\.000Z'/)
 })
