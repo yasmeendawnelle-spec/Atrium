@@ -28,6 +28,7 @@ jobs:
       - name: Ensure draft GitHub Release exists
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
@@ -89,14 +90,16 @@ jobs:
 
       - name: Attach macOS installers to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
-          files: |
-            dist/Atrium-*-mac-*.dmg
-            dist/Atrium-*-mac-*.zip
-            dist/Atrium-*-mac-*.blockmap
-            dist/latest-mac.yml
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+        run: |
+          shopt -s nullglob
+          FILES=(dist/Atrium-*-mac-*.dmg dist/Atrium-*-mac-*.zip dist/Atrium-*-mac-*.blockmap dist/latest-mac.yml)
+          test "${#FILES[@]}" -gt 0
+          gh release upload "$TAG" "${FILES[@]}" --clobber
 
   build-linux:
     name: Build Desktop (Linux x64)
@@ -139,13 +142,16 @@ jobs:
 
       - name: Attach Linux installers to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
-          files: |
-            dist/Atrium-*-linux-*.AppImage
-            dist/Atrium-*-linux-*.deb
-            dist/latest-linux.yml
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+        run: |
+          shopt -s nullglob
+          FILES=(dist/Atrium-*-linux-*.AppImage dist/Atrium-*-linux-*.deb dist/latest-linux.yml)
+          test "${#FILES[@]}" -gt 0
+          gh release upload "$TAG" "${FILES[@]}" --clobber
 
   build-win:
     name: Build Desktop (Windows x64)
@@ -188,23 +194,27 @@ jobs:
 
       - name: Attach Windows installer to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
-          files: |
-            dist/Atrium-Setup-*.exe
-            dist/Atrium-Setup-*.exe.blockmap
-            dist/latest.yml
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+        run: |
+          shopt -s nullglob
+          FILES=(dist/Atrium-Setup-*.exe dist/Atrium-Setup-*.exe.blockmap dist/latest.yml)
+          test "${#FILES[@]}" -gt 0
+          gh release upload "$TAG" "${FILES[@]}" --clobber
 
   publish-release:
     name: Publish GitHub Release
     needs: [build-mac, build-linux, build-win]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
     runs-on: ubuntu-latest
     steps:
       - name: Mark release published and latest
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
         run: |
           gh release edit "$TAG" --draft=false --latest
