@@ -141,13 +141,17 @@ test('Track 1A: TerminalManager runs real resizeable PTY and handles SIGINT clea
   tm.write(session.id, 'Write-Host ("W2=" + $Host.UI.RawUI.WindowSize.Width)\r')
   await waitFor(() => stripAnsi(out).includes('W2=114'), 10_000)
 
-  tm.write(session.id, 'Write-Host ("SLEEP_" + "START"); Start-Sleep 10; Write-Host ("SLEEP_" + "DONE")\r')
-  await waitFor(() => stripAnsi(out).includes('SLEEP_START'), 8_000)
-  await new Promise((r) => setTimeout(r, 250))
+  const markerBeforeSigint = out.length
+  const nodeCmd =
+    'node -e "process.on(\'SIGINT\',()=>{console.log(\'CAUGHT_\'+\'SIG\');process.exit(0)});console.log(\'SLEEP_\'+\'READY\');setTimeout(()=>console.log(\'SLEEP_\'+\'DONE\'),15000)"'
+  tm.write(session.id, `${nodeCmd}\r`)
+  await waitFor(() => stripAnsi(out.slice(markerBeforeSigint)).includes('SLEEP_READY'), 10_000)
+  await new Promise((r) => setTimeout(r, 200))
   tm.signal(session.id, 'SIGINT')
-  await new Promise((r) => setTimeout(r, 500))
-  tm.write(session.id, '\rWrite-Host ("ALIVE_" + "NOW")\r')
-  await waitFor(() => stripAnsi(out).includes('ALIVE_NOW'), 10_000)
+  await waitFor(() => stripAnsi(out.slice(markerBeforeSigint)).includes('CAUGHT_SIG'), 10_000)
+  await new Promise((r) => setTimeout(r, 250))
+  tm.write(session.id, 'Write-Host ("ALIVE_" + "NOW")\r')
+  await waitFor(() => stripAnsi(out.slice(markerBeforeSigint)).includes('ALIVE_NOW'), 10_000)
 
   assert.equal(tm.get(session.id)?.status, 'running')
   assert.equal(stripAnsi(out).includes('SLEEP_DONE'), false)
