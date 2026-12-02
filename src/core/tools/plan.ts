@@ -6,6 +6,7 @@ import {
   MAX_PLAN_STEPS,
   normalizePlanStatus,
   parsePlanInput,
+  shouldCarryOverPlanToNextTurn,
   UPDATE_PLAN_TOOL_NAME,
 } from '../../shared/plan.ts'
 import type { ToolDef } from '../providers/types.ts'
@@ -17,6 +18,7 @@ export {
   MAX_PLAN_STEPS,
   normalizePlanStatus,
   parsePlanInput,
+  shouldCarryOverPlanToNextTurn,
   UPDATE_PLAN_TOOL_NAME,
 }
 

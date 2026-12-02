@@ -1,5 +1,5 @@
 import { useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import { Archive, ArchiveRestore, ArrowDown, ArrowDownAZ, ArrowUp, BrainCircuit, ChevronRight, ChevronsDownUp, ChevronsUpDown, Clock, Command, Copy, Download, FolderInput, FolderOpen, FolderPlus, GitBranch, GitFork, MessageSquare, MoreHorizontal, Network, PanelLeftClose, Pencil, Pin, PinOff, Plug, Plus, RotateCw, Search, Settings, ShieldCheck, Sparkles, Store, Trash2, UserCircle2, X } from 'lucide-react'
+import { AppWindow, Archive, ArchiveRestore, ArrowDown, ArrowDownAZ, ArrowUp, BrainCircuit, ChevronRight, ChevronsDownUp, ChevronsUpDown, Clock, Command, Copy, Download, FolderInput, FolderOpen, FolderPlus, GitBranch, GitFork, MessageSquare, MoreHorizontal, Network, PanelLeftClose, Pencil, Pin, PinOff, Plug, Plus, RotateCw, Search, Settings, ShieldCheck, Sparkles, Store, Trash2, UserCircle2, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { isEmptyChatStub, type ConversationMeta } from '@shared/types.ts'
 import { deleteChat, forkChat, newChat, openChat, stopChat } from '../lib/chats.ts'
@@ -101,6 +101,7 @@ export function Sidebar({
   const connected = useStore((s) => Object.values(s.statuses).filter((st) => st?.state === 'connected').length)
   const enabledAutos = useStore((s) => s.automations.filter((a) => a.enabled).length)
   const memoryAndKbCount = useStore((s) => s.memories.length + (s.knowledge?.sourceCount ?? 0))
+  const pinnedAppsCount = useStore((s) => s.pinnedApps.length)
   const platformSessions = useStore((s) => s.platformSessions)
   const platformRunningCount = platformSessions.reduce((sum, x) => sum + (x.runningCount ?? 0), 0)
   const providers = useStore((s) => s.providers)
@@ -263,11 +264,13 @@ export function Sidebar({
         ? t('nav.marketplace')
         : view === 'automations'
           ? t('nav.automations')
-          : fleetOpen
-            ? ft('fleet.navLabel')
-            : policyOpen
-              ? ft('policy.navLabel')
-              : null
+          : view === 'apps'
+            ? ft('apps.navLabel')
+            : fleetOpen
+              ? ft('fleet.navLabel')
+              : policyOpen
+                ? ft('policy.navLabel')
+                : null
 
   const toggleMore = () => {
     setMoreOpen((prev) => {
@@ -644,6 +647,16 @@ export function Sidebar({
                   {v === 'knowledge' && memoryAndKbCount > 0 && <span className="side-count">{memoryAndKbCount}</span>}
                 </button>
               ))}
+              <button
+                type="button"
+                data-view="apps"
+                className={`side-item side-more-item${view === 'apps' ? ' active' : ''}`}
+                onClick={() => navigate({ view: 'apps', chatId: null })}
+              >
+                <AppWindow size={15} strokeWidth={1.75} />
+                <span>{ft('apps.navLabel')}</span>
+                {pinnedAppsCount > 0 && <span className="side-count">{pinnedAppsCount}</span>}
+              </button>
               <button
                 type="button"
                 className={`side-item side-more-item${fleetOpen ? ' active' : ''}`}

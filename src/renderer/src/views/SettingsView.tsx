@@ -36,7 +36,12 @@ import {
 import { useTranslation } from 'react-i18next'
 import { defaultBrowserModeForLocale } from '@shared/browserUrl.ts'
 import { groupModelsByVendor } from '@shared/relaypulse.ts'
-import { CONTEXT_WINDOW_PRESETS, normalizeContextWindowTokens, REASONING_EFFORT_LEVELS } from '@shared/types.ts'
+import {
+  CONTEXT_WINDOW_PRESETS,
+  normalizeContextWindowTokens,
+  normalizeMaxAgentRounds,
+  REASONING_EFFORT_LEVELS,
+} from '@shared/types.ts'
 import type {
   AppSettings,
   CodeThemeDark,
@@ -76,6 +81,7 @@ import { UltracodeToggle } from '../components/Ultracode.tsx'
 import { OrchestratorToggle } from '../components/Orchestrator.tsx'
 import { AccountStatusCard } from '../components/AccountPanel.tsx'
 import { ModelCatalogDialog } from '../components/ModelCatalogDialog.tsx'
+import { MaxRoundsControl } from '../components/MaxRoundsControl.tsx'
 import { ProviderForm } from '../components/ProviderForm.tsx'
 import { StudioSelect } from '../components/StudioSelect.tsx'
 import { useFeatureText } from '../locales/features.ts'
@@ -240,8 +246,8 @@ function extractSafeSettingsPatch(raw: unknown): Partial<AppSettings> | null {
     out.workScene = src.workScene
     count++
   }
-  if (typeof src.maxAgentRounds === 'number' && Number.isFinite(src.maxAgentRounds)) {
-    out.maxAgentRounds = Math.max(10, Math.min(100, Math.floor(src.maxAgentRounds)))
+  if (typeof src.maxAgentRounds === 'number' && Number.isFinite(src.maxAgentRounds) && src.maxAgentRounds >= 0) {
+    out.maxAgentRounds = normalizeMaxAgentRounds(src.maxAgentRounds)
     count++
   }
   if (typeof src.autoExtractMemory === 'boolean') {
@@ -688,9 +694,9 @@ function ModelsSection() {
                     <span className="row-title">{formatProviderName(p, t)}</span>
                     <span className="model-pill">{p.model}</span>
                     {(p.models?.length ?? 0) > 1 && (
-                      <span className="chip">{p.models!.length} 个模型</span>
+                      <span className="chip">{t('settings.modelCount', { count: p.models!.length })}</span>
                     )}
-                    {p.managedBy === 'relaypulse' && <span className="chip">官方账号</span>}
+                    {p.managedBy === 'relaypulse' && <span className="chip">{t('settings.officialAccountBadge')}</span>}
                     {isCurrent && <span className="chip chip-done">{t('settings.inUse')}</span>}
                   </div>
                 </button>
@@ -737,7 +743,7 @@ function ModelsSection() {
                       onClick={() => setCatalogProvider(p)}
                     >
                       <RefreshCw size={12} />
-                      <span>拉取模型</span>
+                      <span>{t('settings.fetchModels')}</span>
                     </button>
                   </div>
                   {(p.models?.length ?? 0) > 0 && (() => {
@@ -812,7 +818,7 @@ function ModelsSection() {
 
       {catalogProvider && (
         <ModelCatalogDialog
-          title={`${formatProviderName(catalogProvider, t)} · 拉取并选择模型`}
+          title={t('settings.catalogDialogTitle', { name: formatProviderName(catalogProvider, t) })}
           target={catalogProvider.id}
           initialSelected={catalogProvider.models ?? [catalogProvider.model]}
           initialDefault={catalogProvider.model}
@@ -820,7 +826,7 @@ function ModelsSection() {
             await call('providers.setModels', catalogProvider.id, models, defaultModel)
             const [list, next] = await Promise.all([call('providers.list'), call('settings.get')])
             setState({ providers: list, settings: next })
-            toast(`已保存 ${formatProviderName(catalogProvider, t)} 的 ${models.length} 个模型`)
+            toast(t('settings.catalogSavedToast', { name: formatProviderName(catalogProvider, t), count: models.length }))
           }}
           onClose={() => setCatalogProvider(null)}
         />
@@ -1041,10 +1047,13 @@ function CodeSection() {
           <label className="switch">
             <input
               type="checkbox"
-              checked={settings.desktopControlEnabled === true || settings.computerUseMode === 'desktop'}
-              disabled={settings.computerUseEnabled === false}
+              checked={
+                settings.computerUseEnabled !== false &&
+                (settings.desktopControlEnabled === true || settings.computerUseMode === 'desktop')
+              }
               onChange={(e) =>
                 void updateSetting({
+                  ...(e.target.checked ? { computerUseEnabled: true } : {}),
                   desktopControlEnabled: e.target.checked,
                   computerUseMode: e.target.checked ? 'desktop' : 'browser',
                 })
@@ -1055,22 +1064,27 @@ function CodeSection() {
           </label>
         </div>
 
-        <div className="setting-row">
-          <div className="setting-row-meta">
-            <strong>{t('settings.maxAgentRounds')}</strong>
-            <span>{t('settings.maxAgentRoundsHint')}</span>
+        <div className="setting-row setting-row-stack">
+          <div className="setting-row-meta rounds-meta-head">
+            <div>
+              <strong>{t('settings.maxAgentRounds')}</strong>
+              <span>{t('settings.maxAgentRoundsHint')}</span>
+            </div>
+            <span className="rounds-current-badge">
+              {t('settings.maxAgentRoundsCurrent', {
+                value:
+                  normalizeMaxAgentRounds(settings.maxAgentRounds) === 0
+                    ? t('settings.maxAgentRoundsUnlimited')
+                    : t('settings.maxAgentRoundsOption', {
+                        count: normalizeMaxAgentRounds(settings.maxAgentRounds),
+                      }),
+              })}
+            </span>
           </div>
-          <StudioSelect
-            className="settings-select"
-            ariaLabel={t('settings.maxAgentRounds')}
-            value={settings.maxAgentRounds ?? 40}
-            options={[
-              { value: 25, label: t('settings.maxAgentRoundsOption', { count: 25 }) },
-              { value: 40, label: t('settings.maxAgentRoundsOption', { count: 40 }) },
-              { value: 60, label: t('settings.maxAgentRoundsOption', { count: 60 }) },
-              { value: 100, label: t('settings.maxAgentRoundsOption', { count: 100 }) },
-            ]}
-            onChange={(val) => void updateSetting({ maxAgentRounds: Number(val) })}
+          <MaxRoundsControl
+            variant="full"
+            value={settings.maxAgentRounds}
+            onChange={(val) => updateSetting({ maxAgentRounds: val })}
           />
         </div>
 
@@ -1681,7 +1695,7 @@ function ImportExportSection() {
         orchestratorMaxHandoffs: settings.orchestratorMaxHandoffs ?? 3,
         orchestratorSubagentsUseExecutor: settings.orchestratorSubagentsUseExecutor !== false,
         workScene: settings.workScene ?? 'code',
-        maxAgentRounds: settings.maxAgentRounds ?? 40,
+        maxAgentRounds: normalizeMaxAgentRounds(settings.maxAgentRounds),
         autoExtractMemory: settings.autoExtractMemory !== false,
         enablePluginHooks: Boolean(settings.enablePluginHooks),
       },
@@ -1975,7 +1989,7 @@ function SystemSection() {
             ariaLabel={t('voice.languageLabel')}
             value={settings.voiceLanguage ?? 'auto'}
             options={[
-              { value: 'auto', label: t('settings.system') },
+              { value: 'auto', label: t('settings.languageSystem') },
               { value: 'zh-CN', label: '中文', hint: 'zh-CN' },
               { value: 'en-US', label: 'English', hint: 'en-US' },
             ]}

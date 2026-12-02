@@ -1,5 +1,5 @@
 // Shared Dual-Model Orchestrator types helpers, fast-executor scoring, and display utilities.
-import type { AppSettings, ProviderConfig, ReasoningEffort } from './types.ts'
+import type { AppSettings, ConversationMeta, Message, ProviderConfig, ReasoningEffort } from './types.ts'
 
 export const ORCHESTRATOR_DEFAULT_MAX_HANDOFFS = 3
 export const ORCHESTRATOR_MIN_HANDOFFS = 1
@@ -179,4 +179,75 @@ export function shortModelLabel(model: string): string {
   const clean = model.trim()
   const slash = clean.lastIndexOf('/')
   return slash >= 0 && slash < clean.length - 1 ? clean.slice(slash + 1) : clean
+}
+
+export interface ResolvedConversationTarget {
+  provider: ProviderConfig
+  model: string
+  source: 'conversation' | 'history' | 'global'
+}
+
+function providerListsModel(provider: ProviderConfig, modelId: string): boolean {
+  const clean = modelId.trim()
+  if (!clean) return false
+  if (provider.model.trim() === clean) return true
+  return Boolean(provider.models?.some((m) => m.trim() === clean))
+}
+
+/**
+ * Resolves the effective primary `(provider, model)` for a conversation, preferring the
+ * conversation's own persisted selection, then legacy non-executor assistant history, then
+ * global active provider defaults.
+ */
+export function resolveConversationTarget(
+  providers: readonly ProviderConfig[],
+  activeProviderId: string | undefined,
+  conversation?: (Pick<ConversationMeta, 'providerId' | 'model'> & { messages?: readonly Message[] }) | null,
+): ResolvedConversationTarget | null {
+  const globalProvider = (activeProviderId ? providers.find((p) => p.id === activeProviderId) : undefined) ?? providers[0]
+  if (!globalProvider) return null
+
+  const orderedProviders = [globalProvider, ...providers.filter((p) => p.id !== globalProvider.id)]
+
+  if (conversation) {
+    const convProvider = conversation.providerId ? providers.find((p) => p.id === conversation.providerId) : undefined
+    const convModel = conversation.model?.trim() || ''
+
+    if (convProvider && convModel) {
+      return { provider: convProvider, model: convModel, source: 'conversation' }
+    }
+    if (convModel) {
+      const matched = orderedProviders.find((p) => providerListsModel(p, convModel))
+      if (matched) {
+        return { provider: matched, model: convModel, source: 'conversation' }
+      }
+    }
+
+    const msgs = conversation.messages
+    if (msgs && msgs.length > 0) {
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i]
+        if (!m || m.role !== 'assistant' || m.orchestratorPhase === 'execute') continue
+        const histModel = m.model?.trim() || ''
+        if (!histModel) continue
+        const histProv = m.providerId ? providers.find((p) => p.id === m.providerId) : undefined
+        if (histProv) {
+          return { provider: histProv, model: histModel, source: 'history' }
+        }
+        if (convProvider) {
+          return { provider: convProvider, model: histModel, source: 'history' }
+        }
+        const matched = orderedProviders.find((p) => providerListsModel(p, histModel))
+        if (matched) {
+          return { provider: matched, model: histModel, source: 'history' }
+        }
+      }
+    }
+
+    if (convProvider) {
+      return { provider: convProvider, model: convProvider.model, source: 'conversation' }
+    }
+  }
+
+  return { provider: globalProvider, model: globalProvider.model, source: 'global' }
 }

@@ -805,8 +805,22 @@ export class RelayPulseAccountManager {
       }
     }
 
+    // Preserve the user's selected model during non-destructive refreshes (unless an explicit
+    // key-group switch replaced models, or the old model belonged to the fetched category and was
+    // retired/cleaned up as stale).
+    const existingModel = existing?.model?.trim() || ''
+    const existingCat = existingModel ? classifyModelSubscriptionCategory(existingModel) : null
+    const canKeepExistingModel =
+      Boolean(existingModel) &&
+      !replaceModels &&
+      (nextModels.length === 0 ||
+        nextModels.includes(existingModel) ||
+        !existingCat ||
+        !fetchedCategories.has(existingCat))
     const defaultModel =
-      (existing?.model && (nextModels.length === 0 || nextModels.includes(existing.model)) ? existing.model : '') ||
+      (canKeepExistingModel || (existingModel && (nextModels.length === 0 || nextModels.includes(existingModel)))
+        ? existingModel
+        : '') ||
       nextModels.find((m) => m.includes('gpt-6') || m.includes('gpt-5') || m.includes('claude')) ||
       nextModels[0] ||
       models[0] ||

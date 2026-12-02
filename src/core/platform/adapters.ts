@@ -94,14 +94,14 @@ export const BUILTIN_AGENT_CATALOG: readonly BuiltinAgentCatalogEntry[] = [
     kind: 'codex',
     name: 'OpenAI Codex',
     shortName: 'Codex',
-    description: 'OpenAI Codex CLI with headless exec --json mode, sandbox controls, and session resume.',
+    description: 'OpenAI Codex CLI with headless exec --json mode, MCP bus config injection, sandbox controls, and session resume.',
     binaries: ['codex'],
     extraPaths: () =>
       process.platform === 'win32'
         ? [join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'npm', 'codex.cmd')]
         : ['/usr/local/bin/codex', '/opt/homebrew/bin/codex'],
     versionArgs: ['--version'],
-    supportsMcpInjection: false,
+    supportsMcpInjection: true,
     supportsStreamJson: true,
     supportsResume: true,
     defaultPermissionMode: 'accept_edits',
@@ -132,16 +132,16 @@ export const BUILTIN_AGENT_CATALOG: readonly BuiltinAgentCatalogEntry[] = [
     kind: 'dsh',
     name: 'DeepSeek Harness (DSH)',
     shortName: 'DSH',
-    description: 'DeepSeek Harness CLI agent.',
+    description: 'DeepSeek Harness CLI with JSON event streaming, multi-turn session resume, and MCP bus integration.',
     binaries: ['dsh'],
     extraPaths: () =>
       process.platform === 'win32'
         ? [join(homedir(), '.local', 'bin', 'dsh.exe'), join(homedir(), '.dsh', 'bin', 'dsh.exe')]
         : [join(homedir(), '.local', 'bin', 'dsh'), join(homedir(), '.dsh', 'bin', 'dsh')],
     versionArgs: ['--version'],
-    supportsMcpInjection: false,
-    supportsStreamJson: false,
-    supportsResume: false,
+    supportsMcpInjection: true,
+    supportsStreamJson: true,
+    supportsResume: true,
     defaultPermissionMode: 'accept_edits',
     accentColor: '#3b82f6',
     installHint: 'DeepSeek Harness CLI (dsh)',
@@ -413,6 +413,12 @@ export function cliConfigInfoForKind(kind: PlatformAgentKind, homeOverride?: str
         path: join(home, '.codex', 'config.toml'),
         displayPath: '~/.codex/config.toml',
       }
+    case 'dsh':
+      return {
+        supported: true,
+        path: join(home, '.dsh', 'config.yaml'),
+        displayPath: '~/.dsh/config.yaml',
+      }
     case 'atrium':
       return {
         supported: true,
@@ -486,6 +492,27 @@ export async function detectLocalDefaultModel(kind: PlatformAgentKind, homeOverr
         if (line.startsWith('[')) break
         const m = /^model\s*=\s*["']([^"']+)["']/.exec(line)
         if (m?.[1]?.trim()) return m[1].trim()
+      }
+      return undefined
+    }
+    if (kind === 'dsh') {
+      const candidates = [
+        join(home, '.dsh', 'config.yaml'),
+        join(home, '.dsh', 'config.yml'),
+        join(home, '.config', 'dsh', 'config.yaml'),
+        join(home, '.dsh', 'config.json'),
+      ]
+      for (const p of candidates) {
+        if (!existsSync(p)) continue
+        const raw = await readFile(p, 'utf8')
+        if (p.endsWith('.json')) {
+          const json = JSON.parse(raw) as { model?: unknown; default_model?: unknown }
+          const v = typeof json.model === 'string' ? json.model : typeof json.default_model === 'string' ? json.default_model : ''
+          if (v.trim()) return v.trim()
+        } else {
+          const m = /^\s*(?:default_)?model\s*:\s*["']?([A-Za-z0-9._:/-]+)["']?\s*(?:#.*)?$/m.exec(raw)
+          if (m?.[1]?.trim()) return m[1].trim()
+        }
       }
       return undefined
     }
@@ -710,6 +737,25 @@ export async function writeLocalDefaultModel(
 
     const body = lines.join(eol)
     await writeFile(info.path, hadTrailingNewline ? `${body}${eol}` : body, 'utf8')
+    return clean
+  }
+
+  if (kind === 'dsh') {
+    const raw = existsSync(info.path) ? await readFile(info.path, 'utf8') : ''
+    const eol = raw.includes('\r\n') ? '\r\n' : '\n'
+    const lines = raw ? raw.split(/\r?\n/) : []
+    let replaced = false
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*model\s*:/.test(lines[i]!)) {
+        lines[i] = `model: "${clean.replace(/"/g, '\\"')}"`
+        replaced = true
+        break
+      }
+    }
+    if (!replaced) {
+      lines.unshift(`model: "${clean.replace(/"/g, '\\"')}"`)
+    }
+    await writeFile(info.path, `${lines.join(eol).replace(/\r?\n$/, '')}${eol}`, 'utf8')
     return clean
   }
 
@@ -1322,6 +1368,9 @@ export interface BuildCommandSpecInput {
   resumeSessionId?: string
   systemPrompt?: string
   mcpConfigPath?: string
+  mcpStdioConfigPath?: string
+  mcpStdioScriptPath?: string
+  taskId?: string
 }
 
 export interface AgentCommandSpec {
@@ -1380,6 +1429,18 @@ export function buildAgentCommandSpec(input: BuildCommandSpecInput): AgentComman
         : ['exec', '--json', '-']
       if (model) args.push('-m', model)
       if (effort && effort !== 'auto') args.push('-c', `model_reasoning_effort="${effort}"`)
+      if (input.profile.supportsMcpInjection && input.mcpStdioScriptPath) {
+        const normScript = input.mcpStdioScriptPath.replace(/\\/g, '/')
+        const stdioArgs = input.taskId ? [normScript, input.taskId] : [normScript]
+        args.push(
+          '-c',
+          'mcp_servers.atrium_platform.command="node"',
+          '-c',
+          `mcp_servers.atrium_platform.args=${JSON.stringify(stdioArgs)}`,
+        )
+      } else if (input.profile.supportsMcpInjection && input.mcpConfigPath) {
+        args.push('-c', `mcp_servers.atrium_platform.config_path=${JSON.stringify(input.mcpConfigPath.replace(/\\/g, '/'))}`)
+      }
       if (input.permissionMode === 'plan') args.push('--sandbox', 'read-only')
       else if (input.permissionMode === 'accept_edits') args.push('--sandbox', 'workspace-write')
       else args.push('--full-auto')
@@ -1397,11 +1458,37 @@ export function buildAgentCommandSpec(input: BuildCommandSpecInput): AgentComman
     }
 
     case 'dsh': {
-      const args = input.profile.customArgs?.length ? [...input.profile.customArgs] : ['-p']
-      if (model && !args.includes('--model') && !args.includes('-m')) {
+      if (input.profile.customArgs?.length) {
+        const args = [...input.profile.customArgs]
+        if (model && !args.includes('--model') && !args.includes('-m')) {
+          args.push('--model', model)
+        }
+        return { binaryPath, args, stdinText: combinedPrompt }
+      }
+      const args: string[] = ['-p']
+      if (input.profile.supportsStreamJson) {
+        args.push('--output-format', 'stream-json')
+      }
+      if (input.resumeSessionId && input.profile.supportsResume) {
+        args.push('--resume', input.resumeSessionId)
+      }
+      const dshMcpPath = input.mcpStdioConfigPath || input.mcpConfigPath
+      if (dshMcpPath && input.profile.supportsMcpInjection) {
+        args.push('--mcp-config', dshMcpPath)
+      }
+      if (model) {
         args.push('--model', model)
       }
-      return { binaryPath, args, stdinText: combinedPrompt }
+      if (input.profile.supportsStreamJson) {
+        if (input.permissionMode === 'plan') args.push('--mode', 'plan')
+        else if (input.permissionMode === 'full_auto') args.push('--yes')
+      }
+      const sendPromptOnly = Boolean(input.resumeSessionId && input.profile.supportsResume)
+      if (!sendPromptOnly && input.systemPrompt?.trim() && input.profile.supportsStreamJson) {
+        args.push('--append-system-prompt', input.systemPrompt.trim())
+        return { binaryPath, args, stdinText: input.prompt }
+      }
+      return { binaryPath, args, stdinText: sendPromptOnly ? input.prompt : combinedPrompt }
     }
 
     case 'opencode': {
@@ -1486,11 +1573,110 @@ export function parseAgentStreamLine(kind: PlatformAgentKind, rawLine: string): 
   const sessionId =
     typeof parsed.session_id === 'string'
       ? parsed.session_id
-      : typeof parsed.conversation_id === 'string'
-        ? parsed.conversation_id
-        : typeof parsed.thread_id === 'string'
-          ? parsed.thread_id
-          : undefined
+      : typeof parsed.sessionId === 'string'
+        ? parsed.sessionId
+        : typeof parsed.conversation_id === 'string'
+          ? parsed.conversation_id
+          : typeof parsed.thread_id === 'string'
+            ? parsed.thread_id
+            : typeof parsed.run_id === 'string' && kind === 'dsh'
+              ? parsed.run_id
+              : undefined
+
+  // DeepSeek Harness (DSH) JSON event stream & OpenAI/DeepSeek streaming delta chunks
+  if (
+    kind === 'dsh' &&
+    (Array.isArray(parsed.choices) ||
+      typeof parsed.event === 'string' ||
+      parsed.type === 'text_delta' ||
+      parsed.type === 'assistant_delta' ||
+      parsed.type === 'reasoning_delta' ||
+      parsed.type === 'tool_call_start' ||
+      parsed.type === 'tool_call_end' ||
+      parsed.type === 'ptc_start' ||
+      parsed.type === 'ptc_result' ||
+      parsed.type === 'turn_complete' ||
+      parsed.type === 'final_answer' ||
+      parsed.type === 'session_init')
+  ) {
+    if (Array.isArray(parsed.choices) && parsed.choices.length > 0) {
+      const choice = asObj(parsed.choices[0])
+      const delta = asObj(choice.delta)
+      const textDelta = typeof delta.content === 'string' ? delta.content : ''
+      const thinkingDelta = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : ''
+      let toolCall: ParsedStreamChunk['toolCall']
+      if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+        const tc = asObj(delta.tool_calls[0])
+        const fn = asObj(tc.function)
+        if (typeof fn.name === 'string' && fn.name) {
+          toolCall = { name: fn.name, input: stringifyShort(fn.arguments) }
+        }
+      }
+      return {
+        ...(sessionId ? { nativeSessionId: sessionId } : {}),
+        ...(textDelta ? { textDelta } : {}),
+        ...(thinkingDelta ? { thinkingDelta } : {}),
+        ...(toolCall ? { toolCall } : {}),
+      }
+    }
+    const dshType = typeof parsed.type === 'string' ? parsed.type : typeof parsed.event === 'string' ? parsed.event : ''
+    if (dshType === 'text_delta' || dshType === 'assistant_delta') {
+      const text =
+        typeof parsed.delta === 'string'
+          ? parsed.delta
+          : typeof parsed.text === 'string'
+            ? parsed.text
+            : typeof parsed.content === 'string'
+              ? parsed.content
+              : ''
+      return { ...(sessionId ? { nativeSessionId: sessionId } : {}), ...(text ? { textDelta: text } : {}) }
+    }
+    if (dshType === 'reasoning_delta') {
+      const text =
+        typeof parsed.delta === 'string'
+          ? parsed.delta
+          : typeof parsed.reasoning_content === 'string'
+            ? parsed.reasoning_content
+            : typeof parsed.thinking === 'string'
+              ? parsed.thinking
+              : ''
+      return { ...(sessionId ? { nativeSessionId: sessionId } : {}), ...(text ? { thinkingDelta: text } : {}) }
+    }
+    if (dshType === 'tool_call_start' || dshType === 'ptc_start' || dshType === 'step_start') {
+      const name = String(parsed.tool_name || parsed.name || (dshType === 'ptc_start' ? 'ptc_script' : 'tool'))
+      return {
+        ...(sessionId ? { nativeSessionId: sessionId } : {}),
+        toolCall: { name, input: stringifyShort(parsed.arguments ?? parsed.input ?? parsed.code) },
+      }
+    }
+    if (dshType === 'tool_call_end' || dshType === 'tool_output' || dshType === 'ptc_result') {
+      return {
+        ...(sessionId ? { nativeSessionId: sessionId } : {}),
+        toolResult: { output: stringifyShort(parsed.output ?? parsed.result ?? parsed.stdout ?? '') },
+      }
+    }
+    if (dshType === 'turn_complete' || dshType === 'final_answer') {
+      const finalText =
+        typeof parsed.final_answer === 'string'
+          ? parsed.final_answer
+          : typeof parsed.output === 'string'
+            ? parsed.output
+            : typeof parsed.text === 'string'
+              ? parsed.text
+              : undefined
+      return {
+        ...(sessionId ? { nativeSessionId: sessionId } : {}),
+        ...(finalText ? { finalText } : {}),
+      }
+    }
+    if (dshType === 'turn_error' || dshType === 'error') {
+      const msg = asObj(parsed.error).message ?? parsed.message ?? parsed.error
+      return { ...(sessionId ? { nativeSessionId: sessionId } : {}), error: stringifyShort(msg || 'DSH error') }
+    }
+    if (dshType === 'session_init') {
+      return sessionId ? { nativeSessionId: sessionId } : {}
+    }
+  }
 
   // Codex CLI `--json` events
   if (kind === 'codex' || typeof parsed.thread_id === 'string' || parsed.type === 'item.completed' || parsed.type === 'item.started') {
@@ -1696,6 +1882,9 @@ export interface RunExternalAgentOptions {
   resumeSessionId?: string
   systemPrompt?: string
   mcpConfigPath?: string
+  mcpStdioConfigPath?: string
+  mcpStdioScriptPath?: string
+  taskId?: string
   env?: Record<string, string>
   timeoutMs?: number
   signal: AbortSignal
@@ -1722,6 +1911,9 @@ export function runExternalCliAgent(opts: RunExternalAgentOptions): Promise<RunE
     resumeSessionId: opts.resumeSessionId,
     systemPrompt: opts.systemPrompt,
     mcpConfigPath: opts.mcpConfigPath,
+    mcpStdioConfigPath: opts.mcpStdioConfigPath,
+    mcpStdioScriptPath: opts.mcpStdioScriptPath,
+    taskId: opts.taskId,
   })
   const spawnSpec = resolveSpawnSpec(cmdSpec.binaryPath, cmdSpec.args)
 

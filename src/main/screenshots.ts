@@ -9,12 +9,14 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
+import { runShowcase, seedShowcaseProfile } from './showcaseShots.ts'
 
 const dir = process.env.ATRIUM_SHOTS
 // ATRIUM_SHOTS_LIVE=1 runs one real chat turn instead. It needs a saved key, so it uses the real profile
 // (keys are encrypted against it) and leaves one new chat behind in the history.
 const live = process.env.ATRIUM_SHOTS_LIVE === '1'
 const demo = process.env.ATRIUM_SHOTS_DEMO === '1'
+const showcase = process.env.ATRIUM_SHOTS_SHOWCASE === '1'
 const locale = process.env.ATRIUM_SHOTS_LOCALE === 'en' ? 'en' : 'zh'
 
 /** Call before app is ready. Returns true when a screenshot run was requested. */
@@ -25,7 +27,8 @@ export function prepareScreenshots(): boolean {
     const profile = join(dir, 'profile')
     rmSync(profile, { recursive: true, force: true })
     app.setPath('userData', profile)
-    if (demo) seedDemoProfile(profile)
+    if (showcase) seedShowcaseProfile(profile, dir)
+    else if (demo) seedDemoProfile(profile)
   }
   return true
 }
@@ -1051,6 +1054,10 @@ export async function runScreenshots(win: BrowserWindow): Promise<void> {
     }
     if (live) {
       await runLive(win)
+      return
+    }
+    if (showcase && dir) {
+      await runShowcase(win, dir)
       return
     }
     await waitFor(win, '!document.querySelector(".splash")', 15_000)

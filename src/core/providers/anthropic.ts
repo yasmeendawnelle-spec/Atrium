@@ -359,6 +359,9 @@ export const anthropicAdapter: ProviderAdapter = {
         usage,
       }
     }
+    if (req.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
     if (!sawTerminal) {
       return {
         text,

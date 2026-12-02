@@ -355,7 +355,7 @@ test('P5: TerminalManager batches bursting stdout, enforces 200k ring buffer, su
   })
   try {
     const burstScript =
-      'let i = 0; function step(){ process.stdout.write("chunk-" + i++ + " "); if (i < 30) setTimeout(step, 0); else process.stdout.write("\\nALL_DONE"); } step();'
+      'let i = 0; function step(){ process.stdout.write("chunk-" + i++ + " "); if (i < 60) setImmediate(step); else process.stdout.write("\\nALL_DONE"); } step();'
     const s1 = tm.create({
       workspace: ws,
       command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(burstScript)}`,
@@ -369,8 +369,8 @@ test('P5: TerminalManager batches bursting stdout, enforces 200k ring buffer, su
     const dataEvents = events.filter((e) => e.type === 'data' && e.id === s1.id)
     const combined = dataEvents.map((e) => (e.type === 'data' ? e.chunk : '')).join('')
     assert.ok(combined.includes('ALL_DONE'))
-    assert.ok(combined.includes('chunk-0 ') && combined.includes('chunk-29 '))
-    assert.ok(dataEvents.length < 30, `Expected output batching (< 30 events), got ${dataEvents.length}`)
+    assert.ok(combined.includes('chunk-0 ') && combined.includes('chunk-59 '))
+    assert.ok(dataEvents.length < 60, `Expected output batching (< 60 events), got ${dataEvents.length}`)
 
     // 260,000 chars should cap at 200,000 while keeping exact tail
     events.length = 0

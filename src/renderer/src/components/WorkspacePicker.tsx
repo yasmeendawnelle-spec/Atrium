@@ -1,14 +1,38 @@
 import { useEffect, useRef, useState } from 'react'
 import { useAnchoredPopover, useDismissPopover } from '../lib/popover.ts'
-import { Check, ChevronDown, FolderOpen, FolderPlus, FolderTree, ExternalLink, GitBranchPlus, Unlink, X } from 'lucide-react'
+import { Check, ChevronDown, FolderOpen, FolderPlus, FolderTree, ExternalLink, GitBranchPlus, Server, Unlink, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { GitRepoStatus } from '@shared/types.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
 import { newChat } from '../lib/chats.ts'
 import { getState, refreshKnowledgeAndMemory, setState, toast, useStore } from '../lib/store.ts'
+import { useFeatureText } from '../locales/features.ts'
+import { Dialog } from './Dialog.tsx'
+
+export function isRemoteWorkspacePath(path: string | undefined): boolean {
+  return Boolean(path && /^(?:atrium-remotes?|ssh):\/\//i.test(path.trim()))
+}
 
 export function folderName(path: string | undefined): string | undefined {
-  return path?.split(/[\\/]/).filter(Boolean).pop()
+  if (!path) return undefined
+  if (/^ssh:\/\//i.test(path)) {
+    try {
+      const u = new URL(path)
+      const tail = decodeURIComponent(u.pathname || '').split('/').filter(Boolean).pop()
+      const host = u.username ? `${decodeURIComponent(u.username)}@${u.hostname}` : u.hostname
+      return tail ? `${tail} (${host})` : host
+    } catch {
+      return path
+    }
+  }
+  if (/^atrium-remotes?:\/\//i.test(path)) {
+    const rest = path.replace(/^atrium-remotes?:\/\//i, '')
+    const parts = rest.split('/').filter(Boolean)
+    const host = parts[0] ?? rest
+    const tail = parts.length > 1 ? parts[parts.length - 1] : undefined
+    return tail ? `${tail} (${host})` : `Remote (${host})`
+  }
+  return path.split(/[\\/]/).filter(Boolean).pop()
 }
 
 function normPath(path: string | undefined): string {
@@ -89,13 +113,19 @@ export function WorkspacePicker({
   onOpenFiles?: () => void
 }) {
   const { t } = useTranslation()
+  const ft = useFeatureText()
   const workspace = useStore((s) => s.settings?.workspace)
   const recents = useStore((s) => s.settings?.recentWorkspaces ?? [])
   const [open, setOpen] = useState(false)
   const [gitInfo, setGitInfo] = useState<GitRepoStatus | null>(null)
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false)
+  const [remoteUrlDraft, setRemoteUrlDraft] = useState('')
+  const [remoteTokenDraft, setRemoteTokenDraft] = useState('')
+  const [remoteConnecting, setRemoteConnecting] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
   const popRef = useRef<HTMLDivElement>(null)
   const name = folderName(workspace)
+  const isRemote = isRemoteWorkspacePath(workspace)
 
   useEffect(() => {
     if (!open || !workspace) {
@@ -137,7 +167,7 @@ export function WorkspacePicker({
           title={workspace ?? t('chat.noWorkspace')}
         >
           <span className="side-ws-icon" aria-hidden="true">
-            <FolderOpen size={14} strokeWidth={1.85} />
+            {isRemote ? <Server size={14} strokeWidth={1.85} /> : <FolderOpen size={14} strokeWidth={1.85} />}
           </span>
           <span className="side-ws-text">
             <span className="side-ws-label">{t('chat.workspaceTitle')}</span>
@@ -154,7 +184,7 @@ export function WorkspacePicker({
           aria-haspopup="menu"
           title={workspace ?? t('chat.noWorkspace')}
         >
-          <FolderOpen size={14} />
+          {isRemote ? <Server size={14} /> : <FolderOpen size={14} />}
           <span>{name ?? t('chat.pickWorkspace')}</span>
           <ChevronDown size={12} className="workspace-chip-chev" />
         </button>
@@ -276,6 +306,17 @@ export function WorkspacePicker({
             className="ws-choose-btn"
             onClick={() => {
               setOpen(false)
+              setRemoteModalOpen(true)
+            }}
+          >
+            <Server size={14} />
+            <span>{ft('remote.connectBtn')}</span>
+          </button>
+          <button
+            type="button"
+            className="ws-choose-btn"
+            onClick={() => {
+              setOpen(false)
               void shell.newWindow()
             }}
           >
@@ -284,6 +325,70 @@ export function WorkspacePicker({
           </button>
         </div>
       </div>
+
+      {remoteModalOpen && (
+        <Dialog title={ft('remote.modalTitle')} onClose={() => !remoteConnecting && setRemoteModalOpen(false)}>
+          <form
+            className="ws-remote-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (!remoteUrlDraft.trim() || remoteConnecting) return
+              setRemoteConnecting(true)
+              void call('remote.connect', remoteUrlDraft.trim(), remoteTokenDraft.trim() || undefined)
+                .then(async (res) => {
+                  await setWorkspace(res.canonicalUri)
+                  toast(ft('remote.connectedToast', { host: res.hostname, workspace: res.workspace }))
+                  setRemoteModalOpen(false)
+                  setRemoteUrlDraft('')
+                  setRemoteTokenDraft('')
+                })
+                .catch((err) => {
+                  toast(errorMessage(err), 'error')
+                })
+                .finally(() => setRemoteConnecting(false))
+            }}
+          >
+            <p className="ws-remote-hint">{ft('remote.modalHint')}</p>
+            <label className="ws-remote-field">
+              <span>{ft('remote.urlLabel')}</span>
+              <input
+                autoFocus
+                value={remoteUrlDraft}
+                onChange={(e) => setRemoteUrlDraft(e.target.value)}
+                placeholder={ft('remote.urlPlaceholder')}
+              />
+            </label>
+            <label className="ws-remote-field">
+              <span>{ft('remote.tokenLabel')}</span>
+              <input
+                type="password"
+                value={remoteTokenDraft}
+                onChange={(e) => setRemoteTokenDraft(e.target.value)}
+                placeholder={ft('remote.tokenPlaceholder')}
+              />
+            </label>
+            <p className="ws-remote-tip mono">{ft('remote.daemonTip')}</p>
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={remoteConnecting}
+                onClick={() => setRemoteModalOpen(false)}
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={!remoteUrlDraft.trim() || remoteConnecting}
+              >
+                <Server size={14} />
+                <span>{remoteConnecting ? ft('remote.connecting') : ft('remote.connectAction')}</span>
+              </button>
+            </div>
+          </form>
+        </Dialog>
+      )}
     </div>
   )
 }

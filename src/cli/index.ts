@@ -2,6 +2,8 @@
 import { stdin as defaultStdin, stdout as defaultStdout, stderr as defaultStderr } from 'node:process'
 import type { TokenUsage } from '../shared/types.ts'
 import { resolveEffectiveContextLimit } from '../shared/types.ts'
+import { connectRemoteWorkspace } from '../core/remoteClient.ts'
+import { startRemoteWorkspaceDaemon } from '../core/remoteDaemon.ts'
 import { formatHelpText, parseCliArgs } from './args.ts'
 import {
   expandFileMentions,
@@ -26,6 +28,7 @@ export interface CliIo {
   stderr?: NodeJS.WritableStream
   homeDir?: string
   requireAccount?: boolean
+  signal?: AbortSignal
 }
 
 function sanitizeCliError(err: unknown): string {
@@ -46,6 +49,11 @@ async function readStreamText(stream: NodeJS.ReadableStream): Promise<string> {
     chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk))
   }
   return Buffer.concat(chunks).toString('utf8')
+}
+
+function isLoopbackBindHost(rawHost: string): boolean {
+  const h = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1'
 }
 
 export async function runCli(
@@ -70,7 +78,93 @@ export async function runCli(
   }
 
   if (args.help) {
+    if (args.command === 'serve') {
+      stdout.write(`Usage: atrium serve [--port <port>] [--host <host>] [--token <token>] [-C <workspace>] [--json]
+
+Starts an authenticated Atrium Remote Workspace daemon so Atrium Desktop or CLI (--remote)
+can drive files, diffs, Git, and commands on this machine (e.g. over SSH port forwarding).
+`)
+      return 0
+    }
     stdout.write(formatHelpText(CLI_VERSION))
+    return 0
+  }
+
+  if (args.command === 'serve') {
+    let host = '127.0.0.1'
+    let port = 4318
+    let token: string | undefined
+    let ws = args.workspace || process.cwd()
+    for (let i = 0; i < args.subArgs.length; i++) {
+      const tok = args.subArgs[i]!
+      if ((tok === '--port' || tok === '-p') && args.subArgs[i + 1]) {
+        port = Number(args.subArgs[++i])
+      } else if (tok.startsWith('--port=')) {
+        port = Number(tok.slice('--port='.length))
+      } else if (tok === '--host' && args.subArgs[i + 1]) {
+        host = args.subArgs[++i]!
+      } else if (tok.startsWith('--host=')) {
+        host = tok.slice('--host='.length)
+      } else if (tok === '--token' && args.subArgs[i + 1]) {
+        token = args.subArgs[++i]!
+      } else if (tok.startsWith('--token=')) {
+        token = tok.slice('--token='.length)
+      } else if (!tok.startsWith('-')) {
+        ws = tok
+      }
+    }
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      stderr.write(`Error: Invalid --port "${port}". Expected 0-65535.\n`)
+      return 2
+    }
+    const daemon = await startRemoteWorkspaceDaemon({
+      workspace: ws,
+      host,
+      port,
+      token,
+      version: CLI_VERSION,
+    })
+    const insecureNetworkWarning = isLoopbackBindHost(daemon.host)
+      ? undefined
+      : `WARNING: Listening on non-loopback address (${daemon.host}) over plaintext HTTP. Bearer tokens and workspace traffic can be observed on the network. Prefer binding 127.0.0.1 with an SSH tunnel or placing a TLS reverse proxy in front of atrium serve.`
+    if (insecureNetworkWarning) {
+      stderr.write(`${insecureNetworkWarning}\n`)
+    }
+    if (args.json) {
+      stdout.write(
+        `${JSON.stringify({
+          ok: true,
+          url: daemon.url,
+          canonicalUri: daemon.canonicalUri,
+          host: daemon.host,
+          port: daemon.port,
+          token: daemon.token,
+          workspace: daemon.workspace,
+          ...(insecureNetworkWarning ? { warning: insecureNetworkWarning } : {}),
+        })}\n`,
+      )
+    } else {
+      stdout.write(`Atrium Remote Workspace Daemon listening on ${daemon.url}\n`)
+      stdout.write(`  Workspace:   ${daemon.workspace}\n`)
+      stdout.write(`  Token:       ${daemon.token}\n`)
+      stdout.write(`  CLI connect: atrium --remote ${daemon.url} --remote-token ${daemon.token}\n`)
+      stdout.write(`  Desktop URL: ${daemon.url}?token=${daemon.token}\n`)
+    }
+    await new Promise<void>((done) => {
+      const stop = () => {
+        process.off('SIGINT', stop)
+        process.off('SIGTERM', stop)
+        done()
+      }
+      if (io.signal?.aborted) {
+        stop()
+        return
+      }
+      io.signal?.addEventListener('abort', stop, { once: true })
+      process.once('SIGINT', stop)
+      process.once('SIGTERM', stop)
+    })
+    await daemon.close()
     return 0
   }
 
@@ -103,6 +197,11 @@ export async function runCli(
   const stdoutColor = args.color && !process.env.NO_COLOR && Boolean((stdout as NodeJS.WriteStream).isTTY)
 
   try {
+    if (args.remote) {
+      const { canonicalUri } = await connectRemoteWorkspace(args.remote, args.remoteToken)
+      args.workspace = canonicalUri
+      runtime.workspace = canonicalUri
+    }
     switch (args.command) {
       case 'auth': {
         const sub = args.subArgs[0]?.toLowerCase() ?? 'status'

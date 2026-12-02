@@ -26,6 +26,7 @@ import { normalizeHooksConfig, type PluginHookSource } from './hooks.ts'
 import { describeNetworkError, netFetch } from './net.ts'
 import { newId, readJson, writeJson } from './store.ts'
 import { parseSkillMarkdown, type PluginSkillSource } from './tools/skills.ts'
+import type { PluginAgentSource } from './tools/customAgents.ts'
 import { resolveInsideReal } from './tools/workspace.ts'
 
 const MAX_PLUGIN_FILE_BYTES = 20 * 1024 * 1024
@@ -765,6 +766,24 @@ export class PluginManager {
         extraDirs: skillsDirs.slice(1),
         ...(bareSkillDir ? { bareSkillDir } : {}),
         commandsDir,
+      })
+    }
+    return out
+  }
+
+  /** Returns active custom subagent roots (`agents/*.md`) for `CustomAgentsManager`. */
+  async activeAgentSources(): Promise<PluginAgentSource[]> {
+    const out: PluginAgentSource[] = []
+    for (const plugin of this.plugins) {
+      if (!plugin.enabled) continue
+      const realDir = await realpath(plugin.installDir).catch(() => null)
+      if (!realDir) continue
+      const agentsDir = await resolveSafeSubdir(realDir, 'agents')
+      if (!agentsDir) continue
+      out.push({
+        pluginId: plugin.id,
+        pluginName: plugin.displayName || plugin.name,
+        dir: agentsDir,
       })
     }
     return out
@@ -1700,7 +1719,7 @@ function isRelevantGithubFile(rel: string): boolean {
   const lower = rel.toLowerCase()
   if (PLUGIN_MANIFEST_PATHS.includes(lower) || MCP_CONFIG_FILES.includes(lower)) return true
   if (lower === 'skill.md' || lower === 'readme.md' || lower === 'license' || lower === 'agents.md' || lower === 'claude.md') return true
-  if (/^(?:skills|commands|rules|scripts|references|assets|examples|resources|theme)\//.test(lower)) return true
+  if (/^(?:skills|commands|agents|rules|scripts|references|assets|examples|resources|theme)\//.test(lower)) return true
   return false
 }
 

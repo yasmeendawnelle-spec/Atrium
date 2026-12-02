@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { RpcPeer, errorText, type Handler } from '../shared/rpc.ts'
 import type { CoreEvent, CoreMethods } from '../shared/ipc.ts'
 import { derivePlanFromMessages } from '../shared/plan.ts'
-import type { DocumentAttachment, ImageAttachment, ProviderDraft } from '../shared/types.ts'
+import { resolveConversationTarget } from '../shared/orchestrator.ts'
+import type { DocumentAttachment, ImageAttachment, ProviderConfig, ProviderDraft } from '../shared/types.ts'
 import { bindSecrets, type HostCall } from './secrets.ts'
 import { RelayPulseAccountManager } from './account.ts'
 import { systemPrompt } from './prompt.ts'
@@ -43,7 +44,12 @@ import type { BrowserHostBridge } from './tools/browser_tools.ts'
 import type { ComputerHostBridge } from './tools/computer_tools.ts'
 import { chat, endpointFor, fetchProviderModels, testConnection } from './providers/index.ts'
 import { CheckpointStore } from './tools/changes.ts'
+import { CustomAgentsManager } from './tools/customAgents.ts'
 import { invalidateWorkspaceFilesCache, listWorkspaceFiles, readWorkspacePreview, saveArtifactFile } from './tools/files.ts'
+import { closeAllRemoteConnections, connectRemoteWorkspace } from './remoteClient.ts'
+import { ArtifactAppManager } from './artifactApps.ts'
+import { IdeBridgeManager, installIdeCompanionExtension } from './ideBridge.ts'
+import { runAiCodeReview } from './review.ts'
 import {
   buildGitHubPrUrl,
   checkoutGitBranch,
@@ -201,6 +207,7 @@ async function main(): Promise<void> {
     window: (input) => callHost('computer.window', input),
     wait: (opts) => callHost('computer.wait', opts),
     setHud: (state) => callHost('computer.setHud', state),
+    abort: () => callHost('computer.abort'),
   }
   const plugins = new PluginManager({
     dir,
@@ -224,6 +231,29 @@ async function main(): Promise<void> {
     },
     getPluginSources: () => plugins.activeSkillSources(),
   })
+  const customAgents = new CustomAgentsManager({
+    appDir: dir,
+    getDisabled: () => settings.get().disabledAgents ?? [],
+    setDisabled: (disabledAgents) => {
+      void settings.update({ disabledAgents })
+    },
+    getPluginSources: () => plugins.activeAgentSources(),
+  })
+
+  let dispatchIdeAction: (
+    req: Parameters<NonNullable<ConstructorParameters<typeof IdeBridgeManager>[0]['onAction']>>[0],
+    formattedPrompt: string,
+  ) => Promise<{ ok: boolean; conversationId?: string; autoSent?: boolean }> = async () => ({ ok: true })
+
+  const ideBridge = new IdeBridgeManager({
+    getAutoInclude: () => settings.get().ideAutoIncludeContext === true,
+    setAutoInclude: async (enabled) => {
+      await settings.update({ ideAutoIncludeContext: enabled })
+    },
+    getDefaultWorkspace: () => settings.get().workspace,
+    onChange: (status) => emit({ channel: 'ide', payload: status }),
+    onAction: (req, formattedPrompt) => dispatchIdeAction(req, formattedPrompt),
+  })
 
   const agent = new AgentLoop({
     settings,
@@ -231,6 +261,7 @@ async function main(): Promise<void> {
     dataDir,
     checkpoints,
     skills,
+    customAgents,
     plugins,
     terminal,
     memory,
@@ -238,6 +269,7 @@ async function main(): Promise<void> {
     browser: browserBridge,
     computer: computerBridge,
     preview: previews,
+    ideBridge,
     emit: (payload) => {
       emit({ channel: 'agent', payload })
       if (payload.type === 'message_saved' && payload.message.role === 'assistant' && payload.message.usage) {
@@ -310,6 +342,7 @@ async function main(): Promise<void> {
     mcp,
     checkpoints,
     skills,
+    customAgents,
     plugins,
     terminal,
     memory,
@@ -321,12 +354,73 @@ async function main(): Promise<void> {
     onBackgroundActiveChange: (active) => void callHost('app.setBackgroundActive', active).catch(() => undefined),
   })
 
+  const ensureProviderRoute = async (provider?: { managedBy?: 'relaypulse' }, model?: string) => {
+    if (provider?.managedBy === 'relaypulse' && model?.trim()) {
+      await account.ensureKeyGroupForModel(model.trim()).catch(() => undefined)
+    }
+  }
+
   const syncRelayPulseRoute = async (model?: string) => {
     const active = settings.activeProvider()
-    const targetModel = model ?? (active?.managedBy === 'relaypulse' ? active.model : undefined)
-    if (targetModel) {
-      await account.ensureKeyGroupForModel(targetModel).catch(() => undefined)
+    await ensureProviderRoute(active, model ?? active?.model)
+  }
+
+  const syncRelayPulseForConversation = async (conversationId?: string) => {
+    const conv = conversationId ? await chats.get(conversationId) : null
+    const target = resolveConversationTarget(settings.listProviders(), settings.get().activeProviderId, conv)
+    await ensureProviderRoute(target?.provider, target?.model)
+  }
+
+  const artifactApps = new ArtifactAppManager({
+    dataDir,
+    settings,
+    chats,
+    onBeforeModelCall: ensureProviderRoute,
+    onChange: (items) => {
+      emit({ channel: 'artifactApps', payload: items })
+      void callHost(
+        'app.syncPinnedApps',
+        items.map((x) => ({ id: x.id, title: x.title, alwaysOnTop: x.alwaysOnTop })),
+      ).catch(() => undefined)
+    },
+  })
+
+  dispatchIdeAction = async (req, formattedPrompt) => {
+    void callHost('app.focusMain').catch(() => undefined)
+    const targetWorkspace = req.workspace || settings.get().workspace
+    if (req.action === 'focus_atrium' && !formattedPrompt) {
+      return { ok: true }
     }
+    const existingList = chats.list()
+    const normalizeWs = (w?: string) => (w ? w.replace(/[\\/]+$/, '').toLowerCase() : '')
+    let convMeta =
+      req.action !== 'new_chat' && targetWorkspace
+        ? existingList.find((c) => !c.archived && normalizeWs(c.workspace) === normalizeWs(targetWorkspace))
+        : undefined
+    let convId = convMeta?.id
+    if (!convId) {
+      const created = await chats.create({ workspace: targetWorkspace })
+      convId = created.id
+      emit({ channel: 'chats', payload: chats.list() })
+    }
+    let autoSent = false
+    if (req.autoSend && formattedPrompt && account.isConnected() && !agent.busy(convId)) {
+      await syncRelayPulseForConversation(convId)
+      await send(chats, agent, convId, formattedPrompt)
+      autoSent = true
+    }
+    emit({
+      channel: 'ideAction',
+      payload: {
+        action: req.action,
+        conversationId: convId,
+        workspace: targetWorkspace,
+        prompt: formattedPrompt || undefined,
+        file: req.file,
+        autoSent,
+      },
+    })
+    return { ok: true, conversationId: convId, autoSent }
   }
 
   const handlers: { [M in keyof CoreMethods]: (...args: Parameters<CoreMethods[M]>) => unknown } = {
@@ -449,9 +543,11 @@ async function main(): Promise<void> {
     'chats.create': async (workspace) => {
       requireAccount()
       const ws = workspace !== undefined ? workspace || undefined : settings.get().workspace
+      const active = settings.activeProvider()
       const conversation = await chats.create({
         workspace: ws,
-        providerId: settings.activeProvider()?.id,
+        providerId: active?.id,
+        model: active?.model,
       })
       emit({ channel: 'chats', payload: chats.list() })
       return conversation
@@ -462,10 +558,12 @@ async function main(): Promise<void> {
       const wt = await createGitWorktree(baseWorkspace, dataDir, id, branchName, {
         copyEnv: settings.get().copyEnvOnWorktree !== false,
       })
+      const active = settings.activeProvider()
       const conversation = await chats.create({
         id,
         workspace: wt.worktreePath,
-        providerId: settings.activeProvider()?.id,
+        providerId: active?.id,
+        model: active?.model,
         worktreeBaseWorkspace: wt.baseWorkspace,
         worktreeBranch: wt.branch,
         worktreeBaseBranch: wt.baseBranch,
@@ -507,6 +605,15 @@ async function main(): Promise<void> {
       emit({ channel: 'chats', payload: chats.list() })
       return meta
     },
+    'chats.setModel': async (id, providerId, model) => {
+      const meta = await chats.setModel(id, providerId, model)
+      const provider = providerId ? settings.getProvider(providerId) : undefined
+      await ensureProviderRoute(provider, model)
+      const updated = await chats.get(id)
+      emit({ channel: 'chats', payload: chats.list() })
+      if (updated) emit({ channel: 'agent', payload: { type: 'conversation_sync', conversation: updated } })
+      return meta
+    },
     'chats.setPinned': async (id, pinned) => {
       const meta = await chats.setPinned(id, pinned)
       emit({ channel: 'chats', payload: chats.list() })
@@ -522,6 +629,13 @@ async function main(): Promise<void> {
       emit({ channel: 'chats', payload: chats.list() })
       return updated
     },
+    'chats.clearPlan': async (id) => {
+      const conversation = await chats.clearPlan(id)
+      emit({ channel: 'chats', payload: chats.list() })
+      emit({ channel: 'agent', payload: { type: 'plan_update', conversationId: id, plan: null } })
+      emit({ channel: 'agent', payload: { type: 'conversation_sync', conversation } })
+      return conversation
+    },
     'chats.rewind': async (conversationId, messageIndex, revertFiles = true) => {
       if (agent.busy(conversationId)) throw new Error('Stop the active turn before rewinding.')
       const conversation = await chats.get(conversationId)
@@ -536,7 +650,17 @@ async function main(): Promise<void> {
         revertFiles && ws ? await checkpoints.rewindToTurn(conversationId, ws, messageIndex) : []
       if (ws && revertedFiles.length > 0) invalidateWorkspaceFilesCache(ws)
       conversation.messages = conversation.messages.slice(0, messageIndex)
-      const rewoundPlan = derivePlanFromMessages(conversation.messages)
+      if (
+        conversation.planClearedMessageCount !== undefined &&
+        conversation.messages.length < conversation.planClearedMessageCount
+      ) {
+        delete conversation.planClearedMessageCount
+        delete conversation.planStopped
+      }
+      const rewoundPlan = derivePlanFromMessages(
+        conversation.messages,
+        conversation.planClearedMessageCount ?? 0,
+      )
       if (rewoundPlan) conversation.plan = rewoundPlan
       else delete conversation.plan
       await chats.save(conversation)
@@ -566,12 +690,12 @@ async function main(): Promise<void> {
     },
     'agent.send': async (conversationId, text, images, documents) => {
       requireAccount()
-      await syncRelayPulseRoute()
+      await syncRelayPulseForConversation(conversationId)
       return send(chats, agent, conversationId, text, images, documents)
     },
     'agent.enqueue': async (conversationId, text, images, documents) => {
       requireAccount()
-      await syncRelayPulseRoute()
+      await syncRelayPulseForConversation(conversationId)
       const conversation = await chats.get(conversationId)
       if (!conversation) throw new Error(`No chat with id "${conversationId}".`)
       return agent.enqueue(conversation, text, images, documents)
@@ -579,7 +703,7 @@ async function main(): Promise<void> {
     'agent.cancelQueued': (conversationId, queuedId) => agent.cancelQueued(conversationId, queuedId),
     'agent.steerQueued': async (conversationId, queuedId) => {
       requireAccount()
-      await syncRelayPulseRoute()
+      await syncRelayPulseForConversation(conversationId)
       const conversation = await chats.get(conversationId)
       if (!conversation) throw new Error(`No chat with id "${conversationId}".`)
       agent.steerQueued(conversation, queuedId)
@@ -587,11 +711,12 @@ async function main(): Promise<void> {
     'agent.queueList': (conversationId) => agent.queuedFor(conversationId),
     'agent.regenerate': async (conversationId) => {
       requireAccount()
-      await syncRelayPulseRoute()
+      await syncRelayPulseForConversation(conversationId)
       return regenerate(chats, agent, conversationId)
     },
     'agent.compact': async (conversationId) => {
       requireAccount()
+      await syncRelayPulseForConversation(conversationId)
       const conversation = await chats.get(conversationId)
       if (!conversation) throw new Error(`No chat with id "${conversationId}".`)
       return agent.compact(conversation)
@@ -661,18 +786,64 @@ async function main(): Promise<void> {
       return buildGitHubPrUrl(ws, title)
     },
     'workspace.suggestCommitMessage': (workspace, conversationId) =>
-      suggestCommitMessage(settings, chats, checkpoints, workspace, conversationId),
+      suggestCommitMessage(settings, chats, checkpoints, workspace, conversationId, ensureProviderRoute),
     'workspace.gitMergeWorktree': (conversationId, opts) => fleet.merge(conversationId, opts),
     'workspace.githubIssues': (workspace, query) => fetchGitHubIssues(workspace ?? settings.get().workspace, query),
+    'workspace.aiReview': async (opts) => {
+      requireAccount()
+      return runAiCodeReview({
+        settings,
+        chats,
+        checkpoints,
+        workspace: opts?.workspace,
+        conversationId: opts?.conversationId,
+        scope: opts?.scope,
+        baseBranch: opts?.baseBranch,
+        onBeforeModelCall: async (provider, model) => {
+          await ensureProviderRoute(provider, model)
+        },
+      })
+    },
     'workspace.saveArtifact': async (path, content, workspace) => {
       const savedPath = await saveArtifactFile(workspace ?? settings.get().workspace, path, content)
       return { path: savedPath }
     },
+    'remote.connect': async (urlOrSsh, token) => {
+      const { canonicalUri, health } = await connectRemoteWorkspace(urlOrSsh, token)
+      return {
+        canonicalUri,
+        workspace: health.workspace,
+        platform: health.platform,
+        hostname: health.hostname,
+        version: health.version,
+      }
+    },
+    'artifactApps.list': () => artifactApps.list(),
+    'artifactApps.get': (id) => artifactApps.get(id),
+    'artifactApps.pin': (draft) => artifactApps.pin(draft),
+    'artifactApps.update': (id, patch) => artifactApps.updateMeta(id, patch),
+    'artifactApps.remove': (id, opts) => artifactApps.remove(id, opts),
+    'artifactApps.storageGet': (scopeId, key, shared) => artifactApps.storageGet(scopeId, key, shared),
+    'artifactApps.storageSet': (scopeId, key, value, shared) => artifactApps.storageSet(scopeId, key, value, shared),
+    'artifactApps.storageDelete': (scopeId, key, shared) => artifactApps.storageDelete(scopeId, key, shared),
+    'artifactApps.storageList': (scopeId, prefix, shared) => artifactApps.storageList(scopeId, prefix, shared),
+    'artifactApps.storageClear': (scopeId) => artifactApps.storageClear(scopeId),
+    'artifactApps.complete': async (req) => {
+      requireAccount()
+      return artifactApps.complete(req)
+    },
+    'ide.status': () => ideBridge.getStatus(),
+    'ide.setAutoInclude': (enabled) => ideBridge.setAutoInclude(enabled),
+    'ide.installExtension': () => installIdeCompanionExtension(),
     'skills.list': (workspace) => skills.list(workspace ?? settings.get().workspace),
     'skills.get': (name, workspace) => skills.get(name, workspace ?? settings.get().workspace),
     'skills.setEnabled': (name, enabled, workspace) => skills.setEnabled(name, enabled, workspace ?? settings.get().workspace),
     'skills.create': (draft, workspace) => skills.create(draft, workspace ?? settings.get().workspace),
     'skills.remove': (name, workspace) => skills.remove(name, workspace ?? settings.get().workspace),
+    'agents.list': (workspace) => customAgents.list(workspace ?? settings.get().workspace),
+    'agents.get': (name, workspace) => customAgents.get(name, workspace ?? settings.get().workspace),
+    'agents.setEnabled': (name, enabled, workspace) =>
+      customAgents.setEnabled(name, enabled, workspace ?? settings.get().workspace),
     'plugins.list': () => plugins.list(),
     'plugins.get': (id) => plugins.get(id),
     'plugins.discover': (workspace) => plugins.discoverLocal(workspace ?? settings.get().workspace),
@@ -689,7 +860,7 @@ async function main(): Promise<void> {
     'memory.extractFromChat': async (conversationId) => {
       const conv = await chats.get(conversationId)
       if (!conv) throw new Error(`No chat with id "${conversationId}".`)
-      return memory.extractFromConversation(settings, conv)
+      return memory.extractFromConversation(settings, conv, ensureProviderRoute)
     },
     'knowledge.status': (workspace) => knowledge.status(workspace ?? settings.get().workspace),
     'knowledge.addFiles': (paths, workspace) => knowledge.addFiles(paths, workspace ?? settings.get().workspace),
@@ -777,8 +948,19 @@ async function main(): Promise<void> {
   }
   // Load saved plugins, MCP servers, memory, and scheduled automations before windows attach.
   await plugins.load()
-  await mcp.load()
+  await mcp.load({ lazyStdio: settings.get().mcpLazyLoad !== false })
   await memory.load()
+  await artifactApps.load()
+  void artifactApps
+    .list()
+    .then((items) =>
+      callHost(
+        'app.syncPinnedApps',
+        items.map((x) => ({ id: x.id, title: x.title, alwaysOnTop: x.alwaysOnTop })),
+      ),
+    )
+    .catch(() => undefined)
+  await ideBridge.start().catch(() => undefined)
   await automations.load()
   await platform.load()
   automations.startScheduler()
@@ -797,7 +979,8 @@ async function main(): Promise<void> {
     automations.shutdown()
     previews.shutdown()
     terminal.shutdown()
-    void mcp.shutdown().finally(() => process.exit(0))
+    closeAllRemoteConnections()
+    void Promise.allSettled([ideBridge.shutdown(), mcp.shutdown()]).finally(() => process.exit(0))
   }
   process.on('SIGTERM', shutdown)
 }
@@ -873,6 +1056,7 @@ async function suggestCommitMessage(
   checkpoints: CheckpointStore,
   workspace: string | undefined,
   conversationId?: string,
+  onBeforeModelCall?: (provider: ProviderConfig, model: string) => Promise<void>,
 ): Promise<string> {
   const changes = await computeWorkspaceChanges(chats, checkpoints, workspace ?? settings.get().workspace, conversationId)
   if (changes.items.length === 0) return ''
@@ -882,9 +1066,13 @@ async function suggestCommitMessage(
       ? `chore: update ${names.join(', ')}`
       : `chore: update ${names.slice(0, 2).join(', ')} and ${changes.items.length - 2} more files`
 
-  const provider = settings.activeProvider()
-  if (!provider || !provider.hasKey) return fallback
+  const conv = conversationId ? await chats.get(conversationId) : null
+  const resolved = resolveConversationTarget(settings.listProviders(), settings.get().activeProviderId, conv)
+  const provider = resolved?.provider ?? settings.activeProvider()
+  const model = resolved?.model ?? provider?.model ?? ''
+  if (!provider || !provider.hasKey || !model) return fallback
   try {
+    await onBeforeModelCall?.(provider, model)
     const apiKey = await settings.providerKey(provider.id)
     const endpoint = endpointFor(provider, apiKey)
     const diffSnippet = changes.items
@@ -895,7 +1083,7 @@ async function suggestCommitMessage(
       provider.protocol,
       endpoint,
       {
-        model: provider.model,
+        model,
         system:
           'Generate ONE concise single-line Conventional Commit subject line (<= 72 chars, no quotes, no markdown fences, lowercase prefix like feat:, fix:, refactor:, chore:, docs:).',
         messages: [{ role: 'user', text: diffSnippet }],

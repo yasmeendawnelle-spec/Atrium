@@ -32,7 +32,16 @@ import {
   X,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import type { DiffReviewComment, FileChangeEntry, ImageAttachment, WorkspaceChanges, WorkspaceFilePreview } from '@shared/types.ts'
+import type {
+  CodeReviewResult,
+  DiffReviewComment,
+  FileChangeEntry,
+  ImageAttachment,
+  ReviewScope,
+  WorkspaceChanges,
+  WorkspaceFilePreview,
+} from '@shared/types.ts'
+import { useFeatureText } from '../locales/features.ts'
 import type { ParsedArtifact } from '../lib/artifacts.ts'
 import { buildSplitDiffRows, parseUnifiedDiff, type ParsedDiffLine } from '../lib/diff.ts'
 import { highlightCode } from '../lib/highlight.ts'
@@ -524,6 +533,11 @@ export function StudioDrawer({
   onCreatePr,
   onSuggestCommitMessage,
   onMergeWorktree,
+  aiReview,
+  aiReviewLoading,
+  onRunAiReview,
+  onClearAiReview,
+  onFixAiReviewFindings,
   files,
   draftFiles,
   onToggleDraftFile,
@@ -559,6 +573,11 @@ export function StudioDrawer({
   onCreatePr?: () => Promise<void>
   onSuggestCommitMessage?: () => Promise<string>
   onMergeWorktree?: (opts: { commitMessage?: string; cleanupWorktree: boolean }) => Promise<boolean>
+  aiReview?: CodeReviewResult | null
+  aiReviewLoading?: boolean
+  onRunAiReview?: (scope?: ReviewScope) => void
+  onClearAiReview?: () => void
+  onFixAiReviewFindings?: (result: CodeReviewResult, findingIds?: string[]) => void
   files: string[]
   draftFiles: string[]
   onToggleDraftFile: (relPath: string) => void
@@ -569,6 +588,8 @@ export function StudioDrawer({
   onAttachBrowserScreenshot?: (image: ImageAttachment) => void
 }) {
   const { t } = useTranslation()
+  const ft = useFeatureText()
+  const [reviewScope, setReviewScope] = useState<ReviewScope>('uncommitted')
   const terminalSessions = useStore((s) => s.terminalSessions)
   const runningTerminals = terminalSessions.filter((s) => s.status === 'running').length
   const browserOpen = useStore((s) => Boolean(browserSnapshotFor(s, chatId ?? s.activeChatId)?.open))
@@ -1029,6 +1050,18 @@ export function StudioDrawer({
                   )}
                 </div>
                 <div className="studio-changes-actions">
+                  {workspace && onRunAiReview && (
+                    <button
+                      type="button"
+                      className={`btn btn-small studio-ai-review-btn${aiReview ? ' active' : ''}`}
+                      disabled={Boolean(aiReviewLoading)}
+                      onClick={() => onRunAiReview(reviewScope)}
+                      title={ft('review.slashDesc')}
+                    >
+                      <Sparkles size={12} className={aiReviewLoading ? 'spin-slow' : undefined} />
+                      <span>{aiReviewLoading ? ft('review.running') : ft('review.btn')}</span>
+                    </button>
+                  )}
                   {changes?.isGit && onPushGit && (
                     <button
                       type="button"
@@ -1196,6 +1229,164 @@ export function StudioDrawer({
                     <span>{t('studio.gitCommitBtn')}</span>
                   </button>
                 </form>
+              )}
+
+              {(aiReviewLoading || aiReview) && (
+                <div className="studio-ai-review-panel">
+                  <div className="studio-ai-review-head">
+                    <div className="studio-ai-review-title">
+                      <Sparkles size={13} className={aiReviewLoading ? 'spin-slow' : undefined} />
+                      <strong>{ft('review.title')}</strong>
+                      {aiReview && !aiReviewLoading && (
+                        <span className={`studio-ai-verdict verdict-${aiReview.verdict}`}>
+                          {ft(`review.verdict.${aiReview.verdict}`)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="studio-ai-review-controls">
+                      {changes?.isGit && onRunAiReview && (
+                        <div className="studio-ai-scope-tabs" role="tablist">
+                          {(['uncommitted', 'branch'] as const).map((sc) => {
+                            const activeScope = (aiReview?.scope ?? reviewScope) === sc
+                            return (
+                              <button
+                                key={sc}
+                                type="button"
+                                role="tab"
+                                aria-selected={activeScope}
+                                className={`studio-ai-scope-btn${activeScope ? ' active' : ''}`}
+                                disabled={Boolean(aiReviewLoading)}
+                                onClick={() => {
+                                  setReviewScope(sc)
+                                  onRunAiReview(sc)
+                                }}
+                              >
+                                {ft(sc === 'branch' ? 'review.scopeBranch' : 'review.scopeUncommitted')}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                      {onRunAiReview && !aiReviewLoading && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => onRunAiReview(aiReview?.scope ?? reviewScope)}
+                          title={ft('review.rerun')}
+                          aria-label={ft('review.rerun')}
+                        >
+                          <RefreshCw size={12} />
+                        </button>
+                      )}
+                      {onClearAiReview && !aiReviewLoading && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={onClearAiReview}
+                          title={t('common.close')}
+                          aria-label={t('common.close')}
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {aiReviewLoading ? (
+                    <p className="studio-ai-review-summary is-loading">{ft('review.running')}</p>
+                  ) : (
+                    aiReview && (
+                      <>
+                        <p className="studio-ai-review-summary">{aiReview.summary}</p>
+                        <div className="studio-ai-review-meta">
+                          <span>
+                            {ft('review.meta', {
+                              files: aiReview.filesReviewed,
+                              model: aiReview.model,
+                              sec: (aiReview.durationMs / 1000).toFixed(1),
+                            })}
+                          </span>
+                          {aiReview.findings.length > 0 && onFixAiReviewFindings && (
+                            <button
+                              type="button"
+                              className="btn btn-small btn-primary"
+                              onClick={() => onFixAiReviewFindings(aiReview)}
+                            >
+                              <Send size={11} />
+                              <span>{ft('review.fixAll', { count: aiReview.findings.length })}</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {aiReview.findings.length > 0 && (
+                          <div className="studio-ai-findings">
+                            {aiReview.findings.map((f) => {
+                              const loc = f.line ? `${f.path}:L${f.line}` : f.path
+                              return (
+                                <div key={f.id} className={`studio-ai-finding sev-${f.severity}`}>
+                                  <div className="studio-ai-finding-head">
+                                    <span className={`studio-ai-sev sev-${f.severity}`}>
+                                      {ft(`review.severity.${f.severity}`)}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="studio-ai-loc"
+                                      onClick={() => {
+                                        if (changes?.items.some((it) => it.path === f.path)) {
+                                          setExpandedDiffs((prev) => ({ ...prev, [f.path]: true }))
+                                        } else {
+                                          void onPreviewFile(f.path)
+                                        }
+                                      }}
+                                      title={loc}
+                                    >
+                                      {loc}
+                                    </button>
+                                  </div>
+                                  <strong className="studio-ai-finding-title">{f.title}</strong>
+                                  <p className="studio-ai-finding-body">{f.body}</p>
+                                  {f.suggestion && <p className="studio-ai-finding-fix">{f.suggestion}</p>}
+                                  <div className="studio-ai-finding-acts">
+                                    {onAddReviewComment && f.line !== undefined && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-small"
+                                        onClick={() => {
+                                          onAddReviewComment({
+                                            path: f.path,
+                                            side: 'new',
+                                            line: f.line!,
+                                            snippet: '',
+                                            body: `[${f.severity.toUpperCase()}] ${f.title}: ${f.body}${f.suggestion ? ` (Fix: ${f.suggestion})` : ''}`,
+                                          })
+                                          setExpandedDiffs((prev) => ({ ...prev, [f.path]: true }))
+                                          toast(ft('review.pinnedToast', { path: loc }))
+                                        }}
+                                      >
+                                        <MessageSquarePlus size={11} />
+                                        <span>{ft('review.pinComment')}</span>
+                                      </button>
+                                    )}
+                                    {onFixAiReviewFindings && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-small"
+                                        onClick={() => onFixAiReviewFindings(aiReview, [f.id])}
+                                      >
+                                        <Send size={11} />
+                                        <span>{ft('review.fixOne')}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </>
+                    )
+                  )}
+                </div>
               )}
 
               {!workspace ? (

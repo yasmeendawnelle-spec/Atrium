@@ -8,6 +8,7 @@ import { KnowledgeBaseManager } from '../core/knowledge.ts'
 import { McpManager } from '../core/mcp/manager.ts'
 import { MemoryStore } from '../core/memory.ts'
 import { configureNetwork } from '../core/net.ts'
+import { closeAllRemoteConnections, isRemoteWorkspaceUri } from '../core/remoteClient.ts'
 import { PluginManager } from '../core/plugins.ts'
 import { PreviewServerManager } from '../core/preview.ts'
 import { orchestratorDirective } from '../core/orchestrator.ts'
@@ -16,17 +17,19 @@ import { bindSecrets } from '../core/secrets.ts'
 import { SettingsStore } from '../core/settings.ts'
 import { TerminalManager } from '../core/terminal.ts'
 import { CheckpointStore } from '../core/tools/changes.ts'
+import { CustomAgentsManager } from '../core/tools/customAgents.ts'
 import { invalidateWorkspaceFilesCache } from '../core/tools/files.ts'
 import { createGitWorktree, getGitChanges, getGitRepoStatus } from '../core/tools/git.ts'
 import { SkillsManager } from '../core/tools/skills.ts'
 import { newId } from '../core/store.ts'
-import { isLocalProviderUrl } from '../shared/orchestrator.ts'
+import { isLocalProviderUrl, resolveConversationTarget } from '../shared/orchestrator.ts'
 import type {
   AgentEvent,
   AgentMode,
   ApprovalDecision,
   ApprovalRequest,
   Conversation,
+  CustomAgentInfo,
   FileChangeEntry,
   McpServerStatus,
   ProviderConfig,
@@ -85,6 +88,7 @@ export class CliRuntime {
   readonly knowledge: KnowledgeBaseManager
   readonly plugins: PluginManager
   readonly skills: SkillsManager
+  readonly customAgents: CustomAgentsManager
   readonly previews: PreviewServerManager
   readonly agent: AgentLoop
   readonly fleet: WorktreeFleetManager
@@ -102,7 +106,11 @@ export class CliRuntime {
   constructor(opts: CliRuntimeOptions = {}) {
     this.homeDir = opts.homeDir ? resolve(opts.homeDir) : resolveCliHome()
     this.dataDir = join(this.homeDir, 'data')
-    this.workspace = opts.workspace ? resolve(opts.workspace) : process.cwd()
+    this.workspace = opts.workspace
+      ? isRemoteWorkspaceUri(opts.workspace)
+        ? opts.workspace.trim()
+        : resolve(opts.workspace)
+      : process.cwd()
     this.requireAccountFlag = opts.requireAccount !== false
     this.autoApproveFlag = Boolean(opts.autoApprove)
     this.noPersistenceFlag = Boolean(opts.noPersistence)
@@ -153,6 +161,14 @@ export class CliRuntime {
       },
       getPluginSources: () => this.plugins.activeSkillSources(),
     })
+    this.customAgents = new CustomAgentsManager({
+      appDir: this.homeDir,
+      getDisabled: () => this.settings.get().disabledAgents ?? [],
+      setDisabled: (disabledAgents) => {
+        void this.settings.update({ disabledAgents })
+      },
+      getPluginSources: () => this.plugins.activeAgentSources(),
+    })
 
     const customSystemPrompt: typeof systemPrompt = (ws, notes, spOpts) => {
       if (opts.systemPromptOverride?.trim()) {
@@ -175,6 +191,7 @@ export class CliRuntime {
       dataDir: this.dataDir,
       checkpoints: this.checkpoints,
       skills: this.skills,
+      customAgents: this.customAgents,
       plugins: this.plugins,
       terminal: this.terminal,
       memory: this.memory,
@@ -282,14 +299,19 @@ export class CliRuntime {
       this.account.load(),
       this.plugins.load(),
       this.memory.load(),
-      this.mcp.load({ connect: this.connectMcpFlag && !this.deferMcpFlag }),
+      this.mcp.load({
+        connect: this.connectMcpFlag && !this.deferMcpFlag,
+        lazyStdio: cfg.mcpLazyLoad !== false,
+      }),
     ])
     this.initialized = true
   }
 
   /** Spawns the enabled MCP servers held back by `deferMcpConnect`. Safe to call more than once. */
   startMcp(): void {
-    if (this.connectMcpFlag && !this.disposed) this.mcp.connectEnabled()
+    if (this.connectMcpFlag && !this.disposed) {
+      this.mcp.connectEnabled({ lazyStdio: this.settings.get().mcpLazyLoad !== false })
+    }
   }
 
   async applyOverrides(opts: {
@@ -304,7 +326,7 @@ export class CliRuntime {
     workspace?: string
   }): Promise<void> {
     if (opts.workspace) {
-      this.workspace = resolve(opts.workspace)
+      this.workspace = isRemoteWorkspaceUri(opts.workspace) ? opts.workspace.trim() : resolve(opts.workspace)
     }
     const patch: {
       agentMode?: AgentMode
@@ -514,6 +536,7 @@ export class CliRuntime {
         }
       }
 
+      const activeProvider = this.settings.activeProvider()
       if (this.noPersistenceFlag) {
         const now = Date.now()
         conversation = {
@@ -522,14 +545,16 @@ export class CliRuntime {
           createdAt: now,
           updatedAt: now,
           workspace: this.workspace,
-          providerId: this.settings.activeProvider()?.id,
+          providerId: activeProvider?.id,
+          ...(activeProvider?.model ? { model: activeProvider.model } : {}),
           ...worktreeMeta,
           messages: [],
         }
       } else {
         conversation = await this.chats.create({
           workspace: this.workspace,
-          providerId: this.settings.activeProvider()?.id,
+          providerId: activeProvider?.id,
+          model: activeProvider?.model,
           ...worktreeMeta,
         })
       }
@@ -549,9 +574,9 @@ export class CliRuntime {
   }
 
   async runTurn(conversation: Conversation, prompt: string): Promise<TurnOutcome> {
-    const active = this.settings.activeProvider()
-    if (active?.managedBy === 'relaypulse') {
-      await this.account.ensureKeyGroupForModel(active.model).catch(() => undefined)
+    const resolved = resolveConversationTarget(this.settings.listProviders(), this.settings.get().activeProviderId, conversation)
+    if (resolved?.provider.managedBy === 'relaypulse') {
+      await this.account.ensureKeyGroupForModel(resolved.model).catch(() => undefined)
     }
 
     let outcome: TurnOutcome = { reason: 'done' }
@@ -617,6 +642,10 @@ export class CliRuntime {
     return this.skills.list(this.workspace)
   }
 
+  async listCustomAgents(): Promise<CustomAgentInfo[]> {
+    return this.customAgents.list(this.workspace)
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
@@ -624,6 +653,7 @@ export class CliRuntime {
     await this.previews.stopAll().catch(() => undefined)
     this.previews.shutdown()
     this.terminal.shutdown()
+    closeAllRemoteConnections()
     await this.mcp.shutdown().catch(() => undefined)
   }
 }

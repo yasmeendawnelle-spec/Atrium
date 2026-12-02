@@ -4,6 +4,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { FileChangeEntry } from '../../shared/types.ts'
 import { readJson, removeFile, writeJson } from '../store.ts'
+import { callRemoteWorkspace, isRemoteWorkspaceUri } from '../remoteClient.ts'
 import { countDiffLines } from './git.ts'
 import { buildCompactDiff } from './patch.ts'
 import { resolveInside, resolveInsideReal, WorkspaceError } from './workspace.ts'
@@ -47,6 +48,12 @@ async function resolveSafeWrite(workspace: string, rel: string): Promise<string>
 
 export async function snapshotExistingFile(workspace: string, relPath: string): Promise<CheckpointSnapshot> {
   const clean = normRel(relPath)
+  if (isRemoteWorkspaceUri(workspace)) {
+    const res = await callRemoteWorkspace<{ exists: boolean; content?: string }>(workspace, 'files.readRaw', {
+      path: clean,
+    }).catch((): { exists: boolean; content?: string } => ({ exists: false }))
+    return res.exists ? { path: clean, beforeExists: true, beforeContent: res.content ?? '' } : { path: clean, beforeExists: false }
+  }
   try {
     const abs = await resolveInsideReal(workspace, clean)
     const content = await readFile(abs, 'utf8')
@@ -149,12 +156,20 @@ export class CheckpointStore {
     for (const item of stored) {
       let currentExists = false
       let currentContent: string | undefined
-      try {
-        const abs = await resolveInsideReal(workspace, item.path)
-        currentContent = await readFile(abs, 'utf8')
-        currentExists = true
-      } catch {
-        currentExists = false
+      if (isRemoteWorkspaceUri(workspace)) {
+        const res = await callRemoteWorkspace<{ exists: boolean; content?: string }>(workspace, 'files.readRaw', {
+          path: item.path,
+        }).catch((): { exists: boolean; content?: string } => ({ exists: false }))
+        currentExists = res.exists
+        currentContent = res.content
+      } else {
+        try {
+          const abs = await resolveInsideReal(workspace, item.path)
+          currentContent = await readFile(abs, 'utf8')
+          currentExists = true
+        } catch {
+          currentExists = false
+        }
       }
 
       if (!item.beforeExists && !currentExists) continue
@@ -189,6 +204,25 @@ export class CheckpointStore {
     workspace: string,
     item: Pick<CheckpointSnapshot, 'path' | 'fromPath' | 'beforeExists' | 'beforeContent'>,
   ): Promise<void> {
+    if (isRemoteWorkspaceUri(workspace)) {
+      if (item.fromPath && item.fromPath !== item.path) {
+        await callRemoteWorkspace(workspace, 'files.deleteFile', { path: item.path }).catch(() => undefined)
+        if (item.beforeExists) {
+          await callRemoteWorkspace(workspace, 'files.writeApproved', {
+            path: item.fromPath,
+            content: item.beforeContent ?? '',
+          })
+        }
+      } else if (item.beforeExists) {
+        await callRemoteWorkspace(workspace, 'files.writeApproved', {
+          path: item.path,
+          content: item.beforeContent ?? '',
+        })
+      } else {
+        await callRemoteWorkspace(workspace, 'files.deleteFile', { path: item.path })
+      }
+      return
+    }
     if (item.fromPath && item.fromPath !== item.path) {
       const curAbs = await resolveSafeWrite(workspace, item.path)
       await rm(curAbs, { force: true }).catch(() => undefined)

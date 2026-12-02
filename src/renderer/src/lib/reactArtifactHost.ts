@@ -82,16 +82,24 @@ const TAILWIND_OFFLINE_CSS = `
   .border-amber-200{border-color:rgba(245,158,11,0.35)}.border-rose-200,.border-red-200{border-color:rgba(239,68,68,0.35)}
 `
 
-export function buildReactArtifactHtml(source: string, runtimeBundle: string, dark: boolean): string {
+export function buildReactArtifactHtml(
+  source: string,
+  runtimeBundle: string,
+  dark: boolean,
+  bridgeBootstrapScript?: string,
+): string {
   const safeRuntime = runtimeBundle.replace(/<\/(script)/gi, '<\\/$1')
   const safeSourceJson = JSON.stringify(source).replace(/<\/(script)/gi, '<\\/$1')
+  const bridgeTag = bridgeBootstrapScript
+    ? `<script>${bridgeBootstrapScript.replace(/<\/(script)/gi, '<\\/$1')}</script>\n`
+    : ''
   return `<!doctype html>
 <html data-theme="${dark ? 'dark' : 'light'}">
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="${ARTIFACT_META_CSP}" />
 <style>${TAILWIND_OFFLINE_CSS}</style>
-</head>
+${bridgeTag}</head>
 <body>
 <div id="root"></div>
 <script>${safeRuntime}</script>

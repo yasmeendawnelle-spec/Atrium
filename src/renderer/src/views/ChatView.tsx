@@ -23,28 +23,32 @@ import { useTranslation } from 'react-i18next'
 import {
   normalizeAgentMode,
   type AgentMode,
+  type CodeReviewResult,
   type DiffReviewComment,
   type DocumentAttachment,
   type GitRepoStatus,
   type ImageAttachment,
   type QueuedMessage,
+  type ReviewScope,
   type WorkspaceChanges,
   type WorkspaceFilePreview,
   type WorkScene,
 } from '@shared/types.ts'
 import { groupModelsByVendor, type ModelVendorGroup } from '@shared/relaypulse.ts'
-import { resolveOrchestratorExecutor, shortModelLabel } from '@shared/orchestrator.ts'
+import { resolveConversationTarget, resolveOrchestratorExecutor, shortModelLabel } from '@shared/orchestrator.ts'
 import { derivePlanFromMessages, getPlanStats, UPDATE_PLAN_TOOL_NAME } from '@shared/plan.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
 import { extractConversationArtifacts, extractLiveArtifactsTail, type ParsedArtifact } from '../lib/artifacts.ts'
 import { computeContextBreakdown } from '../lib/contextUsage.ts'
 import {
   cancelQueuedMessage,
+  clearChatPlan,
   compactChat,
   forkChat,
   newChat,
   regenerateChat,
   rewindChatTurn,
+  selectModelForChat,
   sendMessage,
   steerQueuedMessage,
   stopChat,
@@ -71,12 +75,15 @@ import {
   setState,
   subscribeStream,
   toast,
+  toggleDesktopControlEnabled,
   updateDraft,
   useStore,
 } from '../lib/store.ts'
 import { useFeatureText } from '../locales/features.ts'
 import { ApprovalCard } from '../components/ApprovalCard.tsx'
 import { Composer, type SlashAction } from '../components/Composer.tsx'
+import { DesktopControlToggle } from '../components/DesktopControlToggle.tsx'
+import { IdeCompanionPill } from '../components/IdeCompanionPill.tsx'
 import { Dialog } from '../components/Dialog.tsx'
 import { EffortMeter, EffortSlider } from '../components/EffortSlider.tsx'
 import { OrchestratorChip, OrchestratorToggle } from '../components/Orchestrator.tsx'
@@ -113,12 +120,17 @@ function ModelPicker({ direction = 'up' }: { direction?: 'up' | 'down' }) {
   const providers = useStore((s) => s.providers)
   const activeId = useStore((s) => s.settings?.activeProviderId ?? s.providers[0]?.id)
   const chatId = useStore((s) => s.activeChatId)
+  const conversation = useStore((s) => (chatId ? s.conversations[chatId] : undefined))
+  const chatMeta = useStore((s) => (chatId ? s.chats.find((c) => c.id === chatId) : undefined))
   const effort = useStore((s) => s.settings?.reasoningEffort ?? 'auto')
   const ultracode = useStore((s) => s.settings?.ultracode === true)
   const orchestratorOn = useStore((s) => s.settings?.orchestratorEnabled === true)
   const orchestratorExecutorProviderId = useStore((s) => s.settings?.orchestratorExecutorProviderId)
   const orchestratorExecutorModel = useStore((s) => s.settings?.orchestratorExecutorModel)
-  const active = providers.find((p) => p.id === activeId) ?? providers[0]
+  const resolvedTarget = resolveConversationTarget(providers, activeId, chatId ? (conversation ?? chatMeta) : null)
+  const active = resolvedTarget
+    ? { ...resolvedTarget.provider, model: resolvedTarget.model }
+    : (providers.find((p) => p.id === activeId) ?? providers[0])
   const [open, setOpen] = useState(false)
   const [modelQuery, setModelQuery] = useState('')
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({})
@@ -318,9 +330,7 @@ function ModelPicker({ direction = 'up' }: { direction?: 'up' | 'down' }) {
                                       setModelQuery('')
                                       setExpandedProviders({})
                                       setExpandedVendors({})
-                                      const next = await call('providers.selectModel', p.id, modelId)
-                                      setState(next)
-                                      if (chatId) void call('chats.setProvider', chatId, p.id).catch(() => undefined)
+                                      await selectModelForChat(chatId, p.id, modelId)
                                     }}
                                   >
                                     <span className="model-option-dot" aria-hidden />
@@ -454,6 +464,15 @@ export function ChatView() {
   const providers = useStore((s) => s.providers)
   const activeProviderId = useStore((s) => s.settings?.activeProviderId ?? s.providers[0]?.id)
   const activeProvider = providers.find((p) => p.id === activeProviderId) ?? providers[0]
+  const chatMeta = useStore((s) => (chatId ? s.chats.find((c) => c.id === chatId) : undefined))
+  const effectiveTarget = useMemo(
+    () => resolveConversationTarget(providers, activeProviderId, chatId ? (conversation ?? chatMeta) : null),
+    [providers, activeProviderId, chatId, conversation, chatMeta],
+  )
+  const effectiveProvider = useMemo(
+    () => (effectiveTarget ? { ...effectiveTarget.provider, model: effectiveTarget.model } : activeProvider),
+    [effectiveTarget, activeProvider],
+  )
   const hasProvider = providers.length > 0
   const globalWorkspace = useStore((s) => s.settings?.workspace)
   const workspace = conversation?.workspace ?? globalWorkspace
@@ -475,13 +494,13 @@ export function ChatView() {
   const orchestratorExecutorModel = useStore((s) => s.settings?.orchestratorExecutorModel)
   const resolvedExecutor = useMemo(
     () =>
-      activeProvider
-        ? resolveOrchestratorExecutor(providers, activeProvider, {
+      effectiveProvider
+        ? resolveOrchestratorExecutor(providers, effectiveProvider, {
             orchestratorExecutorProviderId,
             orchestratorExecutorModel,
           })
         : null,
-    [providers, activeProvider, orchestratorExecutorProviderId, orchestratorExecutorModel],
+    [providers, effectiveProvider, orchestratorExecutorProviderId, orchestratorExecutorModel],
   )
   const changesRevision = useStore((s) => s.changesRevision)
   const terminalSessions = useStore((s) => s.terminalSessions)
@@ -502,6 +521,8 @@ export function ChatView() {
   const [workspaceGit, setWorkspaceGit] = useState<GitRepoStatus | null>(null)
   const [changes, setChanges] = useState<WorkspaceChanges | null>(null)
   const [changesLoading, setChangesLoading] = useState(false)
+  const [aiReview, setAiReview] = useState<CodeReviewResult | null>(null)
+  const [aiReviewLoading, setAiReviewLoading] = useState(false)
   const [preview, setPreview] = useState<WorkspaceFilePreview | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [chatSearch, setChatSearch] = useState('')
@@ -523,8 +544,10 @@ export function ChatView() {
   const activePlan = useMemo(() => {
     if (live.plan !== undefined) return live.plan ?? undefined
     if (conversation?.plan) return conversation.plan
-    return conversation?.messages ? derivePlanFromMessages(conversation.messages) : undefined
-  }, [live.plan, conversation?.plan, conversation?.messages])
+    return conversation?.messages
+      ? derivePlanFromMessages(conversation.messages, conversation.planClearedMessageCount ?? 0)
+      : undefined
+  }, [live.plan, conversation?.plan, conversation?.messages, conversation?.planClearedMessageCount])
   const activePlanStats = useMemo(() => (activePlan ? getPlanStats(activePlan) : null), [activePlan])
 
   useEffect(() => {
@@ -718,6 +741,47 @@ export function ChatView() {
     void sendMessage(t('mode.approvePrompt'))
   }
 
+  const handleRunAiReview = async (scope: ReviewScope = 'uncommitted') => {
+    if (!workspace || aiReviewLoading) return
+    setStudioTab('changes')
+    setStudioOpen(true)
+    if (chatId) userClosedStudio.current[chatId] = false
+    setAiReviewLoading(true)
+    try {
+      const res = await call('workspace.aiReview', {
+        workspace,
+        conversationId: chatId ?? undefined,
+        scope,
+      })
+      setAiReview(res)
+    } catch (err) {
+      toast(errorMessage(err), 'error')
+    } finally {
+      setAiReviewLoading(false)
+    }
+  }
+
+  const handleFixAiReviewFindings = (result: CodeReviewResult, findingIds?: string[]) => {
+    const selected =
+      findingIds && findingIds.length > 0
+        ? result.findings.filter((f) => findingIds.includes(f.id))
+        : result.findings
+    if (selected.length === 0) return
+    const lines: string[] = [
+      `Please fix the following ${selected.length === 1 ? 'issue' : `${selected.length} issues`} identified by AI Code Review:`,
+      '',
+    ]
+    selected.forEach((f, idx) => {
+      const loc = f.line ? `${f.path}:L${f.line}${f.endLine && f.endLine > f.line ? `-L${f.endLine}` : ''}` : f.path
+      lines.push(`${idx + 1}. [${f.severity.toUpperCase()}] \`${loc}\` — **${f.title}**`)
+      lines.push(`   ${f.body}`)
+      if (f.suggestion) lines.push(`   Suggested fix: ${f.suggestion}`)
+      lines.push('')
+    })
+    lines.push('Inspect the relevant files, apply minimal and clean fixes, and verify with typecheck/tests if applicable.')
+    void sendMessage(lines.join('\n'))
+  }
+
   const handleSlash = async (action: SlashAction) => {
     if (action === 'plan') {
       togglePlanMode()
@@ -738,6 +802,13 @@ export function ChatView() {
       setStudioTab('browser')
       setStudioOpen(true)
       if (chatId) userClosedStudio.current[chatId] = false
+    } else if (action === 'desktop') {
+      const s = getState().settings
+      const cur =
+        s?.computerUseEnabled !== false && (s?.desktopControlEnabled === true || s?.computerUseMode === 'desktop')
+      const next = !cur
+      await toggleDesktopControlEnabled(next)
+      toast(next ? t('chat.desktopEnabledToast') : t('chat.desktopDisabledToast'))
     } else if (action === 'remember') {
       setState({ knowledgeTab: 'memory' })
       navigate({ view: 'knowledge', chatId })
@@ -751,9 +822,9 @@ export function ChatView() {
       const next = !orchestratorOn
       setState({ settings: await call('settings.update', { orchestratorEnabled: next }) })
       toast(
-        next && activeProvider && resolvedExecutor
+        next && effectiveProvider && resolvedExecutor
           ? ft('orchestrator.toggledOn', {
-              planner: shortModelLabel(activeProvider.model),
+              planner: shortModelLabel(effectiveProvider.model),
               executor: shortModelLabel(resolvedExecutor.model),
             })
           : ft('orchestrator.toggledOff'),
@@ -764,6 +835,8 @@ export function ChatView() {
       toast(ft(next ? 'ultracode.toggledOn' : 'ultracode.toggledOff'))
     } else if (action === 'import') {
       openSessionImportModal()
+    } else if (action === 'review') {
+      await handleRunAiReview('uncommitted')
     }
   }
 
@@ -939,14 +1012,14 @@ export function ChatView() {
     () =>
       computeContextBreakdown({
         conversation,
-        model: activeProvider?.model,
+        model: effectiveProvider?.model,
         hasWorkspace: Boolean(workspace),
         mcpToolCount,
         skillCount: enabledSkillCount,
         autoCompact,
         contextWindowTokens,
       }),
-    [conversation, activeProvider?.model, workspace, mcpToolCount, enabledSkillCount, autoCompact, contextWindowTokens],
+    [conversation, effectiveProvider?.model, workspace, mcpToolCount, enabledSkillCount, autoCompact, contextWindowTokens],
   )
 
   const searchMatches = useMemo(() => {
@@ -967,7 +1040,9 @@ export function ChatView() {
     setSearchOpen(false)
     setChatSearch('')
     setSearchCursor(0)
-  }, [chatId])
+    setAiReview(null)
+    setAiReviewLoading(false)
+  }, [chatId, workspace])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1025,6 +1100,7 @@ export function ChatView() {
   const makeComposer = (direction: 'up' | 'down') => (
     <Composer
       busy={live.busy}
+      stopping={Boolean(live.stopping)}
       disabled={!hasProvider || compacting}
       compact={hasConversationContent}
       workspace={workspace}
@@ -1105,9 +1181,20 @@ export function ChatView() {
       }
       trailing={
         <>
-          {orchestratorOn && activeProvider && resolvedExecutor && (
+          <DesktopControlToggle disabled={!hasProvider || compacting} />
+          <IdeCompanionPill
+            workspace={workspace}
+            direction={direction}
+            onInsertPrompt={(snippet) =>
+              updateDraft(chatId, (cur) => ({
+                ...cur,
+                text: cur.text.trim() ? `${cur.text.trim()}\n\n${snippet}` : snippet,
+              }))
+            }
+          />
+          {orchestratorOn && effectiveProvider && resolvedExecutor && (
             <OrchestratorChip
-              plannerModel={activeProvider.model}
+              plannerModel={effectiveProvider.model}
               executorModel={resolvedExecutor.model}
               onOpenSettings={() => openSettings('general')}
               onDisable={async () => {
@@ -1371,6 +1458,11 @@ export function ChatView() {
       onCreatePr={handleCreatePr}
       onSuggestCommitMessage={handleSuggestCommit}
       onMergeWorktree={handleMergeWorktree}
+      aiReview={aiReview}
+      aiReviewLoading={aiReviewLoading}
+      onRunAiReview={(scope) => void handleRunAiReview(scope)}
+      onClearAiReview={() => setAiReview(null)}
+      onFixAiReviewFindings={handleFixAiReviewFindings}
       files={drawerFiles}
       draftFiles={draft.files}
       onToggleDraftFile={toggleAttached}
@@ -1564,8 +1656,8 @@ export function ChatView() {
                 <span className="studio-pill-scene">{t(`scene.${workScene}`)}</span>
                 <span className="pill-sep">·</span>
                 <span>
-                  {activeProvider
-                    ? `${activeProvider.managedBy === 'relaypulse' && activeProvider.name === 'RelayPulse' ? 'Atrium Cloud' : activeProvider.name} · ${activeProvider.model}`
+                  {effectiveProvider
+                    ? `${effectiveProvider.managedBy === 'relaypulse' && effectiveProvider.name === 'RelayPulse' ? 'Atrium Cloud' : effectiveProvider.name} · ${effectiveProvider.model}`
                     : 'Atrium Studio'}
                 </span>
                 {workspaceName && (
@@ -1733,7 +1825,7 @@ export function ChatView() {
               chatId={chatId}
               messages={conversation.messages}
               live={live}
-              modelName={activeProvider?.model}
+              modelName={effectiveProvider?.model}
               artifacts={artifacts}
               activeArtifactUid={studioOpen ? selectedArtifactUid : null}
               searchQuery={searchOpen ? chatSearch : undefined}
@@ -1754,7 +1846,7 @@ export function ChatView() {
                 oculus={oculus}
                 label={thinkingLabel}
                 orchestrator={
-                  !compacting && !isAutoCompacting && live.orchestrator
+                  orchestratorOn && !compacting && !isAutoCompacting && live.orchestrator
                     ? { phase: live.orchestrator.phase, model: live.orchestrator.model }
                     : undefined
                 }
@@ -1769,7 +1861,14 @@ export function ChatView() {
               </button>
             )}
             {activePlan && activePlan.steps.length > 0 && (
-              <PlanProgressCard chatId={chatId} plan={activePlan} busy={live.busy} />
+              <PlanProgressCard
+                chatId={chatId}
+                plan={activePlan}
+                busy={live.busy}
+                endReason={live.endReason}
+                isPlanMode={agentMode === 'plan'}
+                onDismiss={() => chatId && void clearChatPlan(chatId)}
+              />
             )}
             {notice}
             {makeComposer('up')}

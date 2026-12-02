@@ -1,5 +1,6 @@
 // Main-process OS Desktop Computer Use controller: multi-monitor screen capture,
-// coordinate translation, cross-platform input dispatch, floating always-on-top stop HUD, and panic shortcut.
+// coordinate translation, dedicated Atrium virtual desktop cursor overlay, cursorless input dispatch,
+// floating always-on-top stop HUD, and panic shortcut.
 import { app, BrowserWindow, desktopCapturer, globalShortcut, nativeTheme, screen, type Display } from 'electron'
 import {
   computeScreenshotDimensions,
@@ -11,6 +12,7 @@ import type {
   ComputerUseHudState,
   DesktopDisplayInfo,
   DesktopKeyboardInput,
+  DesktopMouseAction,
   DesktopMouseInput,
   DesktopSnapshot,
   DesktopWindowInfo,
@@ -19,6 +21,12 @@ import type {
 import { DesktopWorker } from './desktopDriver.ts'
 
 const EMERGENCY_STOP_SHORTCUT = 'Alt+Shift+X'
+const CURSOR_WIN_WIDTH = 240
+const CURSOR_WIN_HEIGHT = 80
+const CURSOR_HOTSPOT_X = 20
+const CURSOR_HOTSPOT_Y = 20
+
+type VirtualCursorAction = DesktopMouseAction | 'type' | 'key' | 'hotkey' | 'idle'
 
 function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, (ch) =>
@@ -26,18 +34,146 @@ function escapeHtml(text: string): string {
   )
 }
 
+function formatCursorActionTag(action: VirtualCursorAction, zh: boolean): string {
+  if (zh) {
+    switch (action) {
+      case 'click':
+        return '点击'
+      case 'double_click':
+        return '双击'
+      case 'right_click':
+        return '右键'
+      case 'middle_click':
+        return '中键'
+      case 'drag':
+        return '拖拽'
+      case 'scroll':
+        return '滚动'
+      case 'down':
+        return '按下'
+      case 'up':
+        return '松开'
+      case 'type':
+        return '输入'
+      case 'key':
+      case 'hotkey':
+        return '按键'
+      case 'move':
+        return '移动'
+      default:
+        return '就绪'
+    }
+  }
+  switch (action) {
+    case 'double_click':
+      return 'Double Click'
+    case 'right_click':
+      return 'Right Click'
+    case 'middle_click':
+      return 'Middle Click'
+    case 'click':
+      return 'Click'
+    case 'drag':
+      return 'Drag'
+    case 'scroll':
+      return 'Scroll'
+    case 'down':
+      return 'Mouse Down'
+    case 'up':
+      return 'Mouse Up'
+    case 'type':
+      return 'Type'
+    case 'key':
+    case 'hotkey':
+      return 'Key'
+    case 'move':
+      return 'Move'
+    default:
+      return 'Ready'
+  }
+}
+
+function buildDesktopVirtualCursorHtml(initialPillText: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Atrium Virtual Cursor</title><style>
+    *{box-sizing:border-box;margin:0;padding:0}
+    html,body{width:100%;height:100%;overflow:hidden;background:transparent;pointer-events:none;user-select:none;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+    @keyframes atriumRipple{
+      0%{transform:translate(-50%,-50%) scale(0.32);opacity:0.95}
+      100%{transform:translate(-50%,-50%) scale(2.15);opacity:0}
+    }
+    .root{position:relative;width:100%;height:100%}
+    .ripple{
+      position:absolute;
+      left:${CURSOR_HOTSPOT_X}px;
+      top:${CURSOR_HOTSPOT_Y}px;
+      width:26px;
+      height:26px;
+      border-radius:999px;
+      border:2px solid #d96b43;
+      background:rgba(217,107,67,0.18);
+      animation:atriumRipple 540ms ease-out forwards;
+    }
+    .pointer{
+      position:absolute;
+      left:${CURSOR_HOTSPOT_X - 4}px;
+      top:${CURSOR_HOTSPOT_Y - 3}px;
+      filter:drop-shadow(0 2px 5px rgba(0,0,0,0.38));
+    }
+    .badge{
+      position:absolute;
+      left:${CURSOR_HOTSPOT_X + 14}px;
+      top:${CURSOR_HOTSPOT_Y + 15}px;
+      max-width:${CURSOR_WIN_WIDTH - CURSOR_HOTSPOT_X - 18}px;
+      overflow:hidden;
+      text-overflow:ellipsis;
+      padding:2px 8px;
+      border-radius:999px;
+      background:#1d1c1a;
+      color:#fbfaf7;
+      border:1px solid rgba(255,255,255,0.24);
+      font-size:10.5px;
+      font-weight:600;
+      line-height:15px;
+      white-space:nowrap;
+      box-shadow:0 2px 8px rgba(0,0,0,0.28);
+    }
+  </style></head><body>
+    <div class="root" id="root">
+      <svg class="pointer" width="22" height="22" viewBox="0 0 24 24" fill="none">
+        <path d="M4 3L11.2 20.2L13.7 13.7L20.2 11.2L4 3Z" fill="#d96b43" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>
+      </svg>
+      <span class="badge" id="badge">${escapeHtml(initialPillText)}</span>
+    </div>
+    <script>
+      window.__updateAtriumDesktopCursor = function(pillText, pulse) {
+        var b = document.getElementById('badge');
+        if (b) b.textContent = pillText;
+        var root = document.getElementById('root');
+        if (!root) return;
+        var old = root.querySelector('.ripple');
+        if (old) old.remove();
+        if (pulse) {
+          var r = document.createElement('span');
+          r.className = 'ripple';
+          root.insertBefore(r, root.firstChild);
+        }
+      };
+    </script>
+  </body></html>`
+}
+
 function buildHudHtml(label: string, dark: boolean, zh: boolean): string {
   const bg = dark ? '#1f1e1b' : '#ffffff'
   const fg = dark ? '#f0efe9' : '#22211f'
   const border = dark ? 'rgba(255,255,255,0.16)' : 'rgba(28,25,20,0.14)'
   const badgeBg = dark ? 'rgba(255,255,255,0.08)' : 'rgba(28,25,20,0.06)'
-  const title = label || (zh ? 'Atrium 正在控制桌面' : 'Atrium Computer Use')
+  const title = label || (zh ? 'Atrium 专用光标正在操控桌面' : 'Atrium Virtual Cursor Active')
   const stopText = zh ? '紧急停止' : 'Stop'
-  return `<!doctype html><html><head><meta charset="utf-8"><style>
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Atrium HUD</title><style>
     *{box-sizing:border-box;margin:0;padding:0}
     html,body{width:100%;height:100%;overflow:hidden;background:transparent;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;user-select:none}
     .pill{width:100%;height:100%;display:flex;align-items:center;gap:8px;padding:0 10px 0 12px;border-radius:999px;background:${bg};color:${fg};border:1px solid ${border};font-size:12px}
-    .dot{width:8px;height:8px;border-radius:50%;background:#e0533c;flex:none;animation:pulse 1.3s ease-in-out infinite}
+    .dot{width:8px;height:8px;border-radius:50%;background:#d96b43;flex:none;animation:pulse 1.3s ease-in-out infinite}
     @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:0.45;transform:scale(0.82)}}
     .label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
     .kbd{font-size:10px;opacity:0.75;background:${badgeBg};padding:2px 6px;border-radius:6px;font-family:ui-monospace,Consolas,monospace;flex:none}
@@ -90,6 +226,14 @@ export class ComputerController {
   private hudWin: BrowserWindow | null = null
   private hudVisible = false
   private hudLabel = ''
+  private cursorWin: BrowserWindow | null = null
+  private cursorVisible = false
+  private virtualCursor: {
+    dipX: number
+    dipY: number
+    action: VirtualCursorAction
+    updatedAt: number
+  } | null = null
   private shortcutArmed = false
   private aborted = false
 
@@ -158,18 +302,126 @@ export class ComputerController {
     }
   }
 
-  private async safeCursorDip(): Promise<{ x: number; y: number }> {
-    if (process.platform === 'win32') {
-      try {
-        const phys = await this.worker.cursor()
-        if (phys.x !== 0 || phys.y !== 0) {
-          return this.toDipPoint(phys)
-        }
-      } catch {
-        /* fallback to Electron screen API */
-      }
+  private resolveVirtualCursorDip(display: Display): { x: number; y: number } {
+    if (this.virtualCursor) {
+      return { x: this.virtualCursor.dipX, y: this.virtualCursor.dipY }
     }
-    return screen.getCursorScreenPoint()
+    return {
+      x: display.bounds.x + Math.round(display.bounds.width / 2),
+      y: display.bounds.y + Math.round(display.bounds.height / 2),
+    }
+  }
+
+  private async ensureCursorWindow(initialDip: { x: number; y: number }, pillText: string): Promise<BrowserWindow | null> {
+    if (this.skipHud) return null
+    if (this.cursorWin && !this.cursorWin.isDestroyed()) {
+      return this.cursorWin
+    }
+    const win = new BrowserWindow({
+      title: 'Atrium Virtual Cursor',
+      width: CURSOR_WIN_WIDTH,
+      height: CURSOR_WIN_HEIGHT,
+      x: Math.round(initialDip.x - CURSOR_HOTSPOT_X),
+      y: Math.round(initialDip.y - CURSOR_HOTSPOT_Y),
+      frame: false,
+      transparent: true,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      closable: false,
+      skipTaskbar: true,
+      focusable: false,
+      alwaysOnTop: true,
+      hasShadow: false,
+      show: false,
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        spellcheck: false,
+      },
+    })
+    win.setIgnoreMouseEvents(true, { forward: true })
+    win.setAlwaysOnTop(true, 'screen-saver')
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+    this.cursorWin = win
+    const html = buildDesktopVirtualCursorHtml(pillText)
+    await win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => undefined)
+    return !win.isDestroyed() ? win : null
+  }
+
+  private async updateVirtualCursorOverlay(
+    targetDip: { x: number; y: number },
+    action: VirtualCursorAction,
+    opts?: { animate?: boolean; detail?: string },
+  ): Promise<void> {
+    const prev = this.virtualCursor
+    this.virtualCursor = {
+      dipX: Math.round(targetDip.x),
+      dipY: Math.round(targetDip.y),
+      action,
+      updatedAt: Date.now(),
+    }
+    if (this.skipHud) return
+
+    const zh = app.getLocale().toLowerCase().startsWith('zh')
+    const tag = formatCursorActionTag(action, zh)
+    const cleanDetail = opts?.detail?.trim()
+    const pillText = cleanDetail ? `Atrium · ${tag} · ${cleanDetail.slice(0, 18)}` : `Atrium · ${tag}`
+    const isPulse =
+      action === 'click' ||
+      action === 'double_click' ||
+      action === 'right_click' ||
+      action === 'middle_click' ||
+      action === 'drag' ||
+      action === 'scroll' ||
+      action === 'down' ||
+      action === 'type'
+
+    const startDip = prev ? { x: prev.dipX, y: prev.dipY } : targetDip
+    const win = await this.ensureCursorWindow(startDip, pillText)
+    if (!win || win.isDestroyed() || this.aborted) return
+
+    if (!this.cursorVisible) {
+      win.setPosition(Math.round(startDip.x - CURSOR_HOTSPOT_X), Math.round(startDip.y - CURSOR_HOTSPOT_Y), false)
+      win.showInactive()
+      this.cursorVisible = true
+    }
+
+    const dx = targetDip.x - startDip.x
+    const dy = targetDip.y - startDip.y
+    const dist = Math.hypot(dx, dy)
+    if (opts?.animate !== false && prev && dist > 12) {
+      const steps = 6
+      for (let i = 1; i <= steps; i++) {
+        if (this.aborted || win.isDestroyed()) return
+        const t = 1 - Math.pow(1 - i / steps, 3)
+        const cx = Math.round(startDip.x + dx * t - CURSOR_HOTSPOT_X)
+        const cy = Math.round(startDip.y + dy * t - CURSOR_HOTSPOT_Y)
+        win.setPosition(cx, cy, false)
+        if (i < steps) await new Promise((r) => setTimeout(r, 12))
+      }
+    } else {
+      win.setPosition(Math.round(targetDip.x - CURSOR_HOTSPOT_X), Math.round(targetDip.y - CURSOR_HOTSPOT_Y), false)
+    }
+
+    if (!win.isDestroyed()) {
+      await win.webContents
+        .executeJavaScript(
+          `window.__updateAtriumDesktopCursor && window.__updateAtriumDesktopCursor(${JSON.stringify(pillText)}, ${
+            isPulse ? 'true' : 'false'
+          });`,
+        )
+        .catch(() => undefined)
+    }
+  }
+
+  private hideVirtualCursor(): void {
+    this.cursorVisible = false
+    if (this.cursorWin && !this.cursorWin.isDestroyed()) {
+      this.cursorWin.hide()
+    }
   }
 
   private async listMappedWindows(meta: DesktopDisplayInfo): Promise<DesktopWindowInfo[]> {
@@ -179,18 +431,20 @@ export class ComputerController {
     } catch {
       return []
     }
-    return raw.map((w) => {
-      const topLeftDip = this.toDipPoint({ x: w.x, y: w.y })
-      const botRightDip = this.toDipPoint({ x: w.x + w.width, y: w.y + w.height })
-      const dipRect = {
-        x: topLeftDip.x,
-        y: topLeftDip.y,
-        width: Math.max(1, botRightDip.x - topLeftDip.x),
-        height: Math.max(1, botRightDip.y - topLeftDip.y),
-      }
-      const mapped = mapDipRectToScreenshot(dipRect, meta)
-      return { ...w, x: mapped.x, y: mapped.y, width: mapped.width, height: mapped.height }
-    })
+    return raw
+      .filter((w) => w.title !== 'Atrium Virtual Cursor' && w.title !== 'Atrium HUD')
+      .map((w) => {
+        const topLeftDip = this.toDipPoint({ x: w.x, y: w.y })
+        const botRightDip = this.toDipPoint({ x: w.x + w.width, y: w.y + w.height })
+        const dipRect = {
+          x: topLeftDip.x,
+          y: topLeftDip.y,
+          width: Math.max(1, botRightDip.x - topLeftDip.x),
+          height: Math.max(1, botRightDip.y - topLeftDip.y),
+        }
+        const mapped = mapDipRectToScreenshot(dipRect, meta)
+        return { ...w, x: mapped.x, y: mapped.y, width: mapped.width, height: mapped.height }
+      })
   }
 
   async capture(opts?: {
@@ -251,15 +505,20 @@ export class ComputerController {
     this.displayMeta.set(index, meta)
     const displays = all.map((d) => (d.index === index ? meta : d))
 
-    const [cursorDip, windows] = await Promise.all([this.safeCursorDip(), this.listMappedWindows(meta)])
-    const cursor = mapDipPointToScreenshot(cursorDip.x, cursorDip.y, meta)
+    const cursorDip = this.resolveVirtualCursorDip(display)
+    const windows = await this.listMappedWindows(meta)
+    const mappedCursor = mapDipPointToScreenshot(cursorDip.x, cursorDip.y, meta)
 
     return {
       displayIndex: index,
       displays,
       shotWidth,
       shotHeight,
-      cursor,
+      cursor: {
+        ...mappedCursor,
+        action: this.virtualCursor?.action ?? 'idle',
+        virtual: true,
+      },
       windows,
       screenshotDataUrl,
       ...(error ? { error } : {}),
@@ -287,13 +546,20 @@ export class ComputerController {
 
     const startDip = mapScreenshotPointToDip(input.x, input.y, meta)
     const startPhys = this.toWorkerPoint(startDip)
+    let endDip: { x: number; y: number } | undefined
     let endPhys: { x: number; y: number } | undefined
     if (input.action === 'drag') {
-      const endDip = mapScreenshotPointToDip(input.endX ?? input.x, input.endY ?? input.y, meta)
+      endDip = mapScreenshotPointToDip(input.endX ?? input.x, input.endY ?? input.y, meta)
       endPhys = this.toWorkerPoint(endDip)
     }
 
-    await this.worker.mouse({
+    // Move Atrium's dedicated desktop virtual cursor overlay without touching physical OS mouse.
+    await this.updateVirtualCursorOverlay(startDip, input.action === 'drag' ? 'move' : input.action)
+    if (this.aborted) {
+      return this.capture({ displayIndex: index, captureImage: false })
+    }
+
+    const dispatchPromise = this.worker.mouse({
       action: input.action,
       x: startPhys.x,
       y: startPhys.y,
@@ -304,16 +570,35 @@ export class ComputerController {
       button: input.button,
     })
 
+    if (input.action === 'drag' && endDip) {
+      await Promise.all([dispatchPromise, this.updateVirtualCursorOverlay(endDip, 'drag')])
+    } else {
+      await dispatchPromise
+    }
+
     if (input.captureAfter === false) {
       return this.capture({ displayIndex: index, captureImage: false })
     }
     await new Promise((r) => setTimeout(r, 220))
+    if (this.aborted) {
+      return this.capture({ displayIndex: index, captureImage: false })
+    }
     return this.capture({ displayIndex: index, captureImage: true })
   }
 
   async keyboard(input: DesktopKeyboardInput): Promise<DesktopSnapshot> {
     this.aborted = false
     const displayIndex = input.displayIndex ?? 0
+    const { display } = this.resolveDisplay(displayIndex)
+    const curDip = this.resolveVirtualCursorDip(display)
+    const detail =
+      input.action === 'hotkey'
+        ? (input.keys ?? []).join('+')
+        : input.action === 'key'
+          ? input.key
+          : input.text?.replace(/\s+/g, ' ').trim()
+    await this.updateVirtualCursorOverlay(curDip, input.action, { animate: false, detail })
+
     if (input.action === 'type') {
       await this.worker.typeText(input.text ?? '')
     } else if (input.action === 'key') {
@@ -328,6 +613,9 @@ export class ComputerController {
       return this.capture({ displayIndex, captureImage: false })
     }
     await new Promise((r) => setTimeout(r, 200))
+    if (this.aborted) {
+      return this.capture({ displayIndex, captureImage: false })
+    }
     return this.capture({ displayIndex, captureImage: true })
   }
 
@@ -358,6 +646,9 @@ export class ComputerController {
       return this.capture({ displayIndex, captureImage: false })
     }
     await new Promise((r) => setTimeout(r, 220))
+    if (this.aborted) {
+      return this.capture({ displayIndex, captureImage: false })
+    }
     return this.capture({ displayIndex, captureImage: true })
   }
 
@@ -368,7 +659,7 @@ export class ComputerController {
     while (!this.aborted && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, Math.min(150, Math.max(20, deadline - Date.now()))))
     }
-    return this.capture({ displayIndex: opts?.displayIndex, captureImage: true })
+    return this.capture({ displayIndex: opts?.displayIndex, captureImage: !this.aborted })
   }
 
   async setHud(state: ComputerUseHudState): Promise<void> {
@@ -384,11 +675,12 @@ export class ComputerController {
 
     if (!this.hudWin || this.hudWin.isDestroyed()) {
       const workArea = screen.getPrimaryDisplay().workArea
-      const width = 368
+      const width = 384
       const height = 40
       const x = workArea.x + Math.round((workArea.width - width) / 2)
       const y = workArea.y + 8
       const win = new BrowserWindow({
+        title: 'Atrium HUD',
         width,
         height,
         x,
@@ -431,22 +723,25 @@ export class ComputerController {
 
     if (!this.hudVisible && !this.hudWin.isDestroyed()) {
       const workArea = screen.getPrimaryDisplay().workArea
-      this.hudWin.setPosition(workArea.x + Math.round((workArea.width - 368) / 2), workArea.y + 8)
+      this.hudWin.setPosition(workArea.x + Math.round((workArea.width - 384) / 2), workArea.y + 8)
       this.hudWin.showInactive()
       this.hudVisible = true
     }
     if (!this.hudWin.isDestroyed()) {
-      await this.hudWin.webContents.executeJavaScript(
-        `(() => { const el = document.getElementById('lbl'); if (el) el.textContent = ${JSON.stringify(
-          this.hudLabel || (zh ? 'Atrium 正在控制桌面' : 'Atrium Computer Use'),
-        )}; })()`,
-      ).catch(() => undefined)
+      await this.hudWin.webContents
+        .executeJavaScript(
+          `(() => { const el = document.getElementById('lbl'); if (el) el.textContent = ${JSON.stringify(
+            this.hudLabel || (zh ? 'Atrium 专用光标正在操控桌面' : 'Atrium Virtual Cursor Active'),
+          )}; })()`,
+        )
+        .catch(() => undefined)
     }
   }
 
   private hideHud(): void {
     this.hudVisible = false
     this.armShortcut(false)
+    this.hideVirtualCursor()
     if (this.hudWin && !this.hudWin.isDestroyed()) {
       this.hudWin.hide()
     }
@@ -470,14 +765,26 @@ export class ComputerController {
     }
   }
 
-  triggerEmergencyStop(): void {
+  abortExecution(): void {
     this.aborted = true
     this.hideHud()
+  }
+
+  triggerEmergencyStop(): void {
+    this.abortExecution()
     this.onEmergencyStop()
   }
 
   dispose(): void {
     this.armShortcut(false)
+    if (this.cursorWin && !this.cursorWin.isDestroyed()) {
+      try {
+        this.cursorWin.destroy()
+      } catch {
+        /* ignore */
+      }
+    }
+    this.cursorWin = null
     if (this.hudWin && !this.hudWin.isDestroyed()) {
       try {
         this.hudWin.destroy()

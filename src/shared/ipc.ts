@@ -5,15 +5,29 @@ import type {
   AgentEvent,
   ApprovalDecision,
   AppSettings,
+  ArtifactCompleteRequest,
+  ArtifactCompleteResult,
+  ArtifactStorageDeleteResult,
+  ArtifactStorageGetResult,
+  ArtifactStorageListResult,
   AutomationDraft,
   AutomationRule,
   BrowserActionInput,
   BrowserMode,
   BrowserSnapshot,
   BrowserViewLayout,
+  CodeReviewResult,
   ComputerUseHudState,
   Conversation,
   ConversationMeta,
+  CustomAgentDetail,
+  CustomAgentInfo,
+  IdeBridgeStatus,
+  IdeExtensionInstallResult,
+  IdeIncomingActionEvent,
+  PinArtifactAppDraft,
+  PinnedArtifactApp,
+  RemoteWorkspaceConnectionResult,
   DesktopKeyboardInput,
   DesktopMouseInput,
   DesktopSnapshot,
@@ -33,6 +47,7 @@ import type {
   MemoryItem,
   PickedFileResult,
   QueuedMessage,
+  ReviewScope,
   SkillDetail,
   SkillDraft,
   SkillInfo,
@@ -184,9 +199,11 @@ export interface CoreMethods {
   'chats.rename': (id: string, title: string) => ConversationMeta
   'chats.setWorkspace': (id: string, workspace?: string) => ConversationMeta
   'chats.setProvider': (id: string, providerId?: string) => ConversationMeta
+  'chats.setModel': (id: string, providerId?: string, model?: string) => ConversationMeta
   'chats.setPinned': (id: string, pinned: boolean) => ConversationMeta
   'chats.setArchived': (id: string, archived: boolean) => ConversationMeta
   'chats.archiveGroup': (ids: string[], archived: boolean) => ConversationMeta[]
+  'chats.clearPlan': (id: string) => Conversation
   'chats.rewind': (conversationId: string, messageIndex: number, revertFiles?: boolean) => RewindResult
   'sessions.discover': (opts?: { workspace?: string; folderPath?: string }) => ExternalSessionScanResult
   'sessions.import': (
@@ -218,14 +235,41 @@ export interface CoreMethods {
   'workspace.gitPush': (workspace: string) => GitPushResult
   'workspace.gitPrUrl': (workspace: string, title?: string) => GitPrUrlResult
   'workspace.suggestCommitMessage': (workspace?: string, conversationId?: string) => string
+  'workspace.aiReview': (opts?: {
+    workspace?: string
+    conversationId?: string
+    scope?: ReviewScope
+    baseBranch?: string
+  }) => CodeReviewResult
   'workspace.gitMergeWorktree': (conversationId: string, opts?: { commitMessage?: string; cleanupWorktree?: boolean }) => WorktreeMergeResult
   'workspace.githubIssues': (workspace?: string, query?: string) => GitHubIssueSummary[]
   'workspace.saveArtifact': (path: string, content: string, workspace?: string) => { path: string }
+  'remote.connect': (urlOrSsh: string, token?: string) => RemoteWorkspaceConnectionResult
+  'artifactApps.list': () => PinnedArtifactApp[]
+  'artifactApps.get': (id: string) => PinnedArtifactApp | null
+  'artifactApps.pin': (draft: PinArtifactAppDraft) => PinnedArtifactApp
+  'artifactApps.update': (
+    id: string,
+    patch: { title?: string; icon?: string; alwaysOnTop?: boolean; markOpened?: boolean },
+  ) => PinnedArtifactApp
+  'artifactApps.remove': (id: string, opts?: { deleteStorage?: boolean }) => boolean
+  'artifactApps.storageGet': (scopeId: string, key: string, shared?: boolean) => ArtifactStorageGetResult | null
+  'artifactApps.storageSet': (scopeId: string, key: string, value: string, shared?: boolean) => ArtifactStorageGetResult
+  'artifactApps.storageDelete': (scopeId: string, key: string, shared?: boolean) => ArtifactStorageDeleteResult
+  'artifactApps.storageList': (scopeId: string, prefix?: string, shared?: boolean) => ArtifactStorageListResult
+  'artifactApps.storageClear': (scopeId: string) => { clearedKeys: number }
+  'artifactApps.complete': (req: ArtifactCompleteRequest) => ArtifactCompleteResult
+  'ide.status': () => IdeBridgeStatus
+  'ide.setAutoInclude': (enabled: boolean) => IdeBridgeStatus
+  'ide.installExtension': () => IdeExtensionInstallResult
   'skills.list': (workspace?: string) => SkillInfo[]
   'skills.get': (name: string, workspace?: string) => SkillDetail | null
   'skills.setEnabled': (name: string, enabled: boolean, workspace?: string) => SkillInfo[]
   'skills.create': (draft: SkillDraft, workspace?: string) => SkillInfo
   'skills.remove': (name: string, workspace?: string) => void
+  'agents.list': (workspace?: string) => CustomAgentInfo[]
+  'agents.get': (name: string, workspace?: string) => CustomAgentDetail | null
+  'agents.setEnabled': (name: string, enabled: boolean, workspace?: string) => CustomAgentInfo[]
   'plugins.list': () => InstalledPlugin[]
   'plugins.get': (id: string) => PluginDetail | null
   'plugins.discover': (workspace?: string) => PluginCandidate[]
@@ -401,9 +445,11 @@ export const CORE_METHODS: readonly CoreMethod[] = [
   'chats.rename',
   'chats.setWorkspace',
   'chats.setProvider',
+  'chats.setModel',
   'chats.setPinned',
   'chats.setArchived',
   'chats.archiveGroup',
+  'chats.clearPlan',
   'chats.rewind',
   'sessions.discover',
   'sessions.import',
@@ -432,14 +478,33 @@ export const CORE_METHODS: readonly CoreMethod[] = [
   'workspace.gitPush',
   'workspace.gitPrUrl',
   'workspace.suggestCommitMessage',
+  'workspace.aiReview',
   'workspace.gitMergeWorktree',
   'workspace.githubIssues',
   'workspace.saveArtifact',
+  'remote.connect',
+  'artifactApps.list',
+  'artifactApps.get',
+  'artifactApps.pin',
+  'artifactApps.update',
+  'artifactApps.remove',
+  'artifactApps.storageGet',
+  'artifactApps.storageSet',
+  'artifactApps.storageDelete',
+  'artifactApps.storageList',
+  'artifactApps.storageClear',
+  'artifactApps.complete',
+  'ide.status',
+  'ide.setAutoInclude',
+  'ide.installExtension',
   'skills.list',
   'skills.get',
   'skills.setEnabled',
   'skills.create',
   'skills.remove',
+  'agents.list',
+  'agents.get',
+  'agents.setEnabled',
   'plugins.list',
   'plugins.get',
   'plugins.discover',
@@ -530,6 +595,7 @@ export interface HostMethods {
   'app.notify': (opts: { title: string; body: string; conversationId?: string }) => void
   'app.setBackgroundActive': (active: boolean) => void
   'app.updateQuickShortcut': (shortcut: string) => { ok: boolean; error?: string }
+  'app.syncPinnedApps': (apps: Array<{ id: string; title: string; alwaysOnTop?: boolean }>) => void
   'browser.state': (conversationId?: string) => BrowserSnapshot
   'browser.open': (url: string, conversationId?: string) => BrowserSnapshot
   'browser.action': (action: BrowserActionInput, conversationId?: string) => BrowserSnapshot
@@ -542,6 +608,7 @@ export interface HostMethods {
   'computer.window': (input: DesktopWindowInput) => DesktopSnapshot
   'computer.wait': (opts?: { seconds?: number; displayIndex?: number }) => DesktopSnapshot
   'computer.setHud': (state: ComputerUseHudState) => void
+  'computer.abort': () => void
 }
 
 /** Events pushed from the core (or main) to the renderer. */
@@ -560,6 +627,9 @@ export type CoreEvent =
   /** Sent by main when application auto-update state changes. */
   | { channel: 'updater'; payload: UpdateState }
   | { channel: 'platform'; payload: PlatformEvent }
+  | { channel: 'artifactApps'; payload: PinnedArtifactApp[] }
+  | { channel: 'ide'; payload: IdeBridgeStatus }
+  | { channel: 'ideAction'; payload: IdeIncomingActionEvent }
   /** Sent by the preload after the core restarted, so the UI reloads its data. */
   | { channel: 'core'; payload: { state: 'reconnected' } }
 
@@ -572,6 +642,9 @@ export interface ShellMethods {
   'app.revealPath': (targetPath: string, workspace?: string) => void
   'app.openInEditor': (targetPath: string, workspace?: string) => { editor: string }
   'app.stageArtifact': (html: string) => string
+  'app.openArtifactApp': (appId: string, opts?: { title?: string; alwaysOnTop?: boolean }) => void
+  'app.closeArtifactApp': (appId: string) => void
+  'app.setArtifactAppAlwaysOnTop': (appId: string, alwaysOnTop: boolean) => boolean
   'app.info': () => { version: string; platform: string; userData: string; encryption: boolean }
   'app.newWindow': () => void
   'app.updateState': () => UpdateState
@@ -602,6 +675,9 @@ export interface AtriumApi {
     revealPath: ShellMethods['app.revealPath']
     openInEditor: ShellMethods['app.openInEditor']
     stageArtifact: ShellMethods['app.stageArtifact']
+    openArtifactApp: ShellMethods['app.openArtifactApp']
+    closeArtifactApp: ShellMethods['app.closeArtifactApp']
+    setArtifactAppAlwaysOnTop: ShellMethods['app.setArtifactAppAlwaysOnTop']
     info: ShellMethods['app.info']
     newWindow: ShellMethods['app.newWindow']
     updateState: ShellMethods['app.updateState']

@@ -74,7 +74,7 @@ Looking for ready-to-run desktop installers for **Windows**, **macOS**, or **Lin
   - Discover and import existing sessions seamlessly from **Claude Code**, **OpenAI Codex**, **OpenCode**, and **Antigravity** into Atrium chats.
 
 - **Official Plugin Marketplace v2 & Rhine Lab 3D Archive Mode (`v1.0.0`)**
-  - Curated **Co-contributor Official Showcase**, moderated community submissions (`market.rpulse.top`), plus declarative CSS theme & boot animation bundles.
+  - Curated **Co-contributor Official Showcase**, moderated community plugin submissions, plus declarative CSS theme & boot animation bundles.
   - Ships with the official **Rhine Lab · 莱茵生命** plugin authored by **Lucas Qiu** (`plugins/rhine-lab-theme`), featuring optical-acrylic daylight/slate themes, tactile Web Audio synthesis, live 3D Three.js PBR CAD backdrop, and full **3D Archive Extraction Mode** (`Ctrl+Shift+A`).
 
 - **Declarative Project Security Policy & Sensitive-File Shield (`.atrium/policy.json`)**

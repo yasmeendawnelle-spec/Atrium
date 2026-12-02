@@ -23,6 +23,7 @@ export type CliCommand =
   | 'import'
   | 'policy'
   | 'fleet'
+  | 'serve'
 
 export type CliOutputFormat = 'text' | 'json' | 'stream-json'
 
@@ -32,6 +33,8 @@ export interface ParsedCliArgs {
   prompt?: string
   printMode: boolean
   workspace?: string
+  remote?: string
+  remoteToken?: string
   model?: string
   provider?: string
   mode?: AgentMode
@@ -79,9 +82,10 @@ const KNOWN_COMMANDS = new Set<CliCommand>([
   'import',
   'policy',
   'fleet',
+  'serve',
 ])
 
-const PASSTHROUGH_SUBCOMMANDS = new Set<CliCommand>(['auth', 'mcp', 'plugin', 'plugins', 'import', 'policy', 'fleet'])
+const PASSTHROUGH_SUBCOMMANDS = new Set<CliCommand>(['auth', 'mcp', 'plugin', 'plugins', 'import', 'policy', 'fleet', 'serve'])
 
 function takeValue(argv: readonly string[], idx: number, flag: string): string {
   const val = argv[idx + 1]
@@ -121,9 +125,13 @@ function parseOutputFormat(raw: string): CliOutputFormat {
 }
 
 function parseMaxTurns(raw: string): number {
-  const n = Number(raw.trim())
-  if (!Number.isInteger(n) || n < 1 || n > 100) {
-    throw new Error(`Invalid --max-turns "${raw}". Expected integer between 1 and 100.`)
+  const clean = raw.trim().toLowerCase()
+  if (clean === '0' || clean === 'unlimited' || clean === 'infinite' || clean === 'inf' || clean === '∞') {
+    return 0
+  }
+  const n = Number(clean)
+  if (!Number.isInteger(n) || n < 1 || n > 10_000) {
+    throw new Error(`Invalid --max-turns "${raw}". Expected integer between 1 and 10000, or 0 / unlimited.`)
   }
   return n
 }
@@ -268,6 +276,12 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       case '--workspace':
         result.workspace = readVal()
         break
+      case '--remote':
+        result.remote = readVal()
+        break
+      case '--remote-token':
+        result.remoteToken = readVal()
+        break
       case '-m':
       case '--model':
         result.model = readVal()
@@ -391,6 +405,7 @@ Commands:
   import sessions [--all]         Import conversations from Claude Code, Codex, DSH, Antigravity, Cursor, etc.
   policy <status|check|...>       Inspect/test/configure .atrium/policy.json security guardrails
   fleet <list|launch|diff|...>    Orchestrate parallel Git worktree tasks from the terminal
+  serve [--port 4318] [-C <dir>]  Start authenticated Remote Workspace daemon for Desktop / --remote
   doctor                          Check CLI installation, credentials, instructions, plugins, and Git
   usage                           Show token usage summary across chats and providers
   status                          Show active provider/model, workspace, account, and MCP status
@@ -400,6 +415,8 @@ Commands:
 Options:
   -p, --print [prompt]            Run non-interactive turn and exit (reads piped stdin too)
   -C, --cwd <dir>                 Set workspace directory (aliases: --workspace)
+  --remote <url|ssh://...>        Connect session to a remote workspace daemon or SSH host
+  --remote-token <token>          Bearer token for an "atrium serve" remote workspace daemon
   -c, --continue                  Continue the most recent conversation in this workspace
   -r, --resume [id]               Resume most recent chat or a specific conversation id
   --fork-session                  Create a new branched copy when resuming/continuing
@@ -417,7 +434,7 @@ Options:
   --output-format <fmt>           Print output format: text | json | stream-json
   --system-prompt <prompt>        Replace default system prompt
   --append-system-prompt <p>      Append instructions to the default system prompt
-  --max-turns <n>                 Limit max tool rounds per turn (1-100)
+  --max-turns <n>                 Limit max tool rounds per turn (1-10000, or 0/unlimited)
   --no-session-persistence        Do not save session history to disk
   -y, --yes                       Auto-approve tool actions in one-shot mode
   --thinking                      Stream model reasoning/thinking tokens

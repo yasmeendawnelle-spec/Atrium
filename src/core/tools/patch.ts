@@ -4,6 +4,7 @@ import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, posix, relative } from 'node:path'
 import type { ToolInfo } from '../../shared/types.ts'
 import { evaluateFileReadPolicy, evaluateFileWritePolicy, inspectWorkspacePolicy } from '../policy.ts'
+import { callRemoteWorkspace, isRemoteWorkspaceUri } from '../remoteClient.ts'
 import { invalidateWorkspaceFilesCache } from './fileCache.ts'
 import { resolveInside, resolveInsideReal, WorkspaceError } from './workspace.ts'
 
@@ -56,6 +57,7 @@ export interface PreparedPatch {
   diff: string
   files: FilePreImage[]
   ops: PlannedWriteOp[]
+  remoteWorkspace?: string
 }
 
 function cleanRelPath(raw: string): string {
@@ -404,6 +406,81 @@ export async function preparePatch(workspace: string, input: Record<string, unkn
   const patchText = typeof input.patch === 'string' ? input.patch : ''
   const parsed = parsePatchText(patchText)
   const policy = await inspectWorkspacePolicy(workspace)
+  if (isRemoteWorkspaceUri(workspace)) {
+    const touched = new Set<string>()
+    const files: FilePreImage[] = []
+    const ops: PlannedWriteOp[] = []
+    for (const op of parsed) {
+      if (touched.has(op.path)) throw new Error(`Duplicate patch operation on "${op.path}".`)
+      touched.add(op.path)
+      const wDec = await evaluateFileWritePolicy(workspace, op.path, policy)
+      if (!wDec.allowed) throw new WorkspaceError(wDec.reason ?? `Modifying "${op.path}" is blocked by policy.`)
+      const raw = await callRemoteWorkspace<{ exists: boolean; content?: string }>(workspace, 'files.readRaw', {
+        path: op.path,
+      })
+      if (op.kind === 'add') {
+        files.push({
+          path: op.path,
+          status: raw.exists ? 'modified' : 'added',
+          beforeExists: raw.exists,
+          beforeContent: raw.content,
+          afterExists: true,
+          afterContent: op.content,
+          diff: buildCompactDiff(op.path, raw.content, op.content),
+        })
+        ops.push({ targetAbs: op.path, writeContent: op.content })
+      } else if (op.kind === 'delete') {
+        if (!raw.exists) throw new Error(`File "${op.path}" does not exist on remote workspace.`)
+        files.push({
+          path: op.path,
+          status: 'deleted',
+          beforeExists: true,
+          beforeContent: raw.content,
+          afterExists: false,
+          diff: buildCompactDiff(op.path, raw.content, undefined),
+        })
+        ops.push({ targetAbs: op.path, deleteAbs: op.path })
+      } else {
+        if (!raw.exists) throw new Error(`File "${op.path}" does not exist on remote workspace.`)
+        const beforeContent = raw.content ?? ''
+        const afterContent = op.hunks.length > 0 ? applyHunksToContent(op.path, beforeContent, op.hunks) : beforeContent
+        if (op.moveTo && op.moveTo !== op.path) {
+          touched.add(op.moveTo)
+          files.push({
+            path: op.moveTo,
+            fromPath: op.path,
+            status: 'renamed',
+            beforeExists: true,
+            beforeContent,
+            afterExists: true,
+            afterContent,
+            diff: buildCompactDiff(op.moveTo, beforeContent, afterContent, op.path),
+          })
+          ops.push({ targetAbs: op.moveTo, deleteAbs: op.path, writeContent: afterContent })
+        } else {
+          files.push({
+            path: op.path,
+            status: 'modified',
+            beforeExists: true,
+            beforeContent,
+            afterExists: true,
+            afterContent,
+            diff: buildCompactDiff(op.path, beforeContent, afterContent),
+          })
+          ops.push({ targetAbs: op.path, writeContent: afterContent })
+        }
+      }
+    }
+    const labelList = files.map((f) => f.path).slice(0, 3).join(', ')
+    const extra = files.length > 3 ? ` +${files.length - 3} more` : ''
+    return {
+      summary: `Apply patch (${files.length} file${files.length === 1 ? '' : 's'}: ${labelList}${extra})`,
+      diff: files.map((f) => f.diff).join('\n\n'),
+      files,
+      ops,
+      remoteWorkspace: workspace,
+    }
+  }
   const wsReal = await resolveInsideReal(workspace, '.')
   const touched = new Set<string>()
   const files: FilePreImage[] = []
@@ -535,6 +612,20 @@ export async function preparePatch(workspace: string, input: Record<string, unkn
 
 /** Executes a prepared patch atomically, rolling back on error. */
 export async function applyPreparedPatch(prepared: PreparedPatch): Promise<void> {
+  if (prepared.remoteWorkspace) {
+    const ws = prepared.remoteWorkspace
+    for (const op of prepared.ops) {
+      if (op.deleteAbs && op.writeContent === undefined) {
+        await callRemoteWorkspace(ws, 'files.deleteFile', { path: op.deleteAbs })
+      } else if (op.writeContent !== undefined) {
+        await callRemoteWorkspace(ws, 'files.writeApproved', { path: op.targetAbs, content: op.writeContent })
+        if (op.deleteAbs && op.deleteAbs !== op.targetAbs) {
+          await callRemoteWorkspace(ws, 'files.deleteFile', { path: op.deleteAbs })
+        }
+      }
+    }
+    return
+  }
   const rollback: Array<() => Promise<void>> = []
   try {
     for (let i = 0; i < prepared.ops.length; i++) {

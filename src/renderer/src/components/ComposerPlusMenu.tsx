@@ -20,7 +20,7 @@ import {
   Store,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import type { GitHubIssueSummary, GitRepoStatus, SkillInfo } from '@shared/types.ts'
+import { normalizeMaxAgentRounds, type GitHubIssueSummary, type GitRepoStatus, type SkillInfo } from '@shared/types.ts'
 import { call, errorMessage } from '../lib/api.ts'
 import { useAnchoredPopover, useDismissPopover } from '../lib/popover.ts'
 import {
@@ -36,6 +36,7 @@ import {
   useStore,
 } from '../lib/store.ts'
 import { Dialog } from './Dialog.tsx'
+import { MaxRoundsControl } from './MaxRoundsControl.tsx'
 import { Tile } from './Tile.tsx'
 
 type PlusSubmenu = 'connectors' | 'plugins' | null
@@ -195,8 +196,11 @@ export function ComposerPlusMenu({
   const webEnabled = useStore((s) => s.settings?.webEnabled !== false)
   const computerUseEnabled = useStore((s) => s.settings?.computerUseEnabled !== false)
   const desktopControlEnabled = useStore(
-    (s) => s.settings?.desktopControlEnabled === true || s.settings?.computerUseMode === 'desktop',
+    (s) =>
+      s.settings?.computerUseEnabled !== false &&
+      (s.settings?.desktopControlEnabled === true || s.settings?.computerUseMode === 'desktop'),
   )
+  const maxAgentRounds = useStore((s) => normalizeMaxAgentRounds(s.settings?.maxAgentRounds))
   const sessionAllows = useStore((s) => s.sessionAllows)
 
   const [open, setOpen] = useState(false)
@@ -402,26 +406,47 @@ export function ComposerPlusMenu({
           </label>
         </div>
 
-        {computerUseEnabled && (
-          <div className="plus-sub-row">
-            <span className="tools-builtin-icon">
-              <Monitor size={14} />
-            </span>
-            <div className="tools-builtin-meta">
-              <strong>{t('chat.desktopControlTools')}</strong>
-              <span>{t('chat.desktopControlToolsSub')}</span>
-            </div>
-            <label className="switch">
-              <input
-                type="checkbox"
-                checked={desktopControlEnabled}
-                onChange={(e) => void handleToggleDesktopControl(e.target.checked)}
-                aria-label={t('chat.desktopControlTools')}
-              />
-              <span />
-            </label>
+        <div className="plus-sub-row">
+          <span className="tools-builtin-icon">
+            <Monitor size={14} />
+          </span>
+          <div className="tools-builtin-meta">
+            <strong>{t('chat.desktopControlTools')}</strong>
+            <span>{t('chat.desktopControlToolsSub')}</span>
           </div>
-        )}
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={desktopControlEnabled}
+              onChange={(e) => void handleToggleDesktopControl(e.target.checked)}
+              aria-label={t('chat.desktopControlTools')}
+            />
+            <span />
+          </label>
+        </div>
+
+        <div className="plus-rounds-box">
+          <div className="plus-rounds-head">
+            <strong>{t('settings.maxAgentRounds')}</strong>
+            <code>
+              {maxAgentRounds === 0
+                ? t('settings.maxAgentRoundsUnlimited')
+                : t('settings.maxAgentRoundsOption', { count: maxAgentRounds })}
+            </code>
+          </div>
+          <MaxRoundsControl
+            variant="compact"
+            value={maxAgentRounds}
+            onChange={async (next) => {
+              try {
+                const updated = await call('settings.update', { maxAgentRounds: next })
+                setState({ settings: updated })
+              } catch (err) {
+                toast(errorMessage(err), 'error')
+              }
+            }}
+          />
+        </div>
 
         {sessionAllows.length > 0 && (
           <div className="tools-trust-bar">

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Volume2, VolumeX } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
 import type { ActivePluginThemePayload } from '@shared/types.ts'
 import { setArchiveModeOpen, useStore } from '../lib/store.ts'
 import {
@@ -63,6 +64,7 @@ function clockDigits(): string {
  * refs directly with zero React re-renders so typing, scrolling, and streaming stay silky smooth.
  */
 export function PluginThemeEffects({ theme }: { theme: ActivePluginThemePayload }) {
+  const { t } = useTranslation()
   const layerRef = useRef<HTMLDivElement>(null)
   const clockWrapRef = useRef<HTMLSpanElement>(null)
   const stripRefs = useRef<Array<HTMLSpanElement | null>>([])
@@ -224,14 +226,14 @@ export function PluginThemeEffects({ theme }: { theme: ActivePluginThemePayload 
             {enableArchiveMode && (
               <>
                 <span className="rl-hud-sep">·</span>
-                <div className="rl-mode-switch" role="group" aria-label="Rhine Lab 界面模式切换">
+                <div className="rl-mode-switch" role="group" aria-label={t('nav.archiveModeSwitchAria')}>
                   <button
                     type="button"
                     className={`rl-mode-btn${!archiveModeOpen ? ' active' : ''}`}
                     onClick={() => setArchiveModeOpen(false)}
                     aria-pressed={!archiveModeOpen}
                   >
-                    工作台
+                    {t('nav.workbench')}
                   </button>
                   <button
                     type="button"
@@ -242,9 +244,9 @@ export function PluginThemeEffects({ theme }: { theme: ActivePluginThemePayload 
                       setArchiveModeOpen(true)
                     }}
                     aria-pressed={archiveModeOpen}
-                    title="进入 3D 莱茵生命档案提取模式 (Ctrl+Shift+A)"
+                    title={t('nav.enterArchiveTitle')}
                   >
-                    档案模式
+                    {t('nav.archiveMode')}
                   </button>
                 </div>
               </>

@@ -79,6 +79,31 @@ export async function openChat(id: string): Promise<void> {
   }
 }
 
+export async function selectModelForChat(
+  chatId: string | null | undefined,
+  providerId: string,
+  model: string,
+): Promise<void> {
+  if (chatId) {
+    setState((s) => {
+      const conv = s.conversations[chatId]
+      const updatedMeta = s.chats.map((c) => (c.id === chatId ? { ...c, providerId, model } : c))
+      return {
+        chats: updatedMeta,
+        ...(conv ? { conversations: { ...s.conversations, [chatId]: { ...conv, providerId, model } } } : {}),
+      }
+    })
+  }
+  const [globalNext, chatMeta] = await Promise.all([
+    call('providers.selectModel', providerId, model),
+    chatId ? call('chats.setModel', chatId, providerId, model).catch(() => null) : Promise.resolve(null),
+  ])
+  setState((s) => ({
+    ...globalNext,
+    ...(chatMeta ? { chats: s.chats.map((c) => (c.id === chatMeta.id ? chatMeta : c)) } : {}),
+  }))
+}
+
 export async function forkChat(id: string, messageIndex?: number, titleSuffix?: string): Promise<string | null> {
   try {
     const prevId = getState().activeChatId
@@ -221,7 +246,27 @@ export async function compactChat(id: string): Promise<void> {
 }
 
 export async function stopChat(id: string): Promise<void> {
+  setState((s) => {
+    const cur = s.live[id]
+    if (!cur?.busy || cur.stopping) return {}
+    return { live: { ...s.live, [id]: { ...cur, stopping: true } } }
+  })
   await call('agent.stop', id).catch(() => undefined)
+}
+
+export async function clearChatPlan(id: string): Promise<void> {
+  try {
+    const conversation = await call('chats.clearPlan', id)
+    setState((s) => {
+      const curLive = s.live[id]
+      return {
+        conversations: { ...s.conversations, [id]: conversation },
+        ...(curLive ? { live: { ...s.live, [id]: { ...curLive, plan: null } } } : {}),
+      }
+    })
+  } catch (err) {
+    toast(errorMessage(err), 'error')
+  }
 }
 
 export async function rewindChatTurn(id: string, messageIndex: number, revertFiles = true): Promise<boolean> {

@@ -23,6 +23,7 @@ function drainBlocks(buffer: string): { events: SseEvent[]; rest: string } {
 
 /** Yields one event per blank-line-terminated block. Handles LF, CRLF, mixed delimiters, and split chunks. */
 export async function* readSse(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<SseEvent> {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
@@ -31,11 +32,16 @@ export async function* readSse(body: ReadableStream<Uint8Array>, signal?: AbortS
   try {
     while (true) {
       const { value, done } = await reader.read()
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
       if (done) break
       const drained = drainBlocks(buffer + decoder.decode(value, { stream: true }))
       buffer = drained.rest
-      for (const evt of drained.events) yield evt
+      for (const evt of drained.events) {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+        yield evt
+      }
     }
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
     const drained = drainBlocks(buffer + decoder.decode())
     for (const evt of drained.events) yield evt
     const tail = parseBlock(drained.rest)

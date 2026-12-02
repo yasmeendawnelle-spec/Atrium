@@ -2,6 +2,8 @@
 // command. Nothing here is ever invoked without an approval decision.
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { SandboxMode, ToolInfo } from '../../shared/types.ts'
+import { evaluateCommandPolicy, inspectWorkspacePolicy, resolveEffectiveSandbox } from '../policy.ts'
+import { callRemoteWorkspace, isRemoteWorkspaceUri } from '../remoteClient.ts'
 import { runSandboxedCommand } from '../sandbox.ts'
 
 export const SHELL_TOOL: ToolInfo = {
@@ -47,6 +49,36 @@ export function runCommand(
   onOutput?: (outputSoFar: string) => void,
   opts?: { sandboxMode?: SandboxMode; allowNetwork?: boolean; dataDir?: string },
 ): Promise<CommandResult> {
+  if (isRemoteWorkspaceUri(workspace)) {
+    const clampedSec = Math.min(600, Math.max(5, timeoutSeconds || 120))
+    return (async () => {
+      const policy = await inspectWorkspacePolicy(workspace)
+      const cmdDecision = await evaluateCommandPolicy(workspace, command, policy)
+      if (!cmdDecision.allowed) {
+        return {
+          output: cmdDecision.reason ?? 'Blocked by project command security policy.',
+          isError: true,
+          exitCode: null,
+        }
+      }
+      const effSandbox = resolveEffectiveSandbox(opts?.sandboxMode, opts?.allowNetwork, policy)
+      return callRemoteWorkspace<CommandResult>(
+        workspace,
+        'shell.run',
+        {
+          command,
+          timeoutSeconds: clampedSec,
+          sandboxMode: effSandbox.sandboxMode,
+          allowNetwork: effSandbox.allowNetwork,
+        },
+        { timeoutMs: (clampedSec + 10) * 1000, signal },
+      )
+    })().catch((err) => ({
+      output: err instanceof Error ? err.message : String(err),
+      isError: true,
+      exitCode: null,
+    }))
+  }
   if (opts?.sandboxMode && opts.sandboxMode !== 'off') {
     return runSandboxedCommand({
       workspace,
@@ -58,6 +90,9 @@ export function runCommand(
       signal,
       onOutput,
     })
+  }
+  if (signal.aborted) {
+    return Promise.resolve({ output: 'Stopped by the user.', isError: true, exitCode: null })
   }
   const timeout = Math.min(600, Math.max(5, timeoutSeconds || 120)) * 1000
   return new Promise((resolvePromise) => {
@@ -92,27 +127,72 @@ export function runCommand(
     child.stdout?.on('data', collect)
     child.stderr?.on('data', collect)
 
+    let settled = false
     let timedOut = false
+    let exitFallbackTimer: ReturnType<typeof setTimeout> | null = null
+    let abortFallbackTimer: ReturnType<typeof setTimeout> | null = null
+    const settle = (result: CommandResult) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolvePromise(result)
+    }
     const timer = setTimeout(() => {
       timedOut = true
       killProcessTree(child)
+      exitFallbackTimer = setTimeout(() => {
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        const tail = truncated ? '\n… output truncated' : ''
+        settle({
+          output: `${output}${tail}\nTimed out after ${timeout / 1000}s and was stopped.`,
+          isError: true,
+          exitCode: child.exitCode,
+        })
+      }, 400)
+      exitFallbackTimer.unref?.()
     }, timeout)
-    const onAbort = () => killProcessTree(child)
+    const onAbort = () => {
+      killProcessTree(child)
+      abortFallbackTimer = setTimeout(() => {
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        const tail = truncated ? '\n… output truncated' : ''
+        settle({ output: `${output}${tail}\nStopped by the user.`, isError: true, exitCode: child.exitCode })
+      }, 400)
+      abortFallbackTimer.unref?.()
+    }
     signal.addEventListener('abort', onAbort, { once: true })
 
     child.on('error', (err) => {
-      cleanup()
-      resolvePromise({ output: `Could not start the command: ${err.message}`, isError: true, exitCode: null })
+      settle({ output: `Could not start the command: ${err.message}`, isError: true, exitCode: null })
+    })
+    child.on('exit', (code) => {
+      // On Windows, a spawned GUI/daemon child may keep inherited stdout/stderr pipes open after taskkill.
+      if ((signal.aborted || timedOut) && !exitFallbackTimer) {
+        exitFallbackTimer = setTimeout(() => {
+          child.stdout?.destroy()
+          child.stderr?.destroy()
+          const tail = truncated ? '\n… output truncated' : ''
+          settle({
+            output: signal.aborted
+              ? `${output}${tail}\nStopped by the user.`
+              : `${output}${tail}\nTimed out after ${timeout / 1000}s and was stopped.`,
+            isError: true,
+            exitCode: code,
+          })
+        }, 250)
+        exitFallbackTimer.unref?.()
+      }
     })
     child.on('close', (code) => {
-      cleanup()
       const tail = truncated ? '\n… output truncated' : ''
       if (signal.aborted) {
-        resolvePromise({ output: `${output}${tail}\nStopped by the user.`, isError: true, exitCode: code })
+        settle({ output: `${output}${tail}\nStopped by the user.`, isError: true, exitCode: code })
       } else if (timedOut) {
-        resolvePromise({ output: `${output}${tail}\nTimed out after ${timeout / 1000}s and was stopped.`, isError: true, exitCode: code })
+        settle({ output: `${output}${tail}\nTimed out after ${timeout / 1000}s and was stopped.`, isError: true, exitCode: code })
       } else {
-        resolvePromise({
+        settle({
           output: `${output}${tail}\nExit code: ${code ?? 'unknown'}`,
           isError: code !== 0,
           exitCode: code,
@@ -122,6 +202,14 @@ export function runCommand(
 
     function cleanup() {
       clearTimeout(timer)
+      if (exitFallbackTimer) {
+        clearTimeout(exitFallbackTimer)
+        exitFallbackTimer = null
+      }
+      if (abortFallbackTimer) {
+        clearTimeout(abortFallbackTimer)
+        abortFallbackTimer = null
+      }
       if (flushTimer) {
         clearTimeout(flushTimer)
         flushTimer = null

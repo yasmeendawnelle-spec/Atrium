@@ -1116,3 +1116,85 @@ test('classifyModelVendor and groupModelsByVendor organize multi-vendor model li
     ],
   )
 })
+
+test('RelayPulseAccountManager refresh preserves primary model from another category even on partial single-group /v1/models', async () => {
+  const { createServer } = await import('node:http')
+  const { writeFile } = await import('node:fs/promises')
+  const dir = await mkdtemp(join(tmpdir(), 'atrium-rp-preserve-'))
+  const secretStore = new Map<string, string>()
+  bindSecrets((async (method: string, ...args: unknown[]) => {
+    if (method === 'secrets.get') return secretStore.get(String(args[0])) ?? null
+    if (method === 'secrets.set') {
+      const [k, v] = args as [string, string | null]
+      if (v === null) secretStore.delete(k)
+      else secretStore.set(k, v)
+      return undefined
+    }
+    return undefined
+  }) as never)
+
+  const server = createServer((req, res) => {
+    const path = (req.url || '/').split('?')[0]
+    if (path === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ object: 'list', data: [{ id: 'deepseek-v4', object: 'model' }] }))
+      return
+    }
+    if (path === '/api/user/profile') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ user: { email: 'preserve@gmail.com', apiKey: 'sk-rpu-pres', group: 'deepseek' } }))
+      return
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ error: 'unmocked' }))
+  })
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address() as { port: number }
+  const origin = `http://127.0.0.1:${addr.port}`
+
+  try {
+    const settings = new SettingsStore(dir)
+    await settings.load()
+    const provider = await settings.saveProvider({
+      name: 'Atrium Cloud',
+      protocol: 'openai',
+      baseUrl: `${origin}/v1`,
+      model: 'claude-opus-5-5',
+      models: ['deepseek-v4'],
+      managedBy: 'relaypulse',
+      apiKey: 'sk-rpu-pres',
+    })
+    await settings.update({ activeProviderId: provider.id })
+
+    secretStore.set('account:relaypulse:sessionToken', 'rps-pres')
+    secretStore.set('account:relaypulse:apiKey', 'sk-rpu-pres')
+    await writeFile(
+      join(dir, 'relaypulse-account.json'),
+      JSON.stringify({
+        origin,
+        connected: true,
+        email: 'preserve@gmail.com',
+        providerId: provider.id,
+        keyGroup: 'deepseek',
+      }),
+    )
+
+    const acct = new RelayPulseAccountManager({
+      dir,
+      settings,
+      openExternal: async () => undefined,
+      onChange: () => undefined,
+    })
+    await acct.load()
+    await acct.refresh()
+
+    const afterRefresh = settings.getProvider(provider.id)!
+    assert.equal(afterRefresh.model, 'claude-opus-5-5')
+    assert.ok(afterRefresh.models?.includes('claude-opus-5-5'))
+    assert.ok(afterRefresh.models?.includes('deepseek-v4'))
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await rm(dir, { recursive: true, force: true })
+  }
+})

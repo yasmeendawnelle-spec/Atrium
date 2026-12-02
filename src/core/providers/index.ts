@@ -44,25 +44,49 @@ export async function chat(
   req: ChatRequest,
   handlers: StreamHandlers,
 ): Promise<ChatResult> {
-  let streamed = false
-  const trackedHandlers: StreamHandlers = {
-    onText: (delta) => {
-      streamed = true
-      handlers.onText(delta)
-    },
-    ...(handlers.onReasoning
-      ? {
-          onReasoning: (delta: string) => {
-            streamed = true
-            handlers.onReasoning!(delta)
-          },
-        }
-      : {}),
-  }
   const adapter = adapterFor(protocol)
   for (let attempt = 0; ; attempt++) {
+    let streamed = false
+    const attemptStart = performance.now()
+    let firstTokenAt: number | undefined
+    const trackedHandlers: StreamHandlers = {
+      onText: (delta) => {
+        if (delta && firstTokenAt === undefined) firstTokenAt = performance.now()
+        streamed = true
+        handlers.onText(delta)
+      },
+      ...(handlers.onReasoning
+        ? {
+            onReasoning: (delta: string) => {
+              if (delta && firstTokenAt === undefined) firstTokenAt = performance.now()
+              streamed = true
+              handlers.onReasoning!(delta)
+            },
+          }
+        : {}),
+    }
     try {
-      return await adapter.chat(endpoint, req, trackedHandlers)
+      const res = await adapter.chat(endpoint, req, trackedHandlers)
+      const endedAt = performance.now()
+      const durationMs = Math.max(1, Math.round(endedAt - attemptStart))
+      const ttftMs = firstTokenAt !== undefined ? Math.max(1, Math.round(firstTokenAt - attemptStart)) : undefined
+      let tokensPerSec: number | undefined
+      if (res.usage?.outputTokens && res.usage.outputTokens > 0) {
+        const genMs =
+          firstTokenAt !== undefined && endedAt - firstTokenAt >= 50
+            ? endedAt - firstTokenAt
+            : Math.max(50, durationMs)
+        const rate = Math.round((res.usage.outputTokens / (genMs / 1000)) * 10) / 10
+        if (Number.isFinite(rate) && rate > 0) tokensPerSec = rate
+      }
+      return {
+        ...res,
+        telemetry: res.telemetry ?? {
+          durationMs,
+          ...(ttftMs !== undefined ? { ttftMs } : {}),
+          ...(tokensPerSec !== undefined ? { tokensPerSec } : {}),
+        },
+      }
     } catch (err) {
       if ((err as { name?: string }).name === 'AbortError' || req.signal?.aborted) throw err
       const retryableStatus = err instanceof ProviderError && err.status !== undefined && RETRY_STATUS.has(err.status)

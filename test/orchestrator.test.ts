@@ -8,8 +8,9 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import type { AddressInfo } from 'node:net'
 import type { AgentEvent, AppSettings, Conversation, Message, ProviderConfig } from '../src/shared/types.ts'
-import { resolveOrchestratorExecutor } from '../src/shared/orchestrator.ts'
+import { resolveConversationTarget, resolveOrchestratorExecutor } from '../src/shared/orchestrator.ts'
 import { AgentLoop } from '../src/core/agent.ts'
+import { ChatStore } from '../src/core/chats.ts'
 import { prepareMessagesForModel } from '../src/core/orchestrator.ts'
 import { systemPrompt } from '../src/core/prompt.ts'
 import { SettingsStore } from '../src/core/settings.ts'
@@ -507,4 +508,193 @@ test('CLI parity: parses orchestrator flags and /orchestrator slash command upda
   await handleOrchestratorCommand(runtime, 'off', io)
   assert.equal(runtime.settings.get().orchestratorEnabled, false)
   assert.match(out, /Orchestrator:/)
+})
+
+test('AgentLoop orchestrator: disabling orchestratorEnabled mid-turn immediately restores planner model & tools', { timeout: 20_000 }, async (t) => {
+  const ws = await mkdtemp(join(tmpdir(), 'atrium-orch-midoff-'))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+  await writeFile(join(ws, 'data.txt'), 'hello')
+
+  const settings: AppSettings = {
+    locale: 'en',
+    theme: 'dark',
+    onboarded: true,
+    proxyMode: 'none',
+    workspace: ws,
+    agentMode: 'bypass',
+    orchestratorEnabled: true,
+  }
+
+  const mock = await startMockOpenAi(t, (_body, i) => {
+    if (i === 0) {
+      return { toolCalls: [{ name: 'exit_plan_mode', args: JSON.stringify({ plan: 'Read data.txt then finish' }) }] }
+    }
+    if (i === 1) {
+      // Simulate user turning off Orchestrator while Executor is mid-turn
+      settings.orchestratorEnabled = false
+      return { toolCalls: [{ name: 'read_file', args: '{"path":"data.txt"}' }] }
+    }
+    return { text: 'Finished directly on primary model.' }
+  })
+
+  const provider: ProviderConfig = {
+    id: 'p1',
+    name: 'Cloud',
+    protocol: 'openai',
+    baseUrl: mock.url,
+    model: 'claude-opus-4-6',
+    models: ['claude-opus-4-6', 'gpt-5.4-mini'],
+    hasKey: true,
+  }
+  const { loop, events } = makeProvidersLoopDeps([provider], settings)
+  const conv: Conversation = {
+    id: 'c_midoff',
+    title: 'MidOff',
+    createdAt: 0,
+    updatedAt: 0,
+    workspace: ws,
+    providerId: 'p1',
+    model: 'claude-opus-4-6',
+    messages: [],
+  }
+
+  await loop.run(conv, 'Check data.txt')
+
+  // Round 0 = planner (claude-opus-4-6), Round 1 = executor (gpt-5.4-mini), Round 2 = restored primary (claude-opus-4-6)
+  assert.deepEqual(
+    mock.requests.map((r) => r.model),
+    ['claude-opus-4-6', 'gpt-5.4-mini', 'claude-opus-4-6'],
+  )
+  const round2Tools = mock.requests[2].tools.map((x: any) => x.function.name)
+  assert.ok(!round2Tools.includes('request_plan_review'))
+  assert.ok(!round2Tools.includes('exit_plan_mode'))
+  assert.ok(events.some((e) => e.type === 'orchestrator_clear' && e.conversationId === 'c_midoff'))
+  const lastAssistant = conv.messages[conv.messages.length - 1] as Extract<Message, { role: 'assistant' }>
+  assert.equal(lastAssistant.model, 'claude-opus-4-6')
+  assert.equal(lastAssistant.orchestratorPhase, undefined)
+})
+
+test('Per-conversation model memory: separate chats & subagents remember their own models independently of global active model', { timeout: 20_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'atrium-perchat-store-'))
+  const ws = await mkdtemp(join(tmpdir(), 'atrium-perchat-ws-'))
+  t.after(() => Promise.all([rm(dir, { recursive: true, force: true }), rm(ws, { recursive: true, force: true })]))
+
+  const chats = new ChatStore(dir)
+  await chats.load()
+
+  const chatA = await chats.create({ workspace: ws, providerId: 'p1', model: 'claude-opus-4-6' })
+  const chatB = await chats.create({ workspace: ws, providerId: 'p1', model: 'deepseek-v4' })
+
+  assert.equal(chatA.model, 'claude-opus-4-6')
+  assert.equal(chatB.model, 'deepseek-v4')
+  const forkedA = await chats.fork(chatA.id, undefined, 'branch')
+  assert.equal(forkedA.model, 'claude-opus-4-6')
+  assert.equal(forkedA.providerId, 'p1')
+
+  let subCount = 0
+  let spawnedSub = false
+  const mock = await startMockOpenAi(t, (body) => {
+    if (body.messages?.some((m: any) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('Subtask in A'))) {
+      subCount++
+      return { text: 'Subagent A done' }
+    }
+    if (!spawnedSub && body.messages?.some((m: any) => m.role === 'user' && m.content === 'Prompt for A')) {
+      spawnedSub = true
+      return { toolCalls: [{ name: 'run_subagent', args: JSON.stringify({ role: 'explorer', task: 'Subtask in A' }) }] }
+    }
+    return { text: `Reply from ${body.model}` }
+  })
+
+  // Global active model is currently deepseek-v4 and Orchestrator is OFF
+  const provider: ProviderConfig = {
+    id: 'p1',
+    name: 'Cloud',
+    protocol: 'openai',
+    baseUrl: mock.url,
+    model: 'deepseek-v4',
+    models: ['claude-opus-4-6', 'deepseek-v4', 'gpt-5.4-mini'],
+    hasKey: true,
+  }
+  const settings: AppSettings = {
+    locale: 'en',
+    theme: 'dark',
+    onboarded: true,
+    proxyMode: 'none',
+    workspace: ws,
+    activeProviderId: 'p1',
+    agentMode: 'bypass',
+    orchestratorEnabled: false,
+  }
+
+  // Legacy history fallback must skip execute-phase messages and recover primary planner model
+  const legacyResolved = resolveConversationTarget([provider], 'p1', {
+    providerId: 'p1',
+    messages: [
+      { role: 'user', text: 'old turn' },
+      { role: 'assistant', text: 'plan', toolCalls: [], model: 'claude-opus-4-6', providerId: 'p1', orchestratorPhase: 'plan' },
+      { role: 'assistant', text: 'exec', toolCalls: [], model: 'gpt-5.4-mini', providerId: 'p1', orchestratorPhase: 'execute' },
+    ],
+  })
+  assert.equal(legacyResolved?.model, 'claude-opus-4-6')
+  assert.equal(legacyResolved?.source, 'history')
+
+  const { loop } = makeProvidersLoopDeps([provider], settings)
+  await loop.run(chatA, 'Prompt for A')
+  await loop.run(chatB, 'Prompt for B')
+
+  // Round 0 (chatA), Subagent (chatA), Round 1 (chatA) ALL use chatA's saved claude-opus-4-6; chatB uses deepseek-v4
+  assert.deepEqual(
+    mock.requests.map((r) => r.model),
+    ['claude-opus-4-6', 'claude-opus-4-6', 'claude-opus-4-6', 'deepseek-v4'],
+  )
+})
+
+test('AgentLoop restores RelayPulse keyGroup route back to primary model after Orchestrator executor turn', { timeout: 20_000 }, async (t) => {
+  const ws = await mkdtemp(join(tmpdir(), 'atrium-orch-rp-restore-'))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+
+  const mock = await startMockOpenAi(t, (_body, i) => {
+    if (i === 0) {
+      return { toolCalls: [{ name: 'exit_plan_mode', args: JSON.stringify({ plan: 'Execute task' }) }] }
+    }
+    return { text: 'All done.' }
+  })
+
+  const rpProvider: ProviderConfig = {
+    id: 'p_rp',
+    name: 'Atrium Cloud',
+    protocol: 'openai',
+    baseUrl: mock.url,
+    model: 'claude-opus-5-5',
+    models: ['claude-opus-5-5', 'gpt-5.4-mini'],
+    managedBy: 'relaypulse',
+    hasKey: true,
+  }
+  const settings: AppSettings = {
+    locale: 'en',
+    theme: 'dark',
+    onboarded: true,
+    proxyMode: 'none',
+    workspace: ws,
+    activeProviderId: 'p_rp',
+    agentMode: 'bypass',
+    orchestratorEnabled: true,
+  }
+  const beforeCalls: string[] = []
+  const { loop } = makeProvidersLoopDeps([rpProvider], settings, async (p, m) => {
+    beforeCalls.push(`${p.id}:${m}`)
+  })
+  const conv: Conversation = {
+    id: 'c_rp',
+    title: 'RP',
+    createdAt: 0,
+    updatedAt: 0,
+    workspace: ws,
+    providerId: 'p_rp',
+    model: 'claude-opus-5-5',
+    messages: [],
+  }
+
+  await loop.run(conv, 'Do work')
+  assert.deepEqual(beforeCalls, ['p_rp:claude-opus-5-5', 'p_rp:gpt-5.4-mini', 'p_rp:claude-opus-5-5'])
 })

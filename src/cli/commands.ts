@@ -4,6 +4,7 @@ import { access, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { fetchProviderModels, testConnection } from '../core/providers/index.ts'
+import { formatReviewFindingsPrompt, runAiCodeReview } from '../core/review.ts'
 import { discoverExternalSessions, importExternalSessions } from '../core/sessionImport.ts'
 import {
   evaluateCommandPolicy,
@@ -31,6 +32,7 @@ import type {
   Protocol,
   ProxyMode,
   ReasoningEffort,
+  ReviewScope,
   WorkScene,
 } from '../shared/types.ts'
 import type { FleetWorkerSnapshot, ProjectPolicyConfig } from '../shared/studio_features.ts'
@@ -40,6 +42,7 @@ import {
   AGENT_MODES,
   CONTEXT_WINDOW_PRESETS,
   normalizeContextWindowTokens,
+  normalizeMaxAgentRounds,
   normalizeReasoningEffort,
   REASONING_EFFORT_LEVELS,
   resolveEffectiveContextLimit,
@@ -613,7 +616,11 @@ export async function handleConfigCommand(
     io.stdout.write(`  autoCompact:      ${s.autoCompact !== false ? 'on' : 'off'}\n`)
     io.stdout.write(`  webEnabled:       ${s.webEnabled !== false ? 'on' : 'off'}\n`)
     io.stdout.write(`  showThinking:     ${renderer.showThinking ? 'on' : 'off'}\n`)
-    io.stdout.write(`  maxAgentRounds:   ${s.maxAgentRounds ?? 40}\n`)
+    const roundsLabel = (val: number | undefined) => {
+      const n = normalizeMaxAgentRounds(val)
+      return n === 0 ? 'unlimited' : String(n)
+    }
+    io.stdout.write(`  maxAgentRounds:   ${roundsLabel(s.maxAgentRounds)}\n`)
     io.stdout.write(`  proxyMode:        ${s.proxyMode}\n`)
   }
 
@@ -651,7 +658,11 @@ export async function handleConfigCommand(
       { value: 'autoCompact', label: 'Auto-compact context', hint: `currently: ${s.autoCompact !== false ? 'on' : 'off'}` },
       { value: 'webEnabled', label: 'Web search & fetch tools', hint: `currently: ${s.webEnabled !== false ? 'on' : 'off'}` },
       { value: 'thinking', label: 'Stream thinking text', hint: `currently: ${renderer.showThinking ? 'on' : 'off'}` },
-      { value: 'maxRounds', label: 'Max tool rounds per turn', hint: `currently: ${s.maxAgentRounds ?? 40}` },
+      {
+        value: 'maxRounds',
+        label: 'Max tool rounds per turn',
+        hint: `currently: ${normalizeMaxAgentRounds(s.maxAgentRounds) === 0 ? 'unlimited' : normalizeMaxAgentRounds(s.maxAgentRounds)}`,
+      },
       { value: 'proxyMode', label: 'Network proxy mode', hint: `currently: ${s.proxyMode}` },
     ],
     palette: io.palette,
@@ -727,11 +738,13 @@ export async function handleConfigCommand(
       break
     }
     case 'maxRounds': {
-      const raw = (await ask(`Max tool rounds per turn (10-100) [${s.maxAgentRounds ?? 40}]: `)).trim()
+      const cur = normalizeMaxAgentRounds(s.maxAgentRounds)
+      const curLabel = cur === 0 ? 'unlimited' : String(cur)
+      const raw = (await ask(`Max tool rounds per turn (1-10000, or 0 / unlimited) [${curLabel}]: `)).trim()
       if (!raw) break
-      const n = Math.max(10, Math.min(100, Math.floor(Number(raw) || 40)))
+      const n = normalizeMaxAgentRounds(raw, cur)
       await runtime.settings.update({ maxAgentRounds: n })
-      io.stdout.write(`maxAgentRounds set to ${n}.\n`)
+      io.stdout.write(`maxAgentRounds set to ${n === 0 ? 'unlimited' : n}.\n`)
       break
     }
     case 'proxyMode': {
@@ -2853,4 +2866,152 @@ export async function handlePreviewCommand(
   }
 
   stderr.write(`Unknown preview subcommand "${sub}". Type "/preview help" for usage.\n`)
+}
+
+/** Handles `/agents [enable|disable <name>]`: lists or toggles custom subagents (.atrium/agents, .claude/agents, plugins). */
+export async function handleAgentsCommand(runtime: CliRuntime, arg: string, io: CommandIo): Promise<void> {
+  const { stdout, palette, stdin, isTty } = io
+  const tokens = arg.trim().split(/\s+/).filter(Boolean)
+  const sub = tokens[0]?.toLowerCase() ?? ''
+  if ((sub === 'enable' || sub === 'disable') && tokens[1]) {
+    const targetName = tokens[1]
+    await runtime.customAgents.setEnabled(targetName, sub === 'enable', runtime.workspace)
+    stdout.write(`Custom agent "${targetName}" is now ${sub === 'enable' ? palette.green('enabled') : palette.dim('disabled')}.\n`)
+    return
+  }
+
+  const agents = await runtime.listCustomAgents()
+  if (agents.length === 0) {
+    stdout.write(
+      'No custom subagents discovered. Add Markdown definitions under .atrium/agents/*.md or .claude/agents/*.md.\n',
+    )
+    return
+  }
+
+  if (!isTty || sub === 'list') {
+    for (const ag of agents) {
+      const state = ag.enabled ? palette.green('on') : palette.dim('off')
+      const extras = [
+        ag.source,
+        ag.model ? `model:${ag.model}` : '',
+        ag.isolation === 'worktree' ? 'worktree' : '',
+      ]
+        .filter(Boolean)
+        .join(', ')
+      stdout.write(`  - ${palette.bold(ag.name)} [${state}, ${extras}] ${palette.dim(ag.description)}\n`)
+    }
+    return
+  }
+
+  const picked = await selectOption<string>({
+    title: 'Custom Subagents (.atrium/agents & .claude/agents — Enter to toggle)',
+    searchable: true,
+    options: agents.map((ag) => ({
+      value: ag.name,
+      label: `${ag.enabled ? '●' : '○'} ${ag.name}`,
+      hint: `${ag.source}${ag.model ? ` · ${ag.model}` : ''}${ag.isolation === 'worktree' ? ' · worktree' : ''} · ${ag.description.slice(0, 44)}`,
+    })),
+    palette,
+    stdin,
+    stdout,
+  })
+  if (!picked) return
+  const target = agents.find((a) => a.name === picked)
+  if (!target) return
+  await runtime.customAgents.setEnabled(target.name, !target.enabled, runtime.workspace)
+  stdout.write(
+    `Custom agent "${target.name}" is now ${!target.enabled ? palette.green('enabled') : palette.dim('disabled')}.\n`,
+  )
+}
+
+/** Handles `/review [uncommitted|branch [base]]`: runs structured AI Code Review and optionally dispatches fixes. */
+export async function handleReviewCommand(
+  runtime: CliRuntime,
+  conversation: Conversation,
+  arg: string,
+  io: CommandIo,
+): Promise<string | null> {
+  const { stdout, stderr, palette, stdin, isTty } = io
+  const tokens = arg.trim().split(/\s+/).filter(Boolean)
+  const rawScope = tokens[0]?.toLowerCase() ?? ''
+  const scope: ReviewScope = rawScope === 'branch' || rawScope === 'pr' ? 'branch' : 'uncommitted'
+  const baseBranch = scope === 'branch' && tokens[1] ? tokens[1] : undefined
+
+  const spin = createSpinner({
+    stream: stderr,
+    palette,
+    enabled: isTty,
+  })
+  spin.start(`Running AI Code Review (${scope})...`)
+  let result
+  try {
+    result = await runAiCodeReview({
+      settings: runtime.settings,
+      chats: runtime.chats,
+      checkpoints: runtime.checkpoints,
+      workspace: conversation.workspace ?? runtime.workspace,
+      conversationId: conversation.id,
+      scope,
+      baseBranch,
+      onBeforeModelCall: async (provider, model) => {
+        if (provider.managedBy === 'relaypulse') {
+          await runtime.account.ensureKeyGroupForModel(model).catch(() => undefined)
+        }
+      },
+    })
+  } finally {
+    spin.stop()
+  }
+
+  const verdictBadge =
+    result.verdict === 'blocking'
+      ? palette.red('BLOCKING')
+      : result.verdict === 'warning'
+        ? palette.yellow('WARNING')
+        : result.verdict === 'comment'
+          ? palette.cyan('COMMENT')
+          : palette.green('CLEAN')
+
+  stdout.write(
+    `\n${palette.bold('AI Code Review')} [${verdictBadge}] ${palette.subtle(`· ${result.filesReviewed} file(s) · ${result.model} · ${(result.durationMs / 1000).toFixed(1)}s`)}\n`,
+  )
+  stdout.write(`  ${result.summary}\n`)
+
+  if (result.findings.length === 0) {
+    return null
+  }
+
+  stdout.write('\n')
+  for (const f of result.findings) {
+    const sevLabel =
+      f.severity === 'critical'
+        ? palette.red('CRITICAL')
+        : f.severity === 'warning'
+          ? palette.yellow('WARNING ')
+          : f.severity === 'suggestion'
+            ? palette.cyan('SUGGEST ')
+            : palette.muted('NIT     ')
+    const loc = f.line ? `${f.path}:L${f.line}` : f.path
+    stdout.write(`  ${sevLabel} ${palette.bold(f.title)} ${palette.subtle(`(${loc})`)}\n`)
+    stdout.write(`           ${palette.muted(f.body)}\n`)
+    if (f.suggestion) {
+      stdout.write(`           ${palette.green('Fix:')} ${f.suggestion}\n`)
+    }
+  }
+
+  if (!isTty) return null
+  const action = await selectOption<'close' | 'fix'>({
+    title: 'AI Review complete — choose next step',
+    options: [
+      { value: 'close', label: 'Done (keep review notes only)' },
+      { value: 'fix', label: `Ask Atrium to fix all ${result.findings.length} finding(s)` },
+    ],
+    palette,
+    stdin,
+    stdout,
+  })
+  if (action === 'fix') {
+    return formatReviewFindingsPrompt(result)
+  }
+  return null
 }

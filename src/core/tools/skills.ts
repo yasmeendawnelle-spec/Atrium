@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, realpath, rm, stat, unlink, writeFile } from 
 import { homedir } from 'node:os'
 import { basename, join, relative } from 'node:path'
 import type { SkillDetail, SkillDraft, SkillInfo, SkillScope, ToolInfo } from '../../shared/types.ts'
+import { isRemoteWorkspaceUri } from '../remoteClient.ts'
 import { resolveInsideReal, WorkspaceError } from './workspace.ts'
 
 const MAX_SKILL_BYTES = 160_000
@@ -161,7 +162,7 @@ export class SkillsManager {
 
   private async discoveryRoots(workspace?: string): Promise<DiscoveryRoot[]> {
     const roots: DiscoveryRoot[] = []
-    if (workspace) {
+    if (workspace && !isRemoteWorkspaceUri(workspace)) {
       roots.push(
         { root: join(workspace, '.agents', 'skills'), scope: 'workspace', source: '.agents/skills' },
         { root: join(workspace, '.claude', 'skills'), scope: 'workspace', source: '.claude/skills' },

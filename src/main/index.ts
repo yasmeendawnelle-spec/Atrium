@@ -28,6 +28,7 @@ import { defaultBrowserModeForLocale } from '../shared/browserUrl.ts'
 import type { PickedFileResult } from '../shared/types.ts'
 import type { HostMethods } from '../shared/ipc.ts'
 import { BuiltinBrowserController } from './browser.ts'
+import { ArtifactAppWindowController } from './artifactAppWindows.ts'
 import { ComputerController } from './computer.ts'
 import { QuickEntryController } from './quick.ts'
 import { SecretStore } from './secrets.ts'
@@ -37,7 +38,10 @@ import { AppUpdaterController, loadElectronAutoUpdater } from './updater.ts'
 const isDev = Boolean(process.env.ELECTRON_RENDERER_URL)
 let core: UtilityProcess | null = null
 let quitting = false
+let coreShutdownPromise: Promise<void> | null = null
+let coreShutdownDone = false
 let backgroundActive = false
+let pinnedTrayApps: Array<{ id: string; title: string; alwaysOnTop?: boolean }> = []
 let tray: Tray | null = null
 let restarts = 0
 let updater: AppUpdaterController | null = null
@@ -58,6 +62,17 @@ const quickEntry = new QuickEntryController({
   isDev,
   connectWindow: (contents) => connectWindow(contents),
   skipShortcut: screenshotRun,
+})
+const artifactAppWindows = new ArtifactAppWindowController({
+  isDev,
+  userDataDir: app.getPath('userData'),
+  connectWindow: (contents) => connectWindow(contents),
+  onAllClosed: () => {
+    if (windows.size === 0 && !backgroundActive && !quitting && process.platform !== 'darwin') {
+      quitting = true
+      app.quit()
+    }
+  },
 })
 const computer = new ComputerController({
   userDataDir: app.getPath('userData'),
@@ -90,26 +105,55 @@ function focusOrCreateWindow(onReady?: (win: BrowserWindow) => void): void {
   }
 }
 
+function isMainLocaleZh(): boolean {
+  try {
+    const raw = readFileSync(join(app.getPath('userData'), 'settings.json'), 'utf8')
+    const parsed = JSON.parse(raw) as { locale?: unknown }
+    if (parsed.locale === 'zh') return true
+    if (parsed.locale === 'en') return false
+  } catch {
+    /* fall back to system locale */
+  }
+  return app.getLocale().toLowerCase().startsWith('zh')
+}
+
 function updateTray(): void {
   if (screenshotRun) return
-  if (!backgroundActive) {
+  if (!backgroundActive && pinnedTrayApps.length === 0) {
     if (tray) {
       tray.destroy()
       tray = null
     }
     return
   }
-  if (tray) return
-  const iconPath = join(__dirname, '../../build/icon.png')
-  const img = existsSync(iconPath) ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 }) : nativeImage.createEmpty()
-  tray = new Tray(img)
-  tray.setToolTip('Atrium')
+  if (!tray) {
+    const iconPath = join(__dirname, '../../build/icon.png')
+    const img = existsSync(iconPath) ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 }) : nativeImage.createEmpty()
+    tray = new Tray(img)
+    tray.setToolTip('Atrium')
+    tray.on('click', () => focusOrCreateWindow())
+  }
+  const zh = isMainLocaleZh()
+  const appItems: Electron.MenuItemConstructorOptions[] =
+    pinnedTrayApps.length > 0
+      ? [
+          { type: 'separator' },
+          { label: zh ? '已固定微应用' : 'Pinned Apps', enabled: false },
+          ...pinnedTrayApps.slice(0, 12).map((item) => ({
+            label: item.title,
+            click: () => {
+              artifactAppWindows.open(item.id, { title: item.title, alwaysOnTop: item.alwaysOnTop })
+            },
+          })),
+        ]
+      : []
   tray.setContextMenu(
     Menu.buildFromTemplate([
-      { label: 'Open Atrium', click: () => focusOrCreateWindow() },
+      { label: zh ? '打开 Atrium' : 'Open Atrium', click: () => focusOrCreateWindow() },
+      ...appItems,
       { type: 'separator' },
       {
-        label: 'Quit Atrium',
+        label: zh ? '退出 Atrium' : 'Quit Atrium',
         click: () => {
           quitting = true
           app.quit()
@@ -117,7 +161,6 @@ function updateTray(): void {
       },
     ]),
   )
-  tray.on('click', () => focusOrCreateWindow())
 }
 
 function ensureUpdater(): AppUpdaterController {
@@ -139,23 +182,42 @@ function ensureUpdater(): AppUpdaterController {
 }
 
 async function shutdownCore(): Promise<void> {
-  if (!core) {
-    quitting = true
+  quitting = true
+  if (coreShutdownPromise) return coreShutdownPromise
+  const child = core
+  if (!child) {
+    coreShutdownDone = true
     return
   }
-  quitting = true
-  const child = core
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(() => {
-      child.kill()
+  coreShutdownPromise = new Promise<void>((resolve) => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      if (core === child) core = null
+      coreShutdownDone = true
       resolve()
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        /* ignore */
+      }
+      finish()
     }, 3000)
     child.once('exit', () => {
       clearTimeout(timer)
-      resolve()
+      finish()
     })
-    child.postMessage({ kind: 'shutdown' })
+    try {
+      child.postMessage({ kind: 'shutdown' })
+    } catch {
+      clearTimeout(timer)
+      finish()
+    }
   })
+  return coreShutdownPromise
 }
 
 const secrets = new SecretStore(join(app.getPath('userData'), 'secrets.json'))
@@ -197,6 +259,11 @@ const hostMethods: { [M in keyof HostMethods]: (...args: Parameters<HostMethods[
     updateTray()
   },
   'app.updateQuickShortcut': async (shortcut) => quickEntry.updateShortcut(shortcut),
+  'app.syncPinnedApps': async (apps) => {
+    pinnedTrayApps = Array.isArray(apps) ? apps : []
+    artifactAppWindows.syncCatalog(pinnedTrayApps)
+    updateTray()
+  },
   'browser.state': async (conversationId) => builtinBrowser.state(conversationId),
   'browser.open': async (url, conversationId) => builtinBrowser.open(url, conversationId),
   'browser.action': async (action, conversationId) => builtinBrowser.action(action, conversationId),
@@ -209,9 +276,12 @@ const hostMethods: { [M in keyof HostMethods]: (...args: Parameters<HostMethods[
   'computer.window': (input) => computer.window(input),
   'computer.wait': (opts) => computer.wait(opts),
   'computer.setHud': (state) => computer.setHud(state),
+  'computer.abort': async () => computer.abortExecution(),
 }
 
 function startCore(): void {
+  coreShutdownPromise = null
+  coreShutdownDone = false
   const child = utilityProcess.fork(join(__dirname, 'core.js'), [], {
     serviceName: 'Atrium core',
     stdio: 'pipe',
@@ -231,6 +301,7 @@ function startCore(): void {
     setTimeout(() => {
       startCore()
       for (const win of windows) if (!win.isDestroyed()) connectWindow(win.webContents)
+      for (const wc of artifactAppWindows.allWebContents()) connectWindow(wc)
       const qwc = quickEntry.getWebContents()
       if (qwc && !qwc.isDestroyed()) connectWindow(qwc)
     }, delay)
@@ -419,7 +490,7 @@ function createWindow(): void {
   win.on('closed', () => {
     windows.delete(win)
     builtinBrowser.setHostWindow([...windows].find((w) => !w.isDestroyed()) ?? null)
-    if (windows.size === 0 && !backgroundActive && !quitting && process.platform !== 'darwin') {
+    if (windows.size === 0 && artifactAppWindows.openCount() === 0 && !backgroundActive && !quitting && process.platform !== 'darwin') {
       quitting = true
       app.quit()
     }
@@ -650,6 +721,11 @@ function findEditorExecutable(): { name: string; command: string } | null {
             bin: 'cursor.cmd',
           },
           {
+            name: 'Antigravity',
+            paths: [join(local, 'Programs', 'antigravity', 'Antigravity.exe')],
+            bin: 'antigravity.cmd',
+          },
+          {
             name: 'VS Code',
             paths: [
               join(local, 'Programs', 'Microsoft VS Code', 'Code.exe'),
@@ -756,6 +832,21 @@ ipcMain.handle('app.stageArtifact', (_event, html: unknown) => {
   return `atrium-artifact://frame/${id}`
 })
 
+ipcMain.handle('app.openArtifactApp', (_event, appId: unknown, opts?: unknown) => {
+  if (typeof appId !== 'string' || !appId.trim()) throw new Error('Artifact appId is required.')
+  const o = opts && typeof opts === 'object' ? (opts as { title?: string; alwaysOnTop?: boolean }) : undefined
+  artifactAppWindows.open(appId, o)
+})
+
+ipcMain.handle('app.closeArtifactApp', (_event, appId: unknown) => {
+  if (typeof appId === 'string' && appId.trim()) artifactAppWindows.close(appId.trim())
+})
+
+ipcMain.handle('app.setArtifactAppAlwaysOnTop', (_event, appId: unknown, alwaysOnTop: unknown) => {
+  if (typeof appId !== 'string' || !appId.trim()) return false
+  return artifactAppWindows.setAlwaysOnTop(appId.trim(), Boolean(alwaysOnTop))
+})
+
 ipcMain.handle('app.info', () => ({
   version: app.getVersion(),
   platform: process.platform,
@@ -813,11 +904,8 @@ if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    const win = [...windows][0]
-    if (win) {
-      if (win.isMinimized()) win.restore()
-      win.focus()
-    }
+    if (quitting) return
+    focusOrCreateWindow()
   })
 
   app.whenReady().then(() => {
@@ -849,7 +937,7 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin' && !backgroundActive) app.quit()
+    if (process.platform !== 'darwin' && !backgroundActive && artifactAppWindows.openCount() === 0) app.quit()
   })
 
   // Give the core a moment to stop MCP servers, so no child processes are orphaned.
@@ -858,11 +946,15 @@ if (!app.requestSingleInstanceLock()) {
     tray?.destroy()
     tray = null
     quickEntry.dispose()
+    artifactAppWindows.dispose()
     computer.dispose()
     builtinBrowser.dispose()
     updater?.dispose()
-    if (!core) return
+    if (!core || coreShutdownDone) return
     event.preventDefault()
-    void shutdownCore().then(() => app.quit())
+    void shutdownCore().finally(() => {
+      app.quit()
+      setTimeout(() => app.exit(0), 1500).unref()
+    })
   })
 }

@@ -1,4 +1,4 @@
-import { StrictMode } from 'react'
+import { lazy, StrictMode, Suspense } from 'react'
 import { createRoot } from 'react-dom/client'
 import '@fontsource-variable/albert-sans'
 import '@fontsource-variable/source-serif-4/opsz.css'
@@ -14,14 +14,31 @@ import './i18n.ts'
 import { App } from './App.tsx'
 import { QuickEntryWindow } from './components/QuickEntryWindow.tsx'
 
-const isQuickWindow = window.location.hash === '#quick'
+const ArtifactAppWindow = lazy(() =>
+  import('./components/ArtifactAppWindow.tsx').then((m) => ({ default: m.ArtifactAppWindow })),
+)
+
+const rawHash = window.location.hash || ''
+const isQuickWindow = rawHash === '#quick'
+const appMatch = /^#app=(.+)$/.exec(rawHash)
+const standaloneAppId = appMatch ? decodeURIComponent(appMatch[1]!) : null
+
 if (isQuickWindow) document.documentElement.dataset.quickWindow = '1'
+if (standaloneAppId) document.documentElement.dataset.microAppWindow = '1'
 if (!document.documentElement.dataset.theme) {
   document.documentElement.dataset.theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    {isQuickWindow ? <QuickEntryWindow /> : <App />}
+    {isQuickWindow ? (
+      <QuickEntryWindow />
+    ) : standaloneAppId ? (
+      <Suspense fallback={null}>
+        <ArtifactAppWindow appId={standaloneAppId} />
+      </Suspense>
+    ) : (
+      <App />
+    )}
   </StrictMode>,
 )

@@ -1,8 +1,10 @@
 // App settings and provider configs. API keys never touch these files.
 import { join } from 'node:path'
 import {
+  DEFAULT_MAX_AGENT_ROUNDS,
   normalizeAgentMode,
   normalizeContextWindowTokens,
+  normalizeMaxAgentRounds,
   normalizeReasoningEffort,
   type AppSettings,
   type ProviderConfig,
@@ -26,6 +28,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lastExecMode: 'auto',
   workScene: 'code',
   disabledSkills: [],
+  disabledAgents: [],
+  mcpLazyLoad: true,
+  mcpToolSearchThreshold: 16,
   transcriptWidth: 'default',
   defaultTranscriptView: 'normal',
   codeFontSize: 13,
@@ -43,7 +48,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   computerUseMode: 'browser',
   desktopControlEnabled: false,
   copyEnvOnWorktree: true,
-  maxAgentRounds: 40,
+  maxAgentRounds: DEFAULT_MAX_AGENT_ROUNDS,
   autoExtractMemory: true,
   enablePluginHooks: false,
   contextWindowTokens: 0,
@@ -99,9 +104,7 @@ export class SettingsStore {
     const safeMode = !allowBypass && normalized === 'bypass' ? 'auto' : normalized
     const rawLastExec = normalized !== 'plan' ? normalized : (saved.lastExecMode ?? 'auto')
     const safeLastExec = !allowBypass && rawLastExec === 'bypass' ? 'auto' : rawLastExec
-    const rawRounds = typeof saved.maxAgentRounds === 'number' && Number.isFinite(saved.maxAgentRounds)
-      ? Math.max(10, Math.min(100, Math.floor(saved.maxAgentRounds)))
-      : DEFAULT_SETTINGS.maxAgentRounds
+    const rawRounds = normalizeMaxAgentRounds(saved.maxAgentRounds, DEFAULT_MAX_AGENT_ROUNDS)
     this.settings = {
       ...DEFAULT_SETTINGS,
       ...saved,
@@ -207,10 +210,7 @@ export class SettingsStore {
       next.codeFontSize = Number.isFinite(n) ? Math.min(16, Math.max(12, Math.round(n))) : DEFAULT_SETTINGS.codeFontSize
     }
     if (patch.maxAgentRounds !== undefined) {
-      const n = Number(patch.maxAgentRounds)
-      next.maxAgentRounds = Number.isFinite(n)
-        ? Math.max(10, Math.min(100, Math.floor(n)))
-        : DEFAULT_SETTINGS.maxAgentRounds
+      next.maxAgentRounds = normalizeMaxAgentRounds(patch.maxAgentRounds, DEFAULT_MAX_AGENT_ROUNDS)
     }
     if (patch.contextWindowTokens !== undefined) {
       next.contextWindowTokens = normalizeContextWindowTokens(patch.contextWindowTokens)

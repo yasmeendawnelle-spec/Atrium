@@ -229,7 +229,7 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
             onClick={() => setCatalogOpen(true)}
           >
             <RefreshCw size={12} />
-            <span>拉取并选择模型</span>
+            <span>{t('settings.fetchAndSelectModels')}</span>
           </button>
         </div>
         <div className={`model-combo${listOpen ? ' open' : ''}`}>
@@ -280,10 +280,10 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
                         <button
                           type="button"
                           className={`btn btn-small model-pin-btn${pinned ? ' active' : ''}`}
-                          title={pinned ? '从供应商模型列表中移除' : '加入该供应商的模型列表'}
+                          title={pinned ? t('settings.unpinModelTitle') : t('settings.pinModelTitle')}
                           onClick={() => toggleConfiguredModel(item.id)}
                         >
-                          {pinned ? '已加入' : '+ 加入'}
+                          {pinned ? t('settings.pinned') : t('settings.addPin')}
                         </button>
                       </div>
                     )
@@ -333,7 +333,7 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
                               <button
                                 type="button"
                                 className="provider-model-chip-btn"
-                                title="设为该供应商当前默认模型"
+                                title={t('settings.setAsDefaultModelTitle')}
                                 onClick={() => set({ model: m })}
                               >
                                 {isDefault && <Check size={11} />}
@@ -343,7 +343,7 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
                                 <button
                                   type="button"
                                   className="provider-model-chip-rm"
-                                  title="移除此模型"
+                                  title={t('settings.removeModelTitle')}
                                   onClick={() => removeConfiguredModel(m)}
                                 >
                                   <X size={11} />
@@ -364,7 +364,7 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
           <input
             className="input"
             value={extraModelInput}
-            placeholder="追加其他模型 ID 到此供应商（回车或点右侧添加）"
+            placeholder={t('settings.addCustomModelPlaceholder')}
             onChange={(e) => setExtraModelInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
@@ -384,7 +384,7 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
             }}
           >
             <Plus size={13} />
-            <span>添加模型</span>
+            <span>{t('settings.addModelBtn')}</span>
           </button>
         </div>
       </div>
@@ -409,7 +409,7 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
       </div>
       {catalogOpen && (
         <ModelCatalogDialog
-          title={`${draft.name || '供应商'} · 拉取模型列表`}
+          title={t('settings.catalogDialogTitle', { name: draft.name || t('settings.providerFallbackName') })}
           target={withKey()}
           initialSelected={configuredModels}
           initialDefault={draft.model}

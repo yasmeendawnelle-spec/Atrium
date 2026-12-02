@@ -2,6 +2,7 @@
 // read it with useStore(selector).
 import { useCallback, useSyncExternalStore } from 'react'
 import type { CoreEvent } from '@shared/ipc.ts'
+import { shouldCarryOverPlanToNextTurn } from '@shared/plan.ts'
 import type {
   ActivePluginThemePayload,
   AgentEvent,
@@ -15,6 +16,7 @@ import type {
   ConversationMeta,
   ConversationPlan,
   DiffReviewComment,
+  IdeBridgeStatus,
   ImageAttachment,
   InstalledPlugin,
   KnowledgeStats,
@@ -22,6 +24,7 @@ import type {
   McpServerStatus,
   MemoryItem,
   OrchestratorPhase,
+  PinnedArtifactApp,
   PluginCandidate,
   ProviderConfig,
   QueuedMessage,
@@ -39,10 +42,10 @@ import type {
   PlatformSession,
   PlatformSessionSummary,
 } from '@shared/platform.ts'
-import { call, shell } from './api.ts'
+import { call, getProvidersMutationSeq, getSettingsMutationSeq, shell } from './api.ts'
 import { RELAYPULSE_DEFAULT_ORIGIN } from '@shared/relaypulse.ts'
 
-export type View = 'chat' | 'connections' | 'market' | 'automations' | 'knowledge' | 'platform' | 'settings'
+export type View = 'chat' | 'connections' | 'market' | 'automations' | 'knowledge' | 'platform' | 'apps' | 'settings'
 
 export type SettingsSection =
   | 'general'
@@ -73,6 +76,7 @@ function sameNav(a: NavEntry, b: NavEntry): boolean {
 
 export interface LiveTurn {
   busy: boolean
+  stopping?: boolean
   hasText: boolean
   hasReasoning: boolean
   tools: Record<string, { status: ToolRunStatus; output?: string; images?: ImageAttachment[] }>
@@ -163,6 +167,8 @@ export interface State {
   platformSessions: PlatformSessionSummary[]
   platformSessionsById: Record<string, PlatformSession>
   platformActiveSessionId: string | null
+  pinnedApps: PinnedArtifactApp[]
+  ideStatus: IdeBridgeStatus | null
   toast: { id: number; text: string; tone: 'ok' | 'error' } | null
 }
 
@@ -223,6 +229,8 @@ let state: State = {
   platformSessions: [],
   platformSessionsById: {},
   platformActiveSessionId: null,
+  pinnedApps: [],
+  ideStatus: null,
   toast: null,
 }
 
@@ -234,7 +242,18 @@ export function getState(): State {
 
 export function setState(patch: Partial<State> | ((s: State) => Partial<State>)): void {
   const next = typeof patch === 'function' ? patch(state) : patch
-  state = { ...state, ...next }
+  let merged = { ...state, ...next }
+  if (next.settings && next.settings.orchestratorEnabled !== true) {
+    let clearedLive: Record<string, LiveTurn> | null = null
+    for (const [cid, turn] of Object.entries(merged.live)) {
+      if (turn?.orchestrator) {
+        if (!clearedLive) clearedLive = { ...merged.live }
+        clearedLive[cid] = { ...turn, orchestrator: undefined }
+      }
+    }
+    if (clearedLive) merged = { ...merged, live: clearedLive }
+  }
+  state = merged
   for (const l of listeners) l()
 }
 
@@ -503,9 +522,23 @@ function onAgent(e: AgentEvent): void {
   }
   const id = e.conversationId
   switch (e.type) {
-    case 'turn_start':
+    case 'turn_start': {
       resetStream(id)
-      return updateTurn(id, () => ({ ...emptyTurn(), busy: true }))
+      return setState((s) => {
+        const conv = s.conversations[id]
+        const carryPlan = conv ? shouldCarryOverPlanToNextTurn(conv.plan, conv.messages) : false
+        return {
+          live: {
+            ...s.live,
+            [id]: {
+              ...emptyTurn(),
+              busy: true,
+              ...(carryPlan ? {} : { plan: null }),
+            },
+          },
+        }
+      })
+    }
     case 'text_delta':
       queueStreamDelta(id, 'text', e.text)
       return
@@ -571,6 +604,8 @@ function onAgent(e: AgentEvent): void {
           handoffCount: e.handoffCount,
         },
       }))
+    case 'orchestrator_clear':
+      return updateTurn(id, () => ({ orchestrator: undefined }))
     case 'plan_update':
       setState((s) => {
         const conv = s.conversations[id]
@@ -607,10 +642,12 @@ function onAgent(e: AgentEvent): void {
       void call('agent.allows').then((sessionAllows) => setState({ sessionAllows })).catch(() => undefined)
       return updateTurn(id, () => ({
         busy: false,
+        stopping: false,
         hasText: false,
         hasReasoning: false,
         approvals: [],
         compacting: undefined,
+        orchestrator: undefined,
         endReason: e.reason,
         truncation: e.truncation,
       }))
@@ -832,13 +869,44 @@ export function handleCoreEvent(event: CoreEvent): void {
     setState({ previewServers: event.payload.servers })
   } else if (event.channel === 'account') {
     setState({ account: event.payload })
+    const sSeq = getSettingsMutationSeq()
+    const pSeq = getProvidersMutationSeq()
     void Promise.all([call('providers.list'), call('settings.get')])
-      .then(([providers, settings]) => setState({ providers, settings }))
+      .then(([providers, settings]) => {
+        const patch: Partial<State> = {}
+        if (getProvidersMutationSeq() === pSeq) patch.providers = providers
+        if (getSettingsMutationSeq() === sSeq) patch.settings = settings
+        if (Object.keys(patch).length > 0) setState(patch)
+      })
       .catch(() => undefined)
   } else if (event.channel === 'app') {
     if (event.payload.action === 'open_chat' && event.payload.conversationId) {
       const targetId = event.payload.conversationId
       void import('./chats.ts').then((m) => m.openChat(targetId))
+    }
+  } else if (event.channel === 'artifactApps') {
+    setState({ pinnedApps: event.payload })
+  } else if (event.channel === 'ide') {
+    setState({ ideStatus: event.payload })
+  } else if (event.channel === 'ideAction') {
+    const act = event.payload
+    if (act.conversationId) {
+      const targetId = act.conversationId
+      void import('./chats.ts').then(async (m) => {
+        await m.openChat(targetId)
+        if (act.prompt && !act.autoSent) {
+          updateDraft(targetId, (cur) => ({
+            ...cur,
+            text: cur.text.trim() ? `${cur.text.trim()}\n\n${act.prompt}` : act.prompt!,
+          }))
+        }
+      })
+    } else if (act.prompt && !act.autoSent) {
+      const cid = getState().activeChatId
+      updateDraft(cid, (cur) => ({
+        ...cur,
+        text: cur.text.trim() ? `${cur.text.trim()}\n\n${act.prompt}` : act.prompt!,
+      }))
     }
   }
   else if (event.channel === 'updater') {
@@ -873,6 +941,8 @@ export async function loadAll(): Promise<void> {
     call('preview.list').catch(() => [] as PreviewServerInfo[]),
     call('platform.agents').catch(() => [] as PlatformAgentProfile[]),
     call('platform.sessions').catch(() => [] as PlatformSessionSummary[]),
+    call('artifactApps.list').catch(() => [] as PinnedArtifactApp[]),
+    call('ide.status').catch(() => null),
   ])
 
   const [settings, providers, servers, statuses, chats, sessionAllows, account, update, activePluginTheme] = await Promise.all([
@@ -899,7 +969,7 @@ export async function loadAll(): Promise<void> {
     statuses: Object.fromEntries(statuses.map((st) => [st.id, st])),
   })
 
-  void secondaryPromise.then(([skills, plugins, terminalSessions, automations, sandboxInfo, browserSnapshot, previewServers, platformAgents, platformSessions]) => {
+  void secondaryPromise.then(([skills, plugins, terminalSessions, automations, sandboxInfo, browserSnapshot, previewServers, platformAgents, platformSessions, pinnedApps, ideStatus]) => {
     setState((s) => {
       const bKey = browserSnapshot?.conversationId || '__default__'
       return {
@@ -917,6 +987,8 @@ export async function loadAll(): Promise<void> {
         platformAgents,
         platformSessions,
         platformActiveSessionId: s.platformActiveSessionId ?? platformSessions[0]?.id ?? null,
+        pinnedApps,
+        ideStatus,
         ...(browserSnapshot ? { browserSnapshotsByChat: { ...s.browserSnapshotsByChat, [bKey]: browserSnapshot } } : {}),
       }
     })
@@ -1153,6 +1225,7 @@ export async function toggleComputerUseEnabled(enabled: boolean): Promise<void> 
 
 export async function toggleDesktopControlEnabled(enabled: boolean): Promise<void> {
   const settings = await call('settings.update', {
+    ...(enabled ? { computerUseEnabled: true } : {}),
     desktopControlEnabled: enabled,
     computerUseMode: enabled ? 'desktop' : 'browser',
   })

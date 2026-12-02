@@ -1,5 +1,5 @@
 // Terminal ANSI, live Markdown streaming, star spinner, Claude-Code tool tree, line-numbered diffs, and NDJSON renderer.
-import type { AgentEvent, TokenUsage, ToolCall } from '../shared/types.ts'
+import type { AgentEvent, ResponseTelemetry, TokenUsage, ToolCall } from '../shared/types.ts'
 import { getPlanStats } from '../shared/plan.ts'
 import { createMarkdownStream } from './markdown.ts'
 import {
@@ -67,6 +67,12 @@ export function formatToolDisplayName(call: ToolCall, serverName?: string): stri
       return 'PlanHandoff'
     case 'request_plan_review':
       return 'PlanReview'
+    case 'run_tool_script':
+      return 'ToolScript'
+    case 'mcp_search_tools':
+      return 'McpSearch'
+    case 'get_ide_diagnostics':
+      return 'IdeDiagnostics'
     default:
       return call.name
   }
@@ -170,10 +176,22 @@ export function formatUsageLine(
   palette: CliPalette,
   durationMs?: number,
   toolCallCount?: number,
+  telemetry?: ResponseTelemetry,
 ): string {
   const parts: string[] = []
-  if (durationMs !== undefined && durationMs > 0) {
-    parts.push(`${(durationMs / 1000).toFixed(1)}s`)
+  const effDuration = durationMs ?? telemetry?.durationMs
+  if (effDuration !== undefined && effDuration > 0) {
+    parts.push(`${(effDuration / 1000).toFixed(1)}s`)
+  }
+  if (telemetry?.ttftMs !== undefined && telemetry.ttftMs > 0) {
+    parts.push(
+      telemetry.ttftMs < 1000
+        ? `TTFT ${telemetry.ttftMs}ms`
+        : `TTFT ${(telemetry.ttftMs / 1000).toFixed(2)}s`,
+    )
+  }
+  if (telemetry?.tokensPerSec !== undefined && telemetry.tokensPerSec > 0) {
+    parts.push(`${telemetry.tokensPerSec.toFixed(1)} tok/s`)
   }
   if (toolCallCount && toolCallCount > 0) {
     parts.push(`${toolCallCount} tool${toolCallCount === 1 ? '' : 's'}`)
@@ -311,6 +329,7 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
   let turnStartedAt = 0
   let toolCallCount = 0
   let lastUsage: TokenUsage | undefined
+  let lastTelemetry: ResponseTelemetry | undefined
   const activeCalls = new Map<string, { call: ToolCall; serverName?: string }>()
   const callStartedAt = new Map<string, number>()
 
@@ -390,6 +409,7 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
           turnStartedAt = Date.now()
           toolCallCount = 0
           lastUsage = undefined
+          lastTelemetry = undefined
           activeCalls.clear()
           callStartedAt.clear()
           markdownStream.reset()
@@ -507,6 +527,11 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
           break
         }
 
+        case 'orchestrator_clear':
+          spinner.stop()
+          spinner.start('Thinking...')
+          break
+
         case 'plan_update': {
           spinner.stop()
           closeThinking()
@@ -552,8 +577,9 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
           break
 
         case 'message_saved':
-          if (event.message.role === 'assistant' && event.message.usage) {
-            lastUsage = event.message.usage
+          if (event.message.role === 'assistant') {
+            if (event.message.usage) lastUsage = event.message.usage
+            if (event.message.telemetry) lastTelemetry = event.message.telemetry
           }
           break
 
@@ -575,7 +601,7 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
           }
           const durationMs = turnStartedAt > 0 ? Date.now() - turnStartedAt : undefined
           if (lastUsage && stderrTty) {
-            stderr.write(`${formatUsageLine(lastUsage, palette, durationMs, toolCallCount)}\n`)
+            stderr.write(`${formatUsageLine(lastUsage, palette, durationMs, toolCallCount, lastTelemetry)}\n`)
           }
           break
         }

@@ -12,7 +12,7 @@ import { winCscPath } from './sandbox.ts'
 
 const execFileAsync = promisify(execFile)
 
-const WIN_CONPTY_VERSION = 'v2'
+const WIN_CONPTY_VERSION = 'v3'
 
 export const PTY_CLOSE_FRAME = 'K\n'
 
@@ -141,6 +141,9 @@ class AtriumWinConPty {
   static extern bool SetStdHandle(int nStdHandle, IntPtr hHandle);
 
   [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetConsoleCtrlHandler(IntPtr HandlerRoutine, bool Add);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, IntPtr lpPipeAttributes, uint nSize);
 
   [DllImport("kernel32.dll", SetLastError = true)]
@@ -216,6 +219,11 @@ class AtriumWinConPty {
   }
 
   static int Main(string[] args) {
+    // Clear any inherited IGNORE_CTRL_C PEB flag (e.g. from Electron GUI, detached, or
+    // CREATE_NEW_PROCESS_GROUP parents) before CreateProcessW so the ConPTY shell and its
+    // foreground child processes actually receive CTRL_C_EVENT when 0x03 is written.
+    SetConsoleCtrlHandler(IntPtr.Zero, false);
+
     // Capture Node pipe streams before clearing PEB standard handles so the ConPTY
     // child never inherits the helper's pipe FDs instead of the PseudoConsole CONIN$/CONOUT$.
     Stream stdinStream = Console.OpenStandardInput();

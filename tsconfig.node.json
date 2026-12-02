@@ -24,6 +24,8 @@
     "src/core/**/*.ts",
     "src/cli/**/*.ts",
     "src/shared/**/*.ts",
+    "extensions/vscode-atrium/src/**/*.ts",
+    "extensions/vscode-atrium/src/**/*.d.ts",
     "test/**/*.ts"
   ]
 }

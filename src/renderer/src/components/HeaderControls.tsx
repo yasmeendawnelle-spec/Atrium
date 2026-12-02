@@ -38,6 +38,7 @@ export function HistoryNavButtons() {
 }
 
 export function ArchiveModeQuickButton({ compact = false }: { compact?: boolean }) {
+  const { t } = useTranslation()
   const hasArchiveMode = useStore((s) => Boolean(s.activePluginTheme?.effects?.archiveMode))
   if (!hasArchiveMode) return null
   return (
@@ -49,11 +50,11 @@ export function ArchiveModeQuickButton({ compact = false }: { compact?: boolean 
         playRhineSound('array')
         setArchiveModeOpen(true)
       }}
-      title="进入 Rhine Lab 3D 档案提取模式 (Ctrl+Shift+A)"
-      aria-label="进入 Rhine Lab 3D 档案提取模式"
+      title={t('nav.enterArchiveTitle')}
+      aria-label={t('nav.enterArchiveAria')}
     >
       <Box size={13} strokeWidth={2} />
-      {!compact && <span>档案模式</span>}
+      {!compact && <span>{t('nav.archiveMode')}</span>}
     </button>
   )
 }

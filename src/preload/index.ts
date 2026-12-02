@@ -74,6 +74,11 @@ const api: AtriumApi = {
     revealPath: (targetPath: string, workspace?: string) => ipcRenderer.invoke('app.revealPath', targetPath, workspace),
     openInEditor: (targetPath: string, workspace?: string) => ipcRenderer.invoke('app.openInEditor', targetPath, workspace),
     stageArtifact: (html: string) => ipcRenderer.invoke('app.stageArtifact', html),
+    openArtifactApp: (appId: string, opts?: { title?: string; alwaysOnTop?: boolean }) =>
+      ipcRenderer.invoke('app.openArtifactApp', appId, opts),
+    closeArtifactApp: (appId: string) => ipcRenderer.invoke('app.closeArtifactApp', appId),
+    setArtifactAppAlwaysOnTop: (appId: string, alwaysOnTop: boolean) =>
+      ipcRenderer.invoke('app.setArtifactAppAlwaysOnTop', appId, alwaysOnTop),
     info: () => ipcRenderer.invoke('app.info'),
     newWindow: () => ipcRenderer.invoke('app.newWindow'),
     updateState: () => ipcRenderer.invoke('app.updateState'),

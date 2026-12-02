@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 import type { ImageAttachment } from '@shared/types.ts'
 import { applyLocale } from '../i18n.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
+import { stopChat } from '../lib/chats.ts'
 import { fileToImageAttachment } from '../lib/images.ts'
 import { handleCoreEvent, liveFor, loadAll, setState, toast, useChatStream, useStore } from '../lib/store.ts'
 import { useVoiceDictation } from '../lib/useVoiceDictation.ts'
@@ -188,7 +189,7 @@ export function QuickEntryWindow() {
         </div>
         {!account.connected ? (
           <>
-            <p className="warn small quick-auth-notice">请先在 Atrium 主窗口登录官方账号后再使用（BYOK 模型同样需先登录）。</p>
+            <p className="warn small quick-auth-notice">{t('quick.authRequired')}</p>
             <button
               type="button"
               className="icon-btn quick-close-btn no-drag"
@@ -298,8 +299,9 @@ export function QuickEntryWindow() {
           {live.busy ? (
             <button
               type="button"
-              className="send-btn stop quick-send-btn"
-              onClick={() => chatId && void call('agent.stop', chatId)}
+              className={`send-btn stop quick-send-btn${live.stopping ? ' is-stopping' : ''}`}
+              disabled={Boolean(live.stopping)}
+              onClick={() => chatId && void stopChat(chatId)}
               aria-label={t('chat.stop')}
             >
               <Square size={11} fill="currentColor" />

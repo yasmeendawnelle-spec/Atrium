@@ -276,3 +276,96 @@ test('Anthropic (Claude): sends prompt cache breakpoints, loads CLAUDE.md, and p
   assert.equal(requests[1].messages[1].content[0].data, 'redacted_secret')
   assert.deepEqual((conv.messages.at(-1) as any).usage, { inputTokens: 520, outputTokens: 8, cacheReadTokens: 500 })
 })
+
+test('AgentLoop.stop immediately aborts hung computer RPC, notifies bridge.abort, and clears non-steered queue', { timeout: 20_000 }, async (t) => {
+  const ws = await mkdtemp(join(tmpdir(), 'atrium-stop-cu-'))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+  const mock = await mockModel([{ tool: { name: 'desktop_wait', args: '{"seconds":10}' } }])
+  t.after(() => mock.server.close())
+
+  let abortCalls = 0
+  let hudActiveFalseCalls = 0
+  const events: AgentEvent[] = []
+  const settings = {
+    activeProvider: () => ({ id: 'p', name: 'Mock', protocol: 'openai', baseUrl: mock.url, model: 'mock-1', hasKey: true }),
+    providerKey: async () => 'test-key',
+    get: () => ({ workspace: ws, agentMode: 'bypass', computerUseEnabled: true, desktopControlAllowed: true }),
+  } as unknown as SettingsStore
+  const mcp = { tools: () => [], findTool: () => undefined } as unknown as McpManager
+  const loop = new AgentLoop({
+    settings,
+    mcp,
+    computer: {
+      screenshot: async () => {
+        throw new Error('not used')
+      },
+      mouse: async () => {
+        throw new Error('not used')
+      },
+      keyboard: async () => {
+        throw new Error('not used')
+      },
+      window: async () => {
+        throw new Error('not used')
+      },
+      wait: () => new Promise(() => undefined),
+      setHud: async (state) => {
+        if (!state.active) hudActiveFalseCalls++
+      },
+      abort: async () => {
+        abortCalls++
+      },
+    },
+    emit: (e) => {
+      events.push(e)
+      if (e.type === 'tool_status' && e.status === 'running') {
+        loop.enqueue(conv, 'Follow-up should be cleared on manual Stop')
+        setTimeout(() => loop.stop('c_cu_stop'), 20)
+      }
+    },
+    save: async () => undefined,
+    systemPrompt: () => 'test',
+  })
+
+  const conv: Conversation = { id: 'c_cu_stop', title: '', createdAt: 0, updatedAt: 0, messages: [] }
+  const startedAt = Date.now()
+  await loop.run(conv, 'wait on desktop')
+  const elapsedMs = Date.now() - startedAt
+
+  assert.ok(elapsedMs < 3000, `Expected quick abort (<3s), got ${elapsedMs}ms`)
+  assert.ok(abortCalls >= 1)
+  assert.ok(hudActiveFalseCalls >= 1)
+  assert.equal(loop.busy(conv.id), false)
+  assert.equal(loop.queuedFor(conv.id).length, 0)
+  assert.deepEqual(events.at(-1), { type: 'turn_end', conversationId: conv.id, reason: 'aborted' })
+})
+
+test('SSE abort exits with reason aborted and incomplete aborted (never stream_interrupted truncation)', { timeout: 20_000 }, async (t) => {
+  const ws = await mkdtemp(join(tmpdir(), 'atrium-sse-abort-'))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Halfway' }, finish_reason: null }] })}\n\n`)
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  t.after(() => server.close())
+  const port = (server.address() as { port: number }).port
+
+  const { loop, events } = makeLoop(`http://127.0.0.1:${port}/v1`, ws, (e, l) => {
+    if (e.type === 'text_delta') {
+      setTimeout(() => l.stop(e.conversationId), 10)
+    }
+  })
+  const conv: Conversation = { id: 'c_sse_abort', title: '', createdAt: 0, updatedAt: 0, messages: [] }
+  await loop.run(conv, 'stream something')
+
+  assert.equal(loop.busy(conv.id), false)
+  assert.deepEqual(events.at(-1), { type: 'turn_end', conversationId: conv.id, reason: 'aborted' })
+  assert.equal(events.some((e) => e.type === 'turn_end' && e.reason === 'truncated'), false)
+  const last = conv.messages.at(-1)
+  assert.equal(last?.role, 'assistant')
+  if (last?.role === 'assistant') {
+    assert.equal(last.text, 'Halfway')
+    assert.equal(last.incomplete, 'aborted')
+  }
+})

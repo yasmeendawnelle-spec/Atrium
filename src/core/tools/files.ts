@@ -7,6 +7,7 @@ import { classifyDocumentExt, extractDocument, MAX_DOCUMENT_BYTES } from './docu
 import { getCachedWorkspaceFiles, invalidateWorkspaceFilesCache, setCachedWorkspaceFiles } from './fileCache.ts'
 import { APPLY_PATCH_TOOL } from './patch.ts'
 import { evaluateFileReadPolicy, evaluateFileWritePolicy, inspectWorkspacePolicy } from '../policy.ts'
+import { callRemoteWorkspace, isRemoteWorkspaceUri } from '../remoteClient.ts'
 import { isDirectory, resolveInsideReal, WorkspaceError } from './workspace.ts'
 
 export { invalidateWorkspaceFilesCache }
@@ -93,6 +94,25 @@ function str(input: Record<string, unknown>, key: string): string {
 }
 
 export async function runReadTool(workspace: string, name: string, input: Record<string, unknown>): Promise<FileToolResult> {
+  if (isRemoteWorkspaceUri(workspace)) {
+    try {
+      if (name === 'read_file') {
+        const requested = str(input, 'path')
+        if (requested) {
+          const decision = await evaluateFileReadPolicy(workspace, requested)
+          if (!decision.allowed) {
+            return {
+              output: decision.reason ?? `Reading "${requested}" is blocked by project security policy.`,
+              isError: true,
+            }
+          }
+        }
+      }
+      return await callRemoteWorkspace<FileToolResult>(workspace, 'files.readTool', { name, input })
+    } catch (err) {
+      return { output: err instanceof Error ? err.message : String(err), isError: true }
+    }
+  }
   try {
     if (name === 'list_dir') return { output: await listDir(workspace, str(input, 'path')), isError: false }
     if (name === 'read_file') return { output: await readText(workspace, input), isError: false }
@@ -419,6 +439,9 @@ async function listFilesWithGit(root: string, limit: number): Promise<{ files: s
 /** Lists relative file paths inside the workspace for composer @-mentions and file drawer. */
 export async function listWorkspaceFiles(workspace: string | undefined, limit = 1500): Promise<string[]> {
   if (!workspace) return []
+  if (isRemoteWorkspaceUri(workspace)) {
+    return callRemoteWorkspace<string[]>(workspace, 'files.list', { limit }).catch(() => [])
+  }
   try {
     const root = await resolveInsideReal(workspace, '.')
     if (!(await isDirectory(root))) return []
@@ -453,6 +476,9 @@ const PREVIEW_CHAR_LIMIT = 200_000
 /** Reads a workspace file safely for UI preview inside the file viewer modal. */
 export async function readWorkspacePreview(workspace: string | undefined, requested: string): Promise<WorkspaceFilePreview> {
   if (!workspace) throw new WorkspaceError('No workspace folder is set.')
+  if (isRemoteWorkspaceUri(workspace)) {
+    return callRemoteWorkspace<WorkspaceFilePreview>(workspace, 'files.readPreview', { path: requested })
+  }
   const file = await resolveInsideReal(workspace, requested)
   const info = await stat(file)
   if (info.isDirectory()) throw new WorkspaceError(`"${requested}" is a directory.`)
@@ -486,6 +512,14 @@ function matchGlob(filePath: string, glob: string): boolean {
 
 /** Writes a file. Caller must already have the user's approval. */
 export async function writeApproved(workspace: string, requested: string, content: string): Promise<void> {
+  if (isRemoteWorkspaceUri(workspace)) {
+    const decision = await evaluateFileWritePolicy(workspace, requested)
+    if (!decision.allowed) {
+      throw new WorkspaceError(decision.reason ?? `Writing to "${requested}" is blocked by project security policy.`)
+    }
+    await callRemoteWorkspace(workspace, 'files.writeApproved', { path: requested, content })
+    return
+  }
   const wsReal = await resolveInsideReal(workspace, '.')
   const file = await resolveInsideReal(workspace, requested)
   const rel = relative(wsReal, file).replace(/\\/g, '/') || requested
@@ -501,6 +535,9 @@ export async function writeApproved(workspace: string, requested: string, conten
 /** Saves a generated artifact cleanly inside the active workspace after validating path containment. */
 export async function saveArtifactFile(workspace: string | undefined, requested: string, content: string): Promise<string> {
   if (!workspace) throw new WorkspaceError('No workspace folder is set.')
+  if (isRemoteWorkspaceUri(workspace)) {
+    return callRemoteWorkspace<string>(workspace, 'files.saveArtifact', { path: requested, content })
+  }
   const clean = requested.trim().replace(/^[/\\]+/, '')
   if (!clean) throw new WorkspaceError('A file path is required.')
   const file = await resolveInsideReal(workspace, clean)
@@ -547,6 +584,21 @@ export function buildUnifiedDiff(filePath: string, before: string, after: string
 
 /** Validates an exact-match edit before asking the user for approval. */
 export async function prepareEdit(workspace: string, input: Record<string, unknown>): Promise<PreparedEdit> {
+  if (isRemoteWorkspaceUri(workspace)) {
+    const requested = str(input, 'path')
+    if (requested) {
+      const policy = await inspectWorkspacePolicy(workspace)
+      const readDecision = await evaluateFileReadPolicy(workspace, requested, policy)
+      if (!readDecision.allowed) {
+        throw new WorkspaceError(readDecision.reason ?? `Reading "${requested}" is blocked by project security policy.`)
+      }
+      const writeDecision = await evaluateFileWritePolicy(workspace, requested, policy)
+      if (!writeDecision.allowed) {
+        throw new WorkspaceError(writeDecision.reason ?? `Modifying "${requested}" is blocked by project security policy.`)
+      }
+    }
+    return callRemoteWorkspace<PreparedEdit>(workspace, 'files.prepareEdit', { input })
+  }
   const requested = str(input, 'path')
   const oldString = typeof input.old_string === 'string' ? input.old_string : ''
   const newString = typeof input.new_string === 'string' ? input.new_string : ''
@@ -599,6 +651,15 @@ export async function prepareEdit(workspace: string, input: Record<string, unkno
 
 /** Returns a unified diff if overwriting an existing file, or raw content for new files. */
 export async function prepareWriteDiff(workspace: string, requested: string, newContent: string): Promise<string> {
+  if (isRemoteWorkspaceUri(workspace)) {
+    const writeDecision = await evaluateFileWritePolicy(workspace, requested)
+    if (!writeDecision.allowed) {
+      throw new WorkspaceError(writeDecision.reason ?? `Writing to "${requested}" is blocked by project security policy.`)
+    }
+    return callRemoteWorkspace<string>(workspace, 'files.prepareWriteDiff', { path: requested, content: newContent }).catch(
+      () => newContent,
+    )
+  }
   const wsReal = await resolveInsideReal(workspace, '.').catch(() => resolve(workspace))
   let relForPolicy = requested
   try {
@@ -629,6 +690,9 @@ const INSTRUCTION_CHAR_LIMIT = 12_000
 /** Loads project instructions (AGENTS.md / CLAUDE.md) inside the active workspace. */
 export async function loadProjectInstructions(workspace: string | undefined): Promise<string> {
   if (!workspace) return ''
+  if (isRemoteWorkspaceUri(workspace)) {
+    return callRemoteWorkspace<string>(workspace, 'files.loadInstructions', {}).catch(() => '')
+  }
   const parts: string[] = []
   let total = 0
   for (const rel of INSTRUCTION_FILES) {

@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ExternalLink, FolderInput, FolderOpen, GitCompareArrows, GitFork, MessageSquare, Minimize2, Moon, Network, Package, Plug, Plus, RefreshCw, RotateCw, Search, Settings, ShieldCheck, Sparkles, Store, Sun } from 'lucide-react'
+import { AppWindow, ExternalLink, FolderInput, FolderOpen, GitCompareArrows, GitFork, MessageSquare, Minimize2, Moon, Network, Package, Plug, Plus, RefreshCw, RotateCw, Search, Settings, ShieldCheck, Sparkles, Store, Sun } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { isEmptyChatStub } from '@shared/types.ts'
-import { resolveOrchestratorExecutor, shortModelLabel } from '@shared/orchestrator.ts'
+import { resolveConversationTarget, resolveOrchestratorExecutor, shortModelLabel } from '@shared/orchestrator.ts'
 import { call, shell } from '../lib/api.ts'
-import { compactChat, newChat, openChat } from '../lib/chats.ts'
+import { compactChat, newChat, openChat, selectModelForChat } from '../lib/chats.ts'
 import { checkForUpdates, installAppUpdate, navigate, openFleetModal, openPolicyModal, openSessionImportModal, openSettings, setState, toast, useStore } from '../lib/store.ts'
 import { useFeatureText } from '../locales/features.ts'
 import { folderName, setWorkspace } from './WorkspacePicker.tsx'
@@ -24,6 +24,7 @@ export function CommandPalette() {
   const { t } = useTranslation()
   const ft = useFeatureText()
   const open = useStore((s) => s.paletteOpen)
+  const view = useStore((s) => s.view)
   const chats = useStore((s) => s.chats)
   const live = useStore((s) => s.live)
   const activeChatId = useStore((s) => s.activeChatId)
@@ -32,6 +33,12 @@ export function CommandPalette() {
   const update = useStore((s) => s.update)
   const conversations = useStore((s) => s.conversations)
   const activeConv = activeChatId ? conversations[activeChatId] : undefined
+  const activeMeta = activeChatId ? chats.find((c) => c.id === activeChatId) : undefined
+  const targetChatId = view === 'chat' ? activeChatId : null
+  const effectiveTarget = useMemo(
+    () => resolveConversationTarget(providers, settings?.activeProviderId, targetChatId ? (activeConv ?? activeMeta) : null),
+    [providers, settings?.activeProviderId, targetChatId, activeConv, activeMeta],
+  )
 
   const [query, setQuery] = useState('')
   const [idx, setIdx] = useState(0)
@@ -136,7 +143,9 @@ export function CommandPalette() {
         sub: (() => {
           const on = settings?.orchestratorEnabled === true
           if (!on) return ft('orchestrator.off')
-          const activeP = providers.find((p) => p.id === (settings?.activeProviderId ?? providers[0]?.id)) ?? providers[0]
+          const activeP = effectiveTarget
+            ? { ...effectiveTarget.provider, model: effectiveTarget.model }
+            : (providers.find((p) => p.id === (settings?.activeProviderId ?? providers[0]?.id)) ?? providers[0])
           if (!activeP) return ft('orchestrator.on')
           const resolved = resolveOrchestratorExecutor(providers, activeP, settings ?? {})
           return `${shortModelLabel(activeP.model)} → ${shortModelLabel(resolved.model)}`
@@ -175,6 +184,27 @@ export function CommandPalette() {
         sub: ft('platform.paletteSub'),
         icon: Network,
         run: () => navigate({ view: 'platform', chatId: null }),
+      },
+      {
+        id: 'act:apps',
+        group: 'action',
+        label: ft('apps.title'),
+        sub: ft('apps.navLabel'),
+        icon: AppWindow,
+        run: () => navigate({ view: 'apps', chatId: null }),
+      },
+      {
+        id: 'act:install-vscode',
+        group: 'action',
+        label: ft('ide.installBtn'),
+        sub: 'VS Code · Cursor · Windsurf',
+        icon: ExternalLink,
+        run: async () => {
+          const res = await call('ide.installExtension')
+          if (res.installedTargets.length > 0) {
+            toast(ft('ide.installedToast', { targets: res.installedTargets.join(', ') }))
+          }
+        },
       },
       {
         id: 'act:policy',
@@ -216,7 +246,8 @@ export function CommandPalette() {
       })
     }
 
-    const activeProviderId = settings?.activeProviderId ?? providers[0]?.id
+    const activeProviderId = effectiveTarget?.provider.id ?? settings?.activeProviderId ?? providers[0]?.id
+    const activeModelId = effectiveTarget?.model
     for (const p of providers) {
       const list = p.models?.length ? p.models : [p.model]
       for (const model of list.filter(Boolean)) {
@@ -226,13 +257,12 @@ export function CommandPalette() {
           label: model || p.name,
           sub: p.name,
           icon: Sparkles,
-          active: p.id === activeProviderId && model === p.model,
-          run: async () => setState(await call('providers.selectModel', p.id, model)),
+          active: p.id === activeProviderId && model === (activeModelId ?? p.model),
+          run: async () => selectModelForChat(targetChatId, p.id, model),
         })
       }
     }
 
-    const activeMeta = activeChatId ? chats.find((c) => c.id === activeChatId) : undefined
     for (const ws of settings?.recentWorkspaces ?? []) {
       const activeLocked = Boolean(
         activeChatId &&
@@ -254,7 +284,7 @@ export function CommandPalette() {
     const q = query.trim().toLowerCase()
     if (!q) return out
     return out.filter((item) => item.label.toLowerCase().includes(q) || (item.sub && item.sub.toLowerCase().includes(q)))
-  }, [open, query, chats, live, activeChatId, activeConv, providers, settings, update, t])
+  }, [open, query, chats, live, activeChatId, activeConv, activeMeta, targetChatId, effectiveTarget, providers, settings, update, t])
 
   useEffect(() => {
     if (idx >= items.length) setIdx(0)

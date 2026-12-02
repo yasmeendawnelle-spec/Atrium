@@ -1517,7 +1517,9 @@ body.is-resizing-studio iframe { pointer-events: none !important; }
 .send-btn:active:not(:disabled) { transform: scale(0.95); }
 .send-btn:disabled { opacity: 0.35; cursor: default; }
 .send-btn.stop { background: var(--ink-2); color: var(--bg); }
-.send-btn.stop:hover { background: var(--ink); }
+.send-btn.stop:hover:not(:disabled) { background: var(--ink); }
+.send-btn.stop.is-stopping,
+.send-btn.stop:disabled { opacity: 0.55; cursor: progress; }
 
 .scroll-bottom-btn {
   position: absolute; left: 50%; bottom: calc(100% + 10px); transform: translateX(-50%); z-index: 25;
@@ -4545,4 +4547,148 @@ body.is-resizing-studio iframe { pointer-events: none !important; }
 .tool-plan-empty {
   font-size: var(--t-12);
   color: var(--muted);
+}
+
+
+/* Smooth exit transition when bottom live plan dock settles into completed turn */
+.plan-dock {
+  transition: border-color 0.2s var(--ease), box-shadow 0.2s var(--ease), opacity 0.24s var(--ease), transform 0.24s var(--ease);
+}
+.plan-dock.is-exiting {
+  opacity: 0;
+  transform: translateY(4px) scale(0.99);
+  pointer-events: none;
+}
+
+/* Codex-style inline task plan card rendered inside completed conversation turns */
+.codex-plan-card {
+  margin: 6px 0;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  overflow: hidden;
+  transition: border-color 0.16s var(--ease), background 0.16s var(--ease);
+}
+.codex-plan-card.is-done {
+  border-color: color-mix(in srgb, var(--ok) 24%, var(--line));
+}
+.codex-plan-card.is-failed {
+  border-color: color-mix(in srgb, var(--danger) 36%, var(--line));
+}
+.codex-plan-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--t-12);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s var(--ease);
+}
+.codex-plan-head:hover {
+  background: var(--hover);
+}
+.codex-plan-lead {
+  flex: none;
+  color: var(--muted);
+}
+.codex-plan-card.is-done .codex-plan-lead {
+  color: var(--ok);
+}
+.codex-plan-card.is-failed .codex-plan-lead {
+  color: var(--danger);
+}
+.codex-plan-kicker {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--r-chip);
+  background: var(--subtle);
+  color: var(--muted);
+}
+.codex-plan-card.is-done .codex-plan-kicker {
+  background: var(--ok-tint);
+  color: var(--ok);
+}
+.codex-plan-card.is-failed .codex-plan-kicker {
+  background: var(--danger-tint);
+  color: var(--danger);
+}
+.codex-plan-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-2);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.codex-plan-count {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-code);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.codex-plan-pct {
+  color: var(--faint);
+}
+.codex-plan-chev {
+  flex: none;
+  color: var(--muted);
+  transition: transform 0.18s var(--ease);
+}
+.codex-plan-chev.open {
+  transform: rotate(180deg);
+}
+.codex-plan-rail {
+  height: 1.5px;
+  background: var(--line);
+  overflow: hidden;
+}
+.codex-plan-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.24s var(--ease);
+}
+.codex-plan-card.is-done .codex-plan-fill {
+  background: var(--ok);
+}
+.codex-plan-card.is-failed .codex-plan-fill {
+  background: var(--danger);
+}
+.codex-plan-expand {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 0.2s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.16s var(--ease);
+}
+.codex-plan-expand.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.codex-plan-expand-inner {
+  overflow: hidden;
+}
+.codex-plan-note {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 11px 1px;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.codex-plan-steps {
+  padding: 5px 8px 7px;
+  max-height: 200px;
 }

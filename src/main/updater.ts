@@ -123,6 +123,21 @@ function cleanNoteBlock(raw: string): string {
     .trim()
 }
 
+const INTERNAL_UPDATE_URL_RE = /https?:\/\/(?:[^\s"'`<>()]*\.)?rpulse\.top[^\s"'`<>()]*/gi
+const INTERNAL_UPDATE_HOST_RE = /\b(?:[a-z0-9-]+\.)*rpulse\.top\b/gi
+const INTERNAL_UPDATE_BRAND_RE = /\brelaypulse\b/gi
+
+/** Redacts internal upstream update hostnames/URLs before surfacing errors in the UI. */
+export function sanitizeUpdaterErrorMessage(raw: string): string {
+  const cleaned = raw
+    .replace(INTERNAL_UPDATE_URL_RE, 'update server')
+    .replace(INTERNAL_UPDATE_HOST_RE, 'update server')
+    .replace(INTERNAL_UPDATE_BRAND_RE, 'Atrium')
+    .replace(/\r\n/g, '\n')
+    .trim()
+  return cleaned || 'Update check failed'
+}
+
 export function formatReleaseNotes(notes: unknown): string | undefined {
   if (!notes) return undefined
   if (typeof notes === 'string') {
@@ -373,8 +388,8 @@ export class AppUpdaterController {
       this.setState({ status: 'idle', error: undefined })
       return
     }
-    const message = err instanceof Error ? err.message : String(err)
-    this.setState({ status: 'error', error: message || 'Update check failed' })
+    const rawMessage = err instanceof Error ? err.message : String(err)
+    this.setState({ status: 'error', error: sanitizeUpdaterErrorMessage(rawMessage) })
   }
 
   syncConfig(overrideUrl?: string): ResolvedUpdateConfig {

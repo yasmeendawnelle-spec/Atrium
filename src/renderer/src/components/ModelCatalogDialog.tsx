@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { AlertCircle, Check, ChevronRight, Plus, RefreshCw, Search } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
 import { groupModelsByVendor } from '@shared/relaypulse.ts'
 import type { ProviderDraft } from '@shared/types.ts'
 import { call, errorMessage } from '../lib/api.ts'
@@ -23,6 +24,7 @@ export function ModelCatalogDialog({
   onConfirm: (selectedModels: string[], defaultModel: string) => Promise<void> | void
   onClose: () => void
 }) {
+  const { t } = useTranslation()
   const [fetching, setFetching] = useState(true)
   const [fetchError, setFetchError] = useState<string | null>(null)
   const [fetched, setFetched] = useState<string[]>([])
@@ -42,11 +44,11 @@ export function ModelCatalogDialog({
     try {
       const res = await call('providers.fetchModels', target)
       if (!res.ok) {
-        setFetchError(res.error || '拉取模型列表失败')
+        setFetchError(res.error || t('modelCatalog.fetchFailed'))
       } else {
         setFetched(res.models ?? [])
         if ((res.models?.length ?? 0) === 0) {
-          setFetchError('服务端返回了空的模型列表，你可以手动输入模型 ID 添加。')
+          setFetchError(t('modelCatalog.emptyList'))
         }
       }
     } catch (err) {
@@ -155,23 +157,23 @@ export function ModelCatalogDialog({
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={`搜索模型（已发现 ${fetched.length}，共 ${catalog.length} 个）…`}
+              placeholder={t('modelCatalog.searchPlaceholder', { fetched: fetched.length, total: catalog.length })}
             />
           </div>
           <button type="button" className="btn btn-small" disabled={fetching} onClick={() => void runFetch()}>
             <RefreshCw size={13} className={fetching ? 'spin' : ''} />
-            <span>{fetching ? '拉取中…' : '重新拉取'}</span>
+            <span>{fetching ? t('modelCatalog.fetching') : t('modelCatalog.refetch')}</span>
           </button>
         </div>
 
         <div className="rp-catalog-bar">
-          <span className="rp-catalog-count">已勾选 {selected.length} 个模型</span>
+          <span className="rp-catalog-count">{t('modelCatalog.selectedCount', { count: selected.length })}</span>
           <div className="rp-catalog-bar-actions">
             <button type="button" className="btn btn-small" disabled={filtered.length === 0} onClick={selectAllFiltered}>
-              全选当前筛选
+              {t('modelCatalog.selectAllFiltered')}
             </button>
             <button type="button" className="btn btn-small" disabled={filtered.length === 0} onClick={clearFiltered}>
-              仅保留默认
+              {t('modelCatalog.keepDefaultOnly')}
             </button>
           </div>
         </div>
@@ -183,11 +185,11 @@ export function ModelCatalogDialog({
           </div>
         )}
 
-        <div className="rp-catalog-list" role="group" aria-label="可选模型列表">
+        <div className="rp-catalog-list" role="group" aria-label={t('modelCatalog.listAria')}>
           {fetching && catalog.length === 0 ? (
-            <div className="rp-catalog-empty">正在从接口拉取可用模型列表…</div>
+            <div className="rp-catalog-empty">{t('modelCatalog.loadingList')}</div>
           ) : filtered.length === 0 ? (
-            <div className="rp-catalog-empty">没有找到匹配的模型，你可以在下方手动添加</div>
+            <div className="rp-catalog-empty">{t('modelCatalog.noMatches')}</div>
           ) : (
             (() => {
               const vendorGroups = groupModelsByVendor(filtered)
@@ -214,14 +216,14 @@ export function ModelCatalogDialog({
                       <span className="rp-catalog-id">{id}</span>
                     </label>
                     <div className="rp-catalog-right">
-                      {fetchedSet.has(id) && <span className="model-suggestion-badge">接口</span>}
+                      {fetchedSet.has(id) && <span className="model-suggestion-badge">{t('modelCatalog.badgeApi')}</span>}
                       {!fetchedSet.has(id) && suggestedSet.has(id) && (
-                        <span className="model-suggestion-badge">推荐</span>
+                        <span className="model-suggestion-badge">{t('modelCatalog.badgeRecommended')}</span>
                       )}
                       {isDef ? (
                         <span className="chip chip-done">
                           <Check size={11} />
-                          默认
+                          {t('modelCatalog.badgeDefault')}
                         </span>
                       ) : (
                         <button
@@ -229,7 +231,7 @@ export function ModelCatalogDialog({
                           className="btn btn-ghost btn-small rp-catalog-default-btn"
                           onClick={() => makeDefault(id)}
                         >
-                          设为默认
+                          {t('modelCatalog.setDefault')}
                         </button>
                       )}
                     </div>
@@ -259,7 +261,9 @@ export function ModelCatalogDialog({
                         <span>{vg.label}</span>
                       </span>
                       <span className="model-group-right">
-                        {checkedCount > 0 && <span className="model-group-active">已选 {checkedCount}</span>}
+                        {checkedCount > 0 && (
+                          <span className="model-group-active">{t('modelCatalog.groupSelected', { count: checkedCount })}</span>
+                        )}
                         <span className="model-group-count">{vg.models.length}</span>
                       </span>
                     </button>
@@ -275,7 +279,7 @@ export function ModelCatalogDialog({
           <input
             className="input"
             value={customInput}
-            placeholder="手动输入未列出模型 ID（回车加入）"
+            placeholder={t('modelCatalog.customPlaceholder')}
             onChange={(e) => setCustomInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
@@ -286,13 +290,13 @@ export function ModelCatalogDialog({
           />
           <button type="button" className="btn btn-small" disabled={!customInput.trim()} onClick={addCustom}>
             <Plus size={13} />
-            <span>添加</span>
+            <span>{t('common.add')}</span>
           </button>
         </div>
 
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={onClose}>
-            取消
+            {t('common.cancel')}
           </button>
           <button
             type="button"
@@ -300,7 +304,7 @@ export function ModelCatalogDialog({
             disabled={saving || selected.length === 0}
             onClick={() => void handleConfirm()}
           >
-            {saving ? '保存中…' : `确认使用这 ${selected.length} 个模型`}
+            {saving ? t('common.saving') : t('modelCatalog.confirmSelection', { count: selected.length })}
           </button>
         </div>
       </div>

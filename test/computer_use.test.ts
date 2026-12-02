@@ -665,3 +665,39 @@ test('Built-in Browser Computer Use takes priority by default, tracks Atrium vir
   assert.equal(hybridTools.includes('desktop_screenshot'), true)
   assert.equal(hybridTools.includes('desktop_mouse'), true)
 })
+
+test('OS Desktop Computer Use reports Atrium virtual cursor state and dispatches without moving physical mouse', async (t) => {
+  const snap = makeDesktopSnap({
+    cursor: { x: 610, y: 295, inDisplay: true, action: 'click', virtual: true },
+  })
+  const text = formatDesktopSnapshotText(snap)
+  assert.match(text, /Atrium Cursor: \(610, 295\) \[click\]/)
+
+  const prompt = systemPrompt('D:/proj', undefined, {
+    computerUse: true,
+    browserComputerUse: true,
+    desktopControl: true,
+  })
+  assert.match(prompt, /dedicated virtual desktop cursor/i)
+  assert.match(prompt, /without moving or hijacking the user’s physical OS mouse/i)
+
+  if (process.platform === 'win32') {
+    const dir = await mkdtemp(join(tmpdir(), 'atrium-win-vcursor-'))
+    const worker = new DesktopWorker(dir)
+    t.after(async () => {
+      worker.dispose()
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 60 })
+    })
+
+    const before = await worker.cursor()
+    const targetX = before.x > 500 ? before.x - 340 : before.x + 340
+    const targetY = before.y > 400 ? before.y - 220 : before.y + 220
+
+    // Non-activating virtual move & scroll must compile cleanly and NEVER warp physical OS cursor to (targetX, targetY).
+    await worker.mouse({ action: 'move', x: targetX, y: targetY })
+    await worker.mouse({ action: 'scroll', x: targetX, y: targetY, deltaY: 120 })
+    const after = await worker.cursor()
+    const distToTarget = Math.hypot(after.x - targetX, after.y - targetY)
+    assert.ok(distToTarget > 150, `Expected physical cursor not to warp to virtual target (${targetX}, ${targetY}), got (${after.x}, ${after.y})`)
+  }
+})

@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Search } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
 
 export interface StudioSelectOption<T extends string | number = string> {
   value: T
@@ -38,14 +39,17 @@ export function StudioSelect<T extends string | number = string>({
   options,
   onChange,
   ariaLabel,
-  placeholder = '请选择…',
+  placeholder,
   disabled = false,
   searchable,
-  searchPlaceholder = '搜索选项…',
+  searchPlaceholder,
   className = '',
   fullWidth = false,
   minMenuWidth,
 }: StudioSelectProps<T>) {
+  const { t } = useTranslation()
+  const resolvedPlaceholder = placeholder ?? t('common.selectPlaceholder')
+  const resolvedSearchPlaceholder = searchPlaceholder ?? t('common.searchOptions')
   const [open, setOpen] = useState(false)
   const [closing, setClosing] = useState(false)
   const [query, setQuery] = useState('')
@@ -249,7 +253,7 @@ export function StudioSelect<T extends string | number = string>({
         onClick={toggleMenu}
       >
         <span className="studio-select-value">
-          <span className="studio-select-value-label">{selectedOption?.label ?? placeholder}</span>
+          <span className="studio-select-value-label">{selectedOption?.label ?? resolvedPlaceholder}</span>
           {selectedOption?.badge && <span className="studio-select-value-badge">{selectedOption.badge}</span>}
         </span>
         <ChevronDown size={14} className="studio-select-chev" aria-hidden />
@@ -283,15 +287,15 @@ export function StudioSelect<T extends string | number = string>({
                     setQuery(e.target.value)
                     setActiveIndex(0)
                   }}
-                  placeholder={searchPlaceholder}
-                  aria-label={searchPlaceholder}
+                  placeholder={resolvedSearchPlaceholder}
+                  aria-label={resolvedSearchPlaceholder}
                 />
               </div>
             )}
 
             <div className="studio-select-list">
               {filteredOptions.length === 0 ? (
-                <div className="studio-select-empty">没有匹配选项</div>
+                <div className="studio-select-empty">{t('common.noMatchingOptions')}</div>
               ) : (
                 filteredOptions.map((opt, idx) => {
                   const isSelected = opt.value === value

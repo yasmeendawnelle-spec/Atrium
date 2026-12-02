@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronRight, Code2, Copy, GitBranch, Globe, Layers, ListChecks, Pencil, Play, RotateCcw, Sparkles, Undo2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import type { DocumentAttachment, ImageAttachment, Message, OrchestratorPhase, TokenUsage } from '@shared/types.ts'
+import type { DocumentAttachment, ImageAttachment, Message, OrchestratorPhase, ResponseTelemetry, TokenUsage } from '@shared/types.ts'
+import { parsePlanInput, UPDATE_PLAN_TOOL_NAME } from '@shared/plan.ts'
 import { useFeatureText } from '../locales/features.ts'
 import { splitMessageSegments, type ParsedArtifact } from '../lib/artifacts.ts'
 import { useChatStream, useStore, type LiveTurn } from '../lib/store.ts'
@@ -94,13 +95,16 @@ function AssistantActions({
   onRegenerate,
   onFork,
   usage,
+  telemetry,
 }: {
   text: string
   onRegenerate?: () => void
   onFork?: () => void
   usage?: TokenUsage
+  telemetry?: ResponseTelemetry
 }) {
   const { t } = useTranslation()
+  const ft = useFeatureText()
   const [copied, setCopied] = useState(false)
 
   const copy = () => {
@@ -110,17 +114,20 @@ function AssistantActions({
     })
   }
 
+  const cacheDenom = (usage?.inputTokens ?? 0) + (usage?.cacheReadTokens ?? 0)
   const cachePct =
-    usage?.cacheReadTokens && usage.inputTokens > 0
-      ? Math.min(100, Math.round((usage.cacheReadTokens / usage.inputTokens) * 100))
+    usage?.cacheReadTokens && cacheDenom > 0
+      ? Math.min(100, Math.round((usage.cacheReadTokens / cacheDenom) * 100))
       : 0
 
   return (
     <div className="msg-actions">
-      <button type="button" className={`msg-action-btn${copied ? ' copied' : ''}`} onClick={copy} title={t('chat.copyReply')}>
-        {copied ? <Check size={13} /> : <Copy size={13} />}
-        <span>{copied ? t('common.copied') : t('chat.copyReply')}</span>
-      </button>
+      {text.trim() && (
+        <button type="button" className={`msg-action-btn${copied ? ' copied' : ''}`} onClick={copy} title={t('chat.copyReply')}>
+          {copied ? <Check size={13} /> : <Copy size={13} />}
+          <span>{copied ? t('common.copied') : t('chat.copyReply')}</span>
+        </button>
+      )}
       {onRegenerate && (
         <button type="button" className="msg-action-btn" onClick={onRegenerate} title={t('chat.regenerate')}>
           <RotateCcw size={13} />
@@ -133,10 +140,33 @@ function AssistantActions({
           <span>{t('chat.fork')}</span>
         </button>
       )}
-      {usage && (
-        <span className="msg-usage" title={`${usage.inputTokens} in / ${usage.outputTokens} out`}>
-          {formatTokenCount(usage.inputTokens)} in · {formatTokenCount(usage.outputTokens)} out
-          {cachePct > 0 ? ` · ${t('chat.cached', { pct: cachePct })}` : ''}
+      {(usage || telemetry) && (
+        <span
+          className="msg-usage"
+          title={usage ? `${usage.inputTokens} in / ${usage.outputTokens} out` : undefined}
+        >
+          {telemetry?.tokensPerSec !== undefined && telemetry.tokensPerSec > 0 && (
+            <span className="msg-telemetry-pill" title={ft('telemetry.tpsTitle')}>
+              {telemetry.tokensPerSec.toFixed(1)} tok/s
+            </span>
+          )}
+          {telemetry?.ttftMs !== undefined && telemetry.ttftMs > 0 && (
+            <span className="msg-telemetry-pill" title={ft('telemetry.ttftTitle')}>
+              TTFT {telemetry.ttftMs < 1000 ? `${telemetry.ttftMs}ms` : `${(telemetry.ttftMs / 1000).toFixed(2)}s`}
+            </span>
+          )}
+          {telemetry?.durationMs !== undefined && telemetry.durationMs > 0 && (
+            <span className="msg-telemetry-meta" title={ft('telemetry.durationTitle')}>
+              {(telemetry.durationMs / 1000).toFixed(1)}s
+            </span>
+          )}
+          {usage && (
+            <span>
+              {telemetry?.durationMs ? ' · ' : ''}
+              {formatTokenCount(usage.inputTokens)} in · {formatTokenCount(usage.outputTokens)} out
+              {cachePct > 0 ? ` · ${t('chat.cached', { pct: cachePct })}` : ''}
+            </span>
+          )}
         </span>
       )}
     </div>
@@ -412,6 +442,8 @@ const SavedAssistantRow = memo(function SavedAssistantRow({
   defaultToolsOpen,
   results,
   liveTools,
+  latestPlanCallIds,
+  turnBusy,
   fencedArtifacts,
   activeArtifactUid,
   onOpenArtifact,
@@ -433,6 +465,8 @@ const SavedAssistantRow = memo(function SavedAssistantRow({
   defaultToolsOpen: boolean
   results: Map<string, ToolMessage>
   liveTools: LiveTurn['tools']
+  latestPlanCallIds: Set<string>
+  turnBusy: boolean
   fencedArtifacts: ParsedArtifact[]
   activeArtifactUid?: string | null
   onOpenArtifact?: (uid: string) => void
@@ -477,6 +511,8 @@ const SavedAssistantRow = memo(function SavedAssistantRow({
             images={result?.images ?? liveStatus?.images}
             onPreviewImage={onPreviewImage}
             defaultOpen={defaultToolsOpen}
+            isLatestPlanInTurn={call.name === UPDATE_PLAN_TOOL_NAME && latestPlanCallIds.has(call.id)}
+            turnBusy={turnBusy}
           />
         )
       })}
@@ -492,12 +528,13 @@ const SavedAssistantRow = memo(function SavedAssistantRow({
           </button>
         </div>
       )}
-      {endOfTurn && (canAct || showFork) && (
+      {endOfTurn && (canAct || showFork || Boolean(m.usage || m.telemetry)) && (
         <AssistantActions
           text={m.text}
           onRegenerate={canAct ? onRegenerate : undefined}
           onFork={showFork ? () => onFork?.(index) : undefined}
-          usage={canAct ? m.usage : undefined}
+          usage={m.usage}
+          telemetry={m.telemetry}
         />
       )}
     </div>
@@ -608,6 +645,31 @@ export const MessageList = memo(function MessageList({
     return map
   }, [messages])
 
+  const { latestPlanCallIds, lastUserIdx } = useMemo(() => {
+    const ids = new Set<string>()
+    let currentTurnLatest: string | null = null
+    let latestUser = -1
+    for (let idx = 0; idx < messages.length; idx++) {
+      const msg = messages[idx]!
+      if (msg.role === 'user' && !msg.isSummary) {
+        if (currentTurnLatest) ids.add(currentTurnLatest)
+        currentTurnLatest = null
+        latestUser = idx
+        continue
+      }
+      if (msg.role !== 'assistant') continue
+      for (const tc of msg.toolCalls) {
+        if (tc.name !== UPDATE_PLAN_TOOL_NAME) continue
+        if (results.get(tc.id)?.isError) continue
+        const parsed = parsePlanInput(tc.input ?? {}, 0)
+        if (!parsed.ok) continue
+        currentTurnLatest = parsed.plan && parsed.plan.steps.length > 0 ? tc.id : null
+      }
+    }
+    if (currentTurnLatest) ids.add(currentTurnLatest)
+    return { latestPlanCallIds: ids, lastUserIdx: latestUser }
+  }, [messages, results])
+
   const fencedByMsg = useMemo(() => {
     const map = new Map<number, ParsedArtifact[]>()
     for (const art of artifacts) {
@@ -702,6 +764,8 @@ export const MessageList = memo(function MessageList({
             defaultToolsOpen={defaultToolsOpen}
             results={results}
             liveTools={hasPendingTool ? live.tools : EMPTY_LIVE_TOOLS}
+            latestPlanCallIds={latestPlanCallIds}
+            turnBusy={live.busy && i > lastUserIdx}
             fencedArtifacts={fencedByMsg.get(i) ?? EMPTY_ARTIFACTS}
             activeArtifactUid={activeArtifactUid}
             onOpenArtifact={stableOpenArtifact}

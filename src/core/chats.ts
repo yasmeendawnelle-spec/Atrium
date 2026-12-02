@@ -169,11 +169,13 @@ export class ChatStore {
     id?: string
     workspace?: string
     providerId?: string
+    model?: string
     worktreeBaseWorkspace?: string
     worktreeBranch?: string
     worktreeBaseBranch?: string
   }): Promise<Conversation> {
     const now = Date.now()
+    const cleanModel = opts?.model?.trim() || undefined
     const conversation: Conversation = {
       id: opts?.id ?? newId('chat'),
       title: '',
@@ -181,6 +183,7 @@ export class ChatStore {
       updatedAt: now,
       ...(opts?.workspace ? { workspace: opts.workspace } : {}),
       ...(opts?.providerId ? { providerId: opts.providerId } : {}),
+      ...(cleanModel ? { model: cleanModel } : {}),
       ...(opts?.worktreeBaseWorkspace ? { worktreeBaseWorkspace: opts.worktreeBaseWorkspace } : {}),
       ...(opts?.worktreeBranch ? { worktreeBranch: opts.worktreeBranch } : {}),
       ...(opts?.worktreeBaseBranch ? { worktreeBaseBranch: opts.worktreeBaseBranch } : {}),
@@ -210,18 +213,29 @@ export class ChatStore {
     const now = Date.now()
     const suffix = titleSuffix.trim() || 'branch'
     const forkedMessages = structuredClone(src.messages.slice(0, end))
-    const forkedPlan = derivePlanFromMessages(forkedMessages)
+    const forkedCutoff =
+      src.planClearedMessageCount !== undefined && end >= src.planClearedMessageCount
+        ? src.planClearedMessageCount
+        : undefined
+    const forkedPlan = derivePlanFromMessages(forkedMessages, forkedCutoff ?? 0)
+    const lastHistAssistant = [...forkedMessages]
+      .reverse()
+      .find((m): m is Extract<Message, { role: 'assistant' }> => m.role === 'assistant' && m.orchestratorPhase !== 'execute')
+    const forkedProviderId = src.providerId ?? lastHistAssistant?.providerId
+    const forkedModel = src.model?.trim() || lastHistAssistant?.model?.trim() || undefined
     const forked: Conversation = {
       id: newId('chat'),
       title: `${baseTitle} (${suffix})`,
       titleSource: 'user',
       createdAt: now,
       updatedAt: now,
-      ...(src.providerId ? { providerId: src.providerId } : {}),
+      ...(forkedProviderId ? { providerId: forkedProviderId } : {}),
+      ...(forkedModel ? { model: forkedModel } : {}),
       ...(src.workspace ? { workspace: src.workspace } : {}),
       forkedFromId: src.id,
       forkedFromTitle: baseTitle,
       ...(forkedPlan ? { plan: forkedPlan } : {}),
+      ...(!forkedPlan && forkedCutoff !== undefined ? { planClearedMessageCount: forkedCutoff } : {}),
       messages: forkedMessages,
     }
     this.index.push(meta(forked))
@@ -238,6 +252,7 @@ export class ChatStore {
     messages: Message[]
     workspace?: string
     providerId?: string
+    model?: string
     createdAt?: number
     updatedAt?: number
     importedFrom: ImportedSessionOrigin
@@ -253,12 +268,19 @@ export class ChatStore {
         ? Math.max(createdAt, input.updatedAt)
         : Math.max(createdAt, now)
     const explicitTitle = input.title.trim()
+    const cleanModel =
+      input.model?.trim() ||
+      [...input.messages]
+        .reverse()
+        .find((m): m is Extract<Message, { role: 'assistant' }> => m.role === 'assistant' && Boolean(m.model?.trim()))
+        ?.model?.trim()
     const base: Conversation = {
       id: input.replaceExistingId ?? newId('chat'),
       title: explicitTitle,
       createdAt,
       updatedAt,
       ...(input.providerId ? { providerId: input.providerId } : {}),
+      ...(cleanModel ? { model: cleanModel } : {}),
       ...(input.workspace ? { workspace: input.workspace } : {}),
       importedFrom: input.importedFrom,
       messages: structuredClone(input.messages),
@@ -337,10 +359,36 @@ export class ChatStore {
     const conversation = await this.get(id)
     if (!conversation) throw new Error(`No chat with id "${id}".`)
     const clean = providerId?.trim() || undefined
+    if (clean !== conversation.providerId) {
+      delete conversation.model
+    }
     if (clean) conversation.providerId = clean
     else delete conversation.providerId
     await this.save(conversation)
     return meta(conversation)
+  }
+
+  async setModel(id: string, providerId?: string, model?: string): Promise<ConversationMeta> {
+    const conversation = await this.get(id)
+    if (!conversation) throw new Error(`No chat with id "${id}".`)
+    const cleanProvider = providerId?.trim() || undefined
+    const cleanModel = model?.trim() || undefined
+    if (cleanProvider) conversation.providerId = cleanProvider
+    else delete conversation.providerId
+    if (cleanModel) conversation.model = cleanModel
+    else delete conversation.model
+    await this.save(conversation)
+    return meta(conversation)
+  }
+
+  async clearPlan(id: string): Promise<Conversation> {
+    const conversation = await this.get(id)
+    if (!conversation) throw new Error(`No chat with id "${id}".`)
+    delete conversation.plan
+    conversation.planClearedMessageCount = conversation.messages.length
+    conversation.planStopped = true
+    await this.save(conversation)
+    return conversation
   }
 
   async setPinned(id: string, pinned: boolean): Promise<ConversationMeta> {
@@ -495,6 +543,7 @@ function meta(conversation: Conversation): ConversationMeta {
     createdAt: conversation.createdAt,
     updatedAt: conversation.updatedAt,
     providerId: conversation.providerId,
+    ...(conversation.model ? { model: conversation.model } : {}),
     workspace: conversation.workspace,
     messageCount: conversation.messages.length,
     usageTotals: computeConversationUsage(conversation),

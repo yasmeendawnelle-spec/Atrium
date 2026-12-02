@@ -2,6 +2,7 @@
 // with built-in sensitive credential/secret file guards by default.
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
+import { callRemoteWorkspace, isRemoteWorkspaceUri } from './remoteClient.ts'
 import type { SandboxMode } from '../shared/types.ts'
 import type {
   PolicyDecision,
@@ -57,9 +58,19 @@ interface CachedPolicyEntry {
   inspection: PolicyInspection
 }
 
+interface CachedRemotePolicyEntry {
+  fetchedAt: number
+  inspection: PolicyInspection
+}
+
+const REMOTE_POLICY_CACHE_TTL_MS = 3_000
 const policyCache = new Map<string, CachedPolicyEntry>()
+const remotePolicyCache = new Map<string, CachedRemotePolicyEntry>()
 
 function cacheKey(workspace: string): string {
+  if (isRemoteWorkspaceUri(workspace)) {
+    return workspace.trim().toLowerCase()
+  }
   const abs = resolve(workspace)
   return process.platform === 'win32' ? abs.toLowerCase() : abs
 }
@@ -67,9 +78,12 @@ function cacheKey(workspace: string): string {
 export function invalidatePolicyCache(workspace?: string): void {
   if (!workspace) {
     policyCache.clear()
+    remotePolicyCache.clear()
     return
   }
-  policyCache.delete(cacheKey(workspace))
+  const key = cacheKey(workspace)
+  policyCache.delete(key)
+  remotePolicyCache.delete(key)
 }
 
 function normalizeSlashes(p: string): string {
@@ -207,6 +221,24 @@ function sanitizePolicyConfig(raw: unknown): ProjectPolicyConfig {
   return out
 }
 
+function parsePolicyJsonText(
+  filePath: string,
+  rawText: string,
+): { info: PolicySourceInfo; config: ProjectPolicyConfig } {
+  const info: PolicySourceInfo = { path: filePath, exists: true }
+  try {
+    const parsed = JSON.parse(rawText) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      info.parseError = 'Policy file root must be a JSON object.'
+      return { info, config: {} }
+    }
+    return { info, config: sanitizePolicyConfig(parsed) }
+  } catch (err) {
+    info.parseError = err instanceof Error ? err.message : String(err)
+    return { info, config: {} }
+  }
+}
+
 async function readPolicyFile(filePath: string): Promise<{
   info: PolicySourceInfo
   config: ProjectPolicyConfig
@@ -217,16 +249,12 @@ async function readPolicyFile(filePath: string): Promise<{
   if (!st || !st.isFile()) {
     return { info, config: {}, mtimeMs: -1 }
   }
-  info.exists = true
   try {
     const rawText = await readFile(filePath, 'utf8')
-    const parsed = JSON.parse(rawText) as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      info.parseError = 'Policy file root must be a JSON object.'
-      return { info, config: {}, mtimeMs: st.mtimeMs }
-    }
-    return { info, config: sanitizePolicyConfig(parsed), mtimeMs: st.mtimeMs }
+    const parsed = parsePolicyJsonText(filePath, rawText)
+    return { info: parsed.info, config: parsed.config, mtimeMs: st.mtimeMs }
   } catch (err) {
+    info.exists = true
     info.parseError = err instanceof Error ? err.message : String(err)
     return { info, config: {}, mtimeMs: st.mtimeMs }
   }
@@ -309,15 +337,83 @@ function buildInspection(
   }
 }
 
+async function inspectRemoteWorkspacePolicy(workspace: string): Promise<PolicyInspection> {
+  const key = cacheKey(workspace)
+  const cached = remotePolicyCache.get(key)
+  if (cached && Date.now() - cached.fetchedAt < REMOTE_POLICY_CACHE_TTL_MS) {
+    return cached.inspection
+  }
+
+  // Prefer native `policy.inspect` RPC on Atrium remote daemons (`atrium serve`).
+  try {
+    const remoteInspection = await callRemoteWorkspace<PolicyInspection>(
+      workspace,
+      'policy.inspect',
+      {},
+      { timeoutMs: 10_000 },
+    )
+    if (remoteInspection && typeof remoteInspection === 'object' && remoteInspection.effective) {
+      const normalized: PolicyInspection = {
+        ...remoteInspection,
+        workspace,
+      }
+      remotePolicyCache.set(key, { fetchedAt: Date.now(), inspection: normalized })
+      return normalized
+    }
+  } catch {
+    /* fall back to `files.readRaw` for SSH bridges or older remote daemons */
+  }
+
+  // Fallback: load `.atrium/policy.json` and `.atrium/policy.local.json` via `files.readRaw`.
+  let rpcFailed = false
+  const readRemotePolicyFile = async (relPath: string): Promise<{ info: PolicySourceInfo; config: ProjectPolicyConfig }> => {
+    try {
+      const raw = await callRemoteWorkspace<{ exists: boolean; content?: string }>(
+        workspace,
+        'files.readRaw',
+        { path: relPath },
+        { timeoutMs: 10_000 },
+      )
+      if (!raw || !raw.exists || typeof raw.content !== 'string') {
+        return { info: { path: relPath, exists: false }, config: {} }
+      }
+      return parsePolicyJsonText(relPath, raw.content)
+    } catch (err) {
+      rpcFailed = true
+      return {
+        info: {
+          path: relPath,
+          exists: false,
+          parseError: err instanceof Error ? err.message : String(err),
+        },
+        config: {},
+      }
+    }
+  }
+
+  const [proj, local] = await Promise.all([
+    readRemotePolicyFile('.atrium/policy.json'),
+    readRemotePolicyFile('.atrium/policy.local.json'),
+  ])
+  const inspection = buildInspection(workspace, proj.info, proj.config, local.info, local.config)
+  if (!rpcFailed) {
+    remotePolicyCache.set(key, { fetchedAt: Date.now(), inspection })
+  }
+  return inspection
+}
+
 export async function inspectWorkspacePolicy(workspace: string | undefined): Promise<PolicyInspection> {
   if (!workspace) {
     return buildInspection(
-      undefined,
+      workspace,
       { path: '.atrium/policy.json', exists: false },
       {},
       { path: '.atrium/policy.local.json', exists: false },
       {},
     )
+  }
+  if (isRemoteWorkspaceUri(workspace)) {
+    return inspectRemoteWorkspacePolicy(workspace)
   }
 
   const key = cacheKey(workspace)
@@ -360,6 +456,16 @@ export async function saveWorkspacePolicy(
     version: 1,
     ...sanitizePolicyConfig(config),
   }
+  if (isRemoteWorkspaceUri(workspace)) {
+    const saved = await callRemoteWorkspace<PolicyInspection>(
+      workspace,
+      'policy.save',
+      { scope, config: sanitized },
+      { timeoutMs: 10_000 },
+    )
+    invalidatePolicyCache(workspace)
+    return { ...saved, workspace }
+  }
   const filePath = join(workspace, '.atrium', scope === 'local' ? 'policy.local.json' : 'policy.json')
   await mkdir(join(workspace, '.atrium'), { recursive: true })
   await writeFile(filePath, `${JSON.stringify(sanitized, null, 2)}\n`, 'utf8')
@@ -370,7 +476,7 @@ export async function saveWorkspacePolicy(
 function toWorkspaceRelative(workspace: string | undefined, targetPath: string): string {
   const clean = targetPath.trim()
   if (!clean) return ''
-  if (!workspace || !isAbsolute(clean)) {
+  if (!workspace || isRemoteWorkspaceUri(workspace) || !isAbsolute(clean)) {
     return normalizeSlashes(clean)
   }
   const rel = relative(resolve(workspace), resolve(clean))
@@ -653,6 +759,9 @@ export function formatPolicyPromptNote(inspection: PolicyInspection): string {
 }
 
 export async function resolveWorkspaceRelPath(workspace: string, requestedAbsOrRel: string): Promise<string> {
+  if (isRemoteWorkspaceUri(workspace)) {
+    return normalizeSlashes(requestedAbsOrRel)
+  }
   const root = await realpath(resolve(workspace)).catch(() => resolve(workspace))
   const abs = isAbsolute(requestedAbsOrRel) ? resolve(requestedAbsOrRel) : resolve(root, requestedAbsOrRel)
   return normalizeSlashes(relative(root, abs))

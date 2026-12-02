@@ -14,6 +14,7 @@ import {
   MAX_PLAN_STEPS,
   normalizePlanStatus,
   parsePlanInput,
+  shouldCarryOverPlanToNextTurn,
   UPDATE_PLAN_TOOL_NAME,
 } from '../src/shared/plan.ts'
 import { AgentLoop } from '../src/core/agent.ts'
@@ -441,4 +442,344 @@ test('AgentLoop.regenerate recomputes/clears stale plan from trimmed turns', asy
   const syncEvent = events.find((e) => e.type === 'conversation_sync')
   assert.ok(syncEvent && syncEvent.type === 'conversation_sync')
   assert.equal(syncEvent.conversation.plan, undefined)
+})
+
+test('AgentLoop.stop clears active plan, prevents derivePlan resurrection, and injects clearedPlanNote on next turn', { timeout: 20_000 }, async (t) => {
+  const requests: any[] = []
+  let idx = 0
+  let onRound2Streamed: (() => void) | null = null
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const body = raw ? JSON.parse(raw) : {}
+      const callIdx = idx++
+      requests.push(body)
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (delta: object, finish: string | null = null) =>
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`)
+      if (callIdx === 0) {
+        send({
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_plan_1',
+              type: 'function',
+              function: {
+                name: UPDATE_PLAN_TOOL_NAME,
+                arguments: JSON.stringify({
+                  focus: 'Installing MC 1.20.4',
+                  steps: [
+                    { title: 'Check Java', status: 'done' },
+                    { title: 'Download MC 1.20.4', status: 'in_progress' },
+                    { title: 'Configure launcher', status: 'pending' },
+                  ],
+                }),
+              },
+            },
+          ],
+        })
+        send({}, 'tool_calls')
+        res.end('data: [DONE]\n\n')
+        return
+      }
+      if (callIdx === 1) {
+        send({ content: 'Starting download now...' })
+        // Hold SSE stream open until Stop aborts the request.
+        onRound2Streamed?.()
+        return
+      }
+      if (callIdx === 2) {
+        send({ content: 'Understood, skipping installation.' })
+        send({}, 'stop')
+        res.end('data: [DONE]\n\n')
+        return
+      }
+      send({
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_plan_2',
+            type: 'function',
+            function: {
+              name: UPDATE_PLAN_TOOL_NAME,
+              arguments: JSON.stringify({
+                focus: 'New task',
+                steps: [{ title: 'Verify existing setup', status: 'in_progress' }],
+              }),
+            },
+          },
+        ],
+      })
+      send({}, 'tool_calls')
+      res.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())))
+  const { port } = server.address() as AddressInfo
+
+  const provider: ProviderConfig = {
+    id: 'p_stop_plan',
+    name: 'Mock',
+    protocol: 'openai',
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    model: 'mock-model',
+    hasKey: true,
+  }
+  const appSettings: AppSettings = {
+    locale: 'zh',
+    theme: 'light',
+    onboarded: true,
+    proxyMode: 'none',
+    activeProviderId: provider.id,
+    agentMode: 'auto',
+    recentWorkspaces: [],
+  }
+  const { loop, events } = makeLoop(provider, appSettings)
+  const conv: Conversation = {
+    id: 'chat_stop_plan',
+    title: 'Stop Plan',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    messages: [],
+  }
+
+  onRound2Streamed = () => {
+    setTimeout(() => loop.stop(conv.id), 15)
+  }
+
+  await loop.run(conv, 'Install MC 1.20.4')
+  const turnEnd1 = events.filter((e): e is Extract<AgentEvent, { type: 'turn_end' }> => e.type === 'turn_end').at(-1)
+  assert.equal(turnEnd1?.reason, 'aborted')
+  assert.equal(conv.plan, undefined)
+  assert.equal(typeof conv.planClearedMessageCount, 'number')
+  assert.equal(derivePlanFromMessages(conv.messages, conv.planClearedMessageCount ?? 0), undefined)
+  const planUpdates = events.filter((e): e is Extract<AgentEvent, { type: 'plan_update' }> => e.type === 'plan_update')
+  assert.equal(planUpdates.at(-1)?.plan, null)
+
+  // Next turn without calling update_plan should receive clearedPlanNote and keep plan cleared.
+  await loop.run(conv, 'I already installed MC 1.20.4')
+  assert.match(String(requests[2]?.system ?? requests[2]?.messages?.[0]?.content ?? ''), /stopped or cleared by the user/i)
+  assert.equal(conv.plan, undefined)
+  assert.equal(derivePlanFromMessages(conv.messages, conv.planClearedMessageCount ?? 0), undefined)
+
+  // A later turn starting a brand-new plan should replace and remove planClearedMessageCount.
+  await loop.run(conv, 'Create new verification checklist')
+  const updatedConv: Conversation = conv
+  assert.ok(updatedConv.plan)
+  assert.equal(updatedConv.plan.focus, 'New task')
+  assert.equal(updatedConv.planClearedMessageCount, undefined)
+})
+
+test('ChatStore.clearPlan persists cleared plan and prevents fork from resurrecting old checklist', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'atrium-clear-plan-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const chats = new ChatStore(dir)
+  await chats.load()
+  const conv = await chats.create()
+  conv.messages = [
+    { role: 'user', text: 'do task' },
+    {
+      role: 'assistant',
+      text: '',
+      toolCalls: [
+        {
+          id: 'tc_old',
+          name: UPDATE_PLAN_TOOL_NAME,
+          input: {
+            focus: 'Old checklist',
+            steps: [
+              { title: 'Step 1', status: 'done' },
+              { title: 'Step 2', status: 'in_progress' },
+            ],
+          },
+        },
+      ],
+    },
+    { role: 'tool', toolCallId: 'tc_old', name: UPDATE_PLAN_TOOL_NAME, output: 'ok', isError: false },
+    { role: 'assistant', text: 'Paused midway', toolCalls: [] },
+  ]
+  conv.plan = {
+    focus: 'Old checklist',
+    updatedAt: 500,
+    steps: [
+      { title: 'Step 1', status: 'done' },
+      { title: 'Step 2', status: 'in_progress' },
+    ],
+  }
+  await chats.save(conv)
+
+  const cleared = await chats.clearPlan(conv.id)
+  assert.equal(cleared.plan, undefined)
+  assert.equal(cleared.planClearedMessageCount, 4)
+
+  const reloaded = await chats.get(conv.id)
+  assert.equal(reloaded?.plan, undefined)
+  assert.equal(reloaded?.planClearedMessageCount, 4)
+  assert.equal(derivePlanFromMessages(reloaded?.messages ?? [], reloaded?.planClearedMessageCount ?? 0), undefined)
+
+  const forked = await chats.fork(conv.id)
+  assert.equal(forked.plan, undefined)
+  assert.equal(derivePlanFromMessages(forked.messages, forked.planClearedMessageCount ?? 0), undefined)
+})
+
+test('Codex compatibility & multi-turn lifecycle: parsePlanInput accepts plan/step, auto-completes final step, retires on next turn, and mints fresh plan.id', async (t) => {
+  // 1. Native Codex `plan: [{ step, status }]` schema support
+  const codexParsed = parsePlanInput(
+    {
+      explanation: 'Switching strategy',
+      plan: [
+        { step: 'Inspect repo', status: 'completed' },
+        { step: 'Patch module', status: 'in_progress' },
+      ],
+    },
+    900,
+    'plan_custom_1',
+  )
+  assert.equal(codexParsed.ok, true)
+  if (codexParsed.ok && codexParsed.plan) {
+    assert.equal(codexParsed.plan.id, 'plan_custom_1')
+    assert.equal(codexParsed.plan.steps[0]?.title, 'Inspect repo')
+    assert.equal(codexParsed.plan.steps[0]?.status, 'done')
+    assert.equal(codexParsed.plan.steps[1]?.title, 'Patch module')
+    assert.equal(codexParsed.plan.steps[1]?.status, 'in_progress')
+  }
+
+  // 2. shouldCarryOverPlanToNextTurn rules
+  const unfinishedPlan = {
+    id: 'p1',
+    updatedAt: 1,
+    steps: [
+      { title: 'A', status: 'done' as const },
+      { title: 'B', status: 'in_progress' as const },
+    ],
+  }
+  const finishedPlan = {
+    id: 'p2',
+    updatedAt: 2,
+    steps: [{ title: 'A', status: 'done' as const }],
+  }
+  assert.equal(
+    shouldCarryOverPlanToNextTurn(finishedPlan, [{ role: 'user', text: 'hi' }, { role: 'assistant', text: 'done', toolCalls: [] }]),
+    false,
+  )
+  assert.equal(
+    shouldCarryOverPlanToNextTurn(unfinishedPlan, [{ role: 'user', text: 'hi' }, { role: 'assistant', text: 'done', toolCalls: [] }]),
+    false,
+  )
+  assert.equal(
+    shouldCarryOverPlanToNextTurn(unfinishedPlan, [
+      { role: 'user', text: 'plan it' },
+      { role: 'assistant', text: 'Here is plan', toolCalls: [], mode: 'plan' },
+    ]),
+    true,
+  )
+  assert.equal(
+    shouldCarryOverPlanToNextTurn(unfinishedPlan, [
+      { role: 'user', text: 'do it' },
+      { role: 'assistant', text: 'Cut off...', toolCalls: [], incomplete: 'token_limit' },
+    ]),
+    true,
+  )
+
+  // 3. Multi-turn AgentLoop lifecycle:
+  // Turn 1 leaves final step `in_progress` when answering -> auto-completed to `done`.
+  // Turn 2 asks a simple question -> Turn 1 plan retired (`plan_update: null`), no clearedPlanNote warning.
+  // Turn 3 starts a new task plan -> receives a fresh `plan.id` distinct from Turn 1!
+  const { url, requests } = await startMockOpenAi(t, (_body, idx) => {
+    if (idx === 0) {
+      return {
+        toolCalls: [
+          {
+            name: UPDATE_PLAN_TOOL_NAME,
+            args: JSON.stringify({
+              plan: [
+                { step: 'Step 1', status: 'completed' },
+                { step: 'Step 2', status: 'in_progress' },
+              ],
+            }),
+          },
+        ],
+      }
+    }
+    if (idx === 1) {
+      // Model finishes Turn 1 without calling update_plan a second time.
+      return { text: 'Finished both steps!' }
+    }
+    if (idx === 2) {
+      // Turn 2: simple Q&A without update_plan.
+      return { text: 'Just a quick explanation.' }
+    }
+    if (idx === 3) {
+      // Turn 3: brand-new multi-step task!
+      return {
+        toolCalls: [
+          {
+            name: UPDATE_PLAN_TOOL_NAME,
+            args: JSON.stringify({
+              steps: [
+                { title: 'New Task A', status: 'in_progress' },
+                { title: 'New Task B', status: 'pending' },
+              ],
+            }),
+          },
+        ],
+      }
+    }
+    return { text: 'Started new task.' }
+  })
+
+  const provider: ProviderConfig = {
+    id: 'p_codex_lifecycle',
+    name: 'Mock',
+    protocol: 'openai',
+    baseUrl: url,
+    model: 'mock-model',
+    hasKey: true,
+  }
+  const appSettings: AppSettings = {
+    locale: 'zh',
+    theme: 'light',
+    onboarded: true,
+    proxyMode: 'none',
+    activeProviderId: provider.id,
+    agentMode: 'auto',
+    recentWorkspaces: [],
+  }
+  const { loop, events } = makeLoop(provider, appSettings)
+  const conv: Conversation = {
+    id: 'chat_codex_lifecycle',
+    title: 'Codex Plan Lifecycle',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    messages: [],
+  }
+
+  // Turn 1
+  await loop.run(conv, 'Run 2-step task')
+  assert.ok(conv.plan)
+  const turn1PlanId = conv.plan.id
+  assert.ok(turn1PlanId)
+  assert.equal(getPlanStats(conv.plan).isAllDone, true)
+  assert.equal(conv.plan.steps[1]?.status, 'done')
+
+  // Turn 2: simple follow-up -> Turn 1 plan retired immediately, no abort warning in system prompt
+  events.length = 0
+  await loop.run(conv, 'What did you change?')
+  const snapshotAfterTurn2: Conversation = conv
+  assert.equal(snapshotAfterTurn2.plan, undefined)
+  assert.equal(derivePlanFromMessages(snapshotAfterTurn2.messages, snapshotAfterTurn2.planClearedMessageCount ?? 0), undefined)
+  const turn2PlanNull = events.find((e) => e.type === 'plan_update' && e.plan === null)
+  assert.ok(turn2PlanNull)
+  const turn2Sys = String(requests[2]?.system ?? requests[2]?.messages?.[0]?.content ?? '')
+  assert.doesNotMatch(turn2Sys, /stopped or cleared by the user/i)
+
+  // Turn 3: new multi-step plan gets a brand-new plan.id so UI always expands!
+  await loop.run(conv, 'Now build a second feature')
+  const snapshotAfterTurn3: Conversation = conv
+  assert.ok(snapshotAfterTurn3.plan)
+  assert.ok(snapshotAfterTurn3.plan.id)
+  assert.notEqual(snapshotAfterTurn3.plan.id, turn1PlanId)
 })

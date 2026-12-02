@@ -48,15 +48,17 @@ function trimBounded(raw: unknown, maxLen: number): string | undefined {
 export function parsePlanInput(
   input: Record<string, unknown>,
   now = Date.now(),
+  id?: string,
 ): { ok: true; plan: ConversationPlan | null } | { ok: false; error: string } {
-  if (!Array.isArray(input.steps)) {
-    return { ok: false, error: 'update_plan requires a `steps` array of { title, status } items.' }
+  const rawArray = Array.isArray(input.steps) ? input.steps : Array.isArray(input.plan) ? input.plan : null
+  if (!rawArray) {
+    return { ok: false, error: 'update_plan requires a `steps` (or `plan`) array of { title, status } items.' }
   }
-  if (input.steps.length === 0) {
+  if (rawArray.length === 0) {
     return { ok: true, plan: null }
   }
   const steps: PlanStep[] = []
-  const rawSteps = input.steps.slice(0, MAX_PLAN_STEPS)
+  const rawSteps = rawArray.slice(0, MAX_PLAN_STEPS)
   for (let i = 0; i < rawSteps.length; i++) {
     const item = rawSteps[i]
     if (!item || typeof item !== 'object') {
@@ -77,11 +79,13 @@ export function parsePlanInput(
     steps.push({ title, status })
   }
 
+  const resolvedId = trimBounded(id ?? input.id, 96)
   const focus = trimBounded(input.focus, 120)
   const explanation = trimBounded(input.explanation, 240)
   return {
     ok: true,
     plan: {
+      ...(resolvedId ? { id: resolvedId } : {}),
       ...(focus ? { focus } : {}),
       ...(explanation ? { explanation } : {}),
       steps,
@@ -151,25 +155,69 @@ export function formatPlanToolOutput(plan: ConversationPlan | null): string {
 }
 
 /** Reconstructs the latest valid plan snapshot from conversation messages (for rewind/fork/reload fallback). */
-export function derivePlanFromMessages(messages: readonly Message[]): ConversationPlan | undefined {
+export function derivePlanFromMessages(
+  messages: readonly Message[],
+  clearedAtMessageCount = 0,
+): ConversationPlan | undefined {
+  const minIndex =
+    typeof clearedAtMessageCount === 'number' && Number.isFinite(clearedAtMessageCount) && clearedAtMessageCount > 0
+      ? Math.floor(clearedAtMessageCount)
+      : 0
   const toolErrorByCallId = new Map<string, boolean>()
   for (const msg of messages) {
     if (msg.role === 'tool') {
       toolErrorByCallId.set(msg.toolCallId, Boolean(msg.isError))
     }
   }
-  for (let i = messages.length - 1; i >= 0; i--) {
+  for (let i = messages.length - 1; i >= minIndex; i--) {
     const msg = messages[i]
-    if (!msg || msg.role !== 'assistant' || !Array.isArray(msg.toolCalls)) continue
+    if (!msg || msg.role !== 'assistant') continue
+    if (msg.incomplete === 'aborted') return undefined
+    if (!Array.isArray(msg.toolCalls)) continue
     for (let j = msg.toolCalls.length - 1; j >= 0; j--) {
       const tc = msg.toolCalls[j]
       if (!tc || tc.name !== UPDATE_PLAN_TOOL_NAME) continue
       if (toolErrorByCallId.get(tc.id) === true) continue
       const parsed = parsePlanInput(tc.input ?? {}, 0)
       if (parsed.ok) {
-        return parsed.plan ?? undefined
+        if (!parsed.plan) return undefined
+        let turnIdx = 0
+        for (let u = i - 1; u >= 0; u--) {
+          const cand = messages[u]
+          if (cand && cand.role === 'user' && !cand.isSummary) {
+            turnIdx = u
+            break
+          }
+        }
+        return {
+          ...parsed.plan,
+          id: parsed.plan.id ?? `plan_turn_${turnIdx}`,
+        }
       }
     }
   }
   return undefined
+}
+
+/**
+ * Determines whether an existing plan should remain active when a new user prompt starts a turn.
+ * Only plans from read-only Plan Mode approval or interrupted (`token_limit` / `stream_interrupted`) turns carry over;
+ * completed or normally finished turns start clean so old checklists never linger into subsequent turns.
+ */
+export function shouldCarryOverPlanToNextTurn(
+  plan: ConversationPlan | undefined,
+  priorMessages: readonly Message[],
+): boolean {
+  if (!plan || plan.steps.length === 0) return false
+  const stats = getPlanStats(plan)
+  if (stats.isAllDone) return false
+  for (let i = priorMessages.length - 1; i >= 0; i--) {
+    const m = priorMessages[i]
+    if (!m) continue
+    if (m.role === 'user' && !m.isSummary) break
+    if (m.role === 'assistant') {
+      return m.mode === 'plan' || m.incomplete === 'token_limit' || m.incomplete === 'stream_interrupted'
+    }
+  }
+  return false
 }

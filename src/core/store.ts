@@ -4,6 +4,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
 const queues = new Map<string, Promise<void>>()
+let tmpSeq = 0
 
 export async function readJson<T>(path: string, fallback: T): Promise<T> {
   try {
@@ -27,10 +28,23 @@ export function writeJson(path: string, value: unknown, opts?: { compact?: boole
     .catch(() => undefined)
     .then(async () => {
       await mkdir(dirname(path), { recursive: true })
-      const tmp = `${path}.${process.pid}.tmp`
+      const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`
       const json = opts?.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2)
       await writeFile(tmp, json, 'utf8')
-      await rename(tmp, path)
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await rename(tmp, path)
+          break
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code
+          if ((code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') && attempt < 4) {
+            await new Promise((r) => setTimeout(r, 15 * (attempt + 1)))
+            continue
+          }
+          await rm(tmp, { force: true }).catch(() => undefined)
+          throw err
+        }
+      }
     })
   queues.set(path, next)
   void next.finally(() => {

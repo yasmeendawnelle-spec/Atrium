@@ -1,6 +1,6 @@
-// Owns every configured MCP server: persistence, connections, and the tool
-// catalogue the agent loop asks for. Tool names are namespaced as
-// `mcp__<serverId>__<tool>` so two servers can expose the same tool name.
+// Owns every configured MCP server: persistence, connections, warm tool schema
+// caching for zero-spawn lazy stdio startup, and the tool catalogue for AgentLoop.
+// Tool names are namespaced as `mcp__<serverId>__<tool>` so servers never collide.
 import { join } from 'node:path'
 import type {
   McpPromptInfo,
@@ -27,9 +27,20 @@ export interface McpTool {
   exposedName: string
 }
 
+interface McpCachedCatalog {
+  tools: ToolInfo[]
+  resources?: McpResourceInfo[]
+  prompts?: McpPromptInfo[]
+  updatedAt: number
+}
+
 export class McpManager {
   private configs: McpServerConfig[] = []
   private clients = new Map<string, McpClient>()
+  private cache: Record<string, McpCachedCatalog> = {}
+  private standbyIds = new Set<string>()
+  private inFlightConnects = new Map<string, Promise<void>>()
+  private cacheWriteChain: Promise<void> = Promise.resolve()
   private readonly dir: string
   private readonly onStatus: (status: McpServerStatus) => void
   private readonly openExternal?: (url: string) => Promise<void>
@@ -44,15 +55,58 @@ export class McpManager {
     return join(this.dir, 'mcp-servers.json')
   }
 
-  async load(opts?: { connect?: boolean }): Promise<void> {
-    this.configs = await readJson(this.path(), [] as McpServerConfig[])
-    if (opts?.connect === false) return
-    this.connectEnabled()
+  private cachePath(): string {
+    return join(this.dir, 'mcp-cache.json')
   }
 
-  /** Starts every enabled server that has no client yet (lets a caller defer `load`'s connects). */
-  connectEnabled(): void {
-    for (const config of this.configs) if (config.enabled && !this.clients.has(config.id)) void this.connect(config)
+  private persistCache(): Promise<void> {
+    const snapshot = structuredClone(this.cache)
+    const next = this.cacheWriteChain.catch(() => undefined).then(() => writeJson(this.cachePath(), snapshot))
+    this.cacheWriteChain = next
+    return next
+  }
+
+  private captureCache(id: string, client: McpClient): boolean {
+    if (client.status.state !== 'connected') return false
+    this.cache[id] = {
+      tools: structuredClone(client.status.tools),
+      ...(client.status.resources?.length ? { resources: structuredClone(client.status.resources) } : {}),
+      ...(client.status.prompts?.length ? { prompts: structuredClone(client.status.prompts) } : {}),
+      updatedAt: Date.now(),
+    }
+    return true
+  }
+
+  async load(opts?: { connect?: boolean; lazyStdio?: boolean }): Promise<void> {
+    const [configs, cached] = await Promise.all([
+      readJson(this.path(), [] as McpServerConfig[]),
+      readJson<Record<string, McpCachedCatalog>>(this.cachePath(), {}),
+    ])
+    this.configs = Array.isArray(configs) ? configs : []
+    this.cache = cached && typeof cached === 'object' && !Array.isArray(cached) ? cached : {}
+    this.standbyIds.clear()
+    if (opts?.connect === false) return
+    this.connectEnabled({ lazyStdio: opts?.lazyStdio })
+  }
+
+  /** Starts enabled servers that have no client yet (or enters warm standby for cached stdio servers). */
+  connectEnabled(opts?: { lazyStdio?: boolean }): void {
+    const useLazy = Boolean(opts?.lazyStdio)
+    for (const config of this.configs) {
+      if (!config.enabled || this.clients.has(config.id) || this.standbyIds.has(config.id)) continue
+      const cached = this.cache[config.id]
+      if ((useLazy || config.lazy) && config.transport === 'stdio' && cached && cached.tools.length > 0) {
+        this.standbyIds.add(config.id)
+        this.onStatus(this.statusOf(config.id))
+      } else {
+        void this.connect(config)
+      }
+    }
+  }
+
+  /** True when an enabled server is serving cached schemas without a spawned child process yet. */
+  isStandby(id: string): boolean {
+    return this.standbyIds.has(id) && !this.clients.has(id)
   }
 
   list(): McpServerConfig[] {
@@ -60,15 +114,16 @@ export class McpManager {
   }
 
   statuses(): McpServerStatus[] {
-    return this.configs.map((c) => this.clients.get(c.id)?.status ?? { id: c.id, state: 'off', tools: [], resources: [], prompts: [] })
+    return this.configs.map((c) => this.statusOf(c.id))
   }
 
   tools(): McpTool[] {
     const out: McpTool[] = []
     for (const config of this.configs) {
-      const client = this.clients.get(config.id)
-      if (!client || client.status.state !== 'connected') continue
-      for (const tool of client.status.tools) {
+      if (!config.enabled) continue
+      const st = this.statusOf(config.id)
+      if (st.state !== 'connected') continue
+      for (const tool of st.tools) {
         out.push({ serverId: config.id, serverName: config.name, tool, exposedName: expose(config.id, tool.name) })
       }
     }
@@ -78,9 +133,10 @@ export class McpManager {
   resources(): Array<McpResourceInfo & { serverId: string; serverName: string }> {
     const out: Array<McpResourceInfo & { serverId: string; serverName: string }> = []
     for (const config of this.configs) {
-      const client = this.clients.get(config.id)
-      if (!client || client.status.state !== 'connected') continue
-      for (const res of client.status.resources ?? []) {
+      if (!config.enabled) continue
+      const st = this.statusOf(config.id)
+      if (st.state !== 'connected') continue
+      for (const res of st.resources ?? []) {
         out.push({ ...res, serverId: config.id, serverName: config.name })
       }
     }
@@ -90,21 +146,41 @@ export class McpManager {
   prompts(): Array<McpPromptInfo & { serverId: string; serverName: string }> {
     const out: Array<McpPromptInfo & { serverId: string; serverName: string }> = []
     for (const config of this.configs) {
-      const client = this.clients.get(config.id)
-      if (!client || client.status.state !== 'connected') continue
-      for (const prompt of client.status.prompts ?? []) {
+      if (!config.enabled) continue
+      const st = this.statusOf(config.id)
+      if (st.state !== 'connected') continue
+      for (const prompt of st.prompts ?? []) {
         out.push({ ...prompt, serverId: config.id, serverName: config.name })
       }
     }
     return out
   }
 
-  async readResource(serverId: string, uri: string, signal?: AbortSignal): Promise<McpResourceContent> {
+  async ensureConnected(serverId: string): Promise<McpClient> {
     const config = this.require(serverId)
+    if (!config.enabled) {
+      throw new Error(`Server "${config.name}" is disabled.`)
+    }
+    const existing = this.clients.get(serverId)
+    if (existing && existing.status.state === 'connected') return existing
+
+    let pending = this.inFlightConnects.get(serverId)
+    if (!pending) {
+      pending = this.connect(config).finally(() => {
+        this.inFlightConnects.delete(serverId)
+      })
+      this.inFlightConnects.set(serverId, pending)
+    }
+    await pending
     const client = this.clients.get(serverId)
     if (!client || client.status.state !== 'connected') {
-      throw new Error(`Server "${config.name}" is not connected.`)
+      throw new Error(client?.status.error || `Server "${config.name}" is not connected.`)
     }
+    return client
+  }
+
+  async readResource(serverId: string, uri: string, signal?: AbortSignal): Promise<McpResourceContent> {
+    const client = await this.ensureConnected(serverId)
     return client.readResource(uri, signal)
   }
 
@@ -114,11 +190,7 @@ export class McpManager {
     args?: Record<string, string>,
     signal?: AbortSignal,
   ): Promise<McpPromptResult> {
-    const config = this.require(serverId)
-    const client = this.clients.get(serverId)
-    if (!client || client.status.state !== 'connected') {
-      throw new Error(`Server "${config.name}" is not connected.`)
-    }
+    const client = await this.ensureConnected(serverId)
     return client.getPrompt(name, args, signal)
   }
 
@@ -129,8 +201,7 @@ export class McpManager {
   async callTool(exposedName: string, args: Record<string, unknown>, signal: AbortSignal) {
     const found = this.findTool(exposedName)
     if (!found) throw new Error(`No connected server provides "${exposedName}".`)
-    const client = this.clients.get(found.serverId)
-    if (!client) throw new Error(`Server "${found.serverName}" is not connected.`)
+    const client = await this.ensureConnected(found.serverId)
     return client.callTool(found.tool.name, args, signal)
   }
 
@@ -153,12 +224,17 @@ export class McpManager {
 
   async remove(id: string): Promise<void> {
     const config = this.configs.find((c) => c.id === id)
+    this.standbyIds.delete(id)
     await this.disconnect(id)
     for (const ref of config?.secretKeys ?? []) {
       const name = ref.split(':').slice(1).join(':')
       await setSecret(secretKey('mcp', id, name), null)
     }
     await clearMcpOAuth(id).catch(() => undefined)
+    if (id in this.cache) {
+      delete this.cache[id]
+      await this.persistCache().catch(() => undefined)
+    }
     this.configs = this.configs.filter((c) => c.id !== id)
     await writeJson(this.path(), this.configs)
   }
@@ -168,7 +244,10 @@ export class McpManager {
     config.enabled = enabled
     await writeJson(this.path(), this.configs)
     if (enabled) await this.connect(config)
-    else await this.disconnect(id)
+    else {
+      this.standbyIds.delete(id)
+      await this.disconnect(id)
+    }
     return this.statusOf(id)
   }
 
@@ -229,6 +308,8 @@ export class McpManager {
   }
 
   async shutdown(): Promise<void> {
+    this.standbyIds.clear()
+    await this.cacheWriteChain.catch(() => undefined)
     await Promise.all([...this.clients.values()].map((c) => c.close()))
     this.clients.clear()
   }
@@ -240,15 +321,39 @@ export class McpManager {
   }
 
   private statusOf(id: string): McpServerStatus {
-    return this.clients.get(id)?.status ?? { id, state: 'off', tools: [], resources: [], prompts: [] }
+    const live = this.clients.get(id)?.status
+    if (live) return live
+    if (this.standbyIds.has(id)) {
+      const cached = this.cache[id]
+      if (cached) {
+        return {
+          id,
+          state: 'connected',
+          lazyStandby: true,
+          tools: cached.tools,
+          resources: cached.resources ?? [],
+          prompts: cached.prompts ?? [],
+        }
+      }
+    }
+    return { id, state: 'off', tools: [], resources: [], prompts: [] }
   }
 
   private async connect(config: McpServerConfig): Promise<void> {
+    this.standbyIds.delete(config.id)
     await this.disconnect(config.id)
-    const client = new McpClient(config, () => this.onStatus(client.status))
+    const client = new McpClient(config, () => {
+      if (this.captureCache(config.id, client)) {
+        void this.persistCache().catch(() => undefined)
+      }
+      this.onStatus(client.status)
+    })
     this.clients.set(config.id, client)
     this.onStatus(client.status)
     await client.connect()
+    if (this.captureCache(config.id, client)) {
+      await this.persistCache().catch(() => undefined)
+    }
     this.onStatus(client.status)
   }
 

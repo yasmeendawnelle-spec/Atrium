@@ -14,6 +14,7 @@ import {
   normalizeFeedUrl,
   readFeedUrlFromAppUpdateYml,
   resolveUpdateConfig,
+  sanitizeUpdaterErrorMessage,
   type AutoUpdaterLike,
 } from '../src/main/updater.ts'
 import { mergeMacManifests } from '../scripts/merge-mac-manifest.mjs'
@@ -421,4 +422,56 @@ test('mergeMacManifests combines arm64 and x64 latest-mac.yml manifests cleanly'
   assert.match(merged, /url: Atrium-1\.0\.2-mac-x64\.zip/)
   assert.match(merged, /url: Atrium-1\.0\.2-mac-x64\.dmg/)
   assert.match(merged, /releaseDate: '2026-11-28T16:15:00\.000Z'/)
+})
+
+test('sanitizeUpdaterErrorMessage redacts internal rpulse.top URLs and updater never leaks them in error state', async (t) => {
+  const sanitized = sanitizeUpdaterErrorMessage(
+    'HttpError: 404 Not Found\nmethod: GET url: https://updates.rpulse.top/win/latest.yml\nRelayPulse origin unreachable (api.rpulse.top)',
+  )
+  assert.doesNotMatch(sanitized, /rpulse\.top/i)
+  assert.doesNotMatch(sanitized, /relaypulse/i)
+  assert.match(sanitized, /404 Not Found/)
+
+  const dir = await mkdtemp(join(tmpdir(), 'atrium-updater-redact-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, 'settings.json'), JSON.stringify({ updateUrl: 'https://updates.rpulse.top/win' }))
+
+  const mock = new MockAutoUpdater()
+  mock.onCheck = () => {
+    mock.emit('checking-for-update')
+    mock.emit(
+      'error',
+      new Error('net::ERR_CONNECTION_TIMED_OUT url: https://updates.rpulse.top/win/latest.yml'),
+    )
+  }
+
+  const ctrl = new AppUpdaterController({
+    updater: mock,
+    currentVersion: '1.0.2',
+    userDataDir: dir,
+  })
+  t.after(() => ctrl.dispose())
+
+  const state = await ctrl.checkForUpdates()
+  assert.equal(state.status, 'error')
+  assert.ok(state.error)
+  assert.doesNotMatch(state.error, /rpulse\.top/i)
+  assert.match(state.error, /ERR_CONNECTION_TIMED_OUT/)
+})
+
+test('release versions stay synchronized across root app, CLI package, and VS Code extension', () => {
+  const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  const rootPkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as { version: string }
+  const cliPkg = JSON.parse(readFileSync(join(repoRoot, 'packages', 'cli', 'package.json'), 'utf8')) as { version: string }
+  const vscodePkg = JSON.parse(
+    readFileSync(join(repoRoot, 'extensions', 'vscode-atrium', 'package.json'), 'utf8'),
+  ) as { version: string }
+
+  assert.ok(rootPkg.version && /^\d+\.\d+\.\d+/.test(rootPkg.version))
+  assert.equal(cliPkg.version, rootPkg.version, 'packages/cli/package.json version must match root package.json')
+  assert.equal(
+    vscodePkg.version,
+    rootPkg.version,
+    'extensions/vscode-atrium/package.json version must match root package.json',
+  )
 })

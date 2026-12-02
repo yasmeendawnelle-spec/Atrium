@@ -1,4 +1,5 @@
-// Deterministic plugin & workspace lifecycle hook engine (PreToolUse, PostToolUse, Stop).
+// Deterministic plugin & workspace lifecycle hook engine
+// (PreToolUse, PostToolUse, Stop, UserPromptSubmit, SessionStart, PreCompact).
 import { spawn, type ChildProcess } from 'node:child_process'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -40,6 +41,15 @@ export interface HookExecutionResult {
   notices: HookRunEventNotice[]
 }
 
+export const ALL_HOOK_EVENTS: readonly HookEventName[] = [
+  'PreToolUse',
+  'PostToolUse',
+  'Stop',
+  'UserPromptSubmit',
+  'SessionStart',
+  'PreCompact',
+]
+
 export interface HookContext {
   event: HookEventName
   conversationId: string
@@ -48,6 +58,10 @@ export interface HookContext {
   toolInput?: Record<string, unknown>
   toolOutput?: string
   isError?: boolean
+  userPrompt?: string
+  sessionSource?: 'startup' | 'resume'
+  compactTrigger?: 'manual' | 'auto'
+  messageCount?: number
   signal: AbortSignal
   sources: PluginHookSource[]
 }
@@ -65,6 +79,7 @@ const TOOL_ALIASES: Record<string, readonly string[]> = {
   web_fetch: ['WebFetch'],
   web_search: ['WebSearch'],
   run_subagent: ['Task', 'Agent'],
+  run_tool_script: ['PTC', 'ToolScript'],
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000
@@ -111,7 +126,7 @@ export function normalizeHooksConfig(raw: unknown): HooksByEvent {
       ? (root.hooks as Record<string, unknown>)
       : root
   const out: HooksByEvent = {}
-  for (const ev of ['PreToolUse', 'PostToolUse', 'Stop'] as const) {
+  for (const ev of ALL_HOOK_EVENTS) {
     const groups = normalizeMatcherGroups(bag[ev])
     if (groups.length > 0) out[ev] = groups
   }
@@ -171,6 +186,7 @@ async function execHookCommand(
 
   const payload = JSON.stringify({
     hook_event_name: ctx.event,
+    session_id: ctx.conversationId,
     conversation_id: ctx.conversationId,
     workspace: ctx.workspace ?? null,
     cwd,
@@ -178,6 +194,10 @@ async function execHookCommand(
     ...(ctx.toolInput ? { tool_input: ctx.toolInput } : {}),
     ...(ctx.toolOutput !== undefined ? { tool_output: ctx.toolOutput.slice(0, 16_000) } : {}),
     ...(ctx.isError !== undefined ? { is_error: ctx.isError } : {}),
+    ...(ctx.userPrompt !== undefined ? { prompt: ctx.userPrompt } : {}),
+    ...(ctx.sessionSource ? { source: ctx.sessionSource } : {}),
+    ...(ctx.compactTrigger ? { trigger: ctx.compactTrigger } : {}),
+    ...(ctx.messageCount !== undefined ? { message_count: ctx.messageCount } : {}),
   })
 
   return new Promise((resolveRun) => {
@@ -245,12 +265,21 @@ async function execHookCommand(
   })
 }
 
-function parseJsonOutput(stdout: string): {
+function parseHookStdout(
+  event: HookEventName,
+  stdout: string,
+): {
   blockReason?: string
   additionalContext?: string
 } {
   const trimmed = stdout.trim()
-  if (!trimmed.startsWith('{')) return {}
+  if (!trimmed) return {}
+  if (!trimmed.startsWith('{')) {
+    if (event === 'SessionStart' || event === 'UserPromptSubmit' || event === 'PreCompact') {
+      return { additionalContext: trimmed.slice(0, 8_000) }
+    }
+    return {}
+  }
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>
     const specific =
@@ -273,6 +302,9 @@ function parseJsonOutput(stdout: string): {
       undefined
     return { blockReason, additionalContext }
   } catch {
+    if (event === 'SessionStart' || event === 'UserPromptSubmit' || event === 'PreCompact') {
+      return { additionalContext: trimmed.slice(0, 8_000) }
+    }
     return {}
   }
 }
@@ -293,31 +325,56 @@ export function invalidateWorkspaceHookCache(workspace?: string): void {
   workspaceHookCache.delete(normWsKey(workspace))
 }
 
-/** Loads optional `<workspace>/.atrium/hooks.json` in addition to plugin hook sources, cached by mtime. */
+function mergeHooksByEvent(target: HooksByEvent, incoming: HooksByEvent): void {
+  for (const ev of ALL_HOOK_EVENTS) {
+    const groups = incoming[ev]
+    if (!groups?.length) continue
+    target[ev] = [...(target[ev] ?? []), ...groups]
+  }
+}
+
+function hasAnyHooks(hooks: HooksByEvent): boolean {
+  return ALL_HOOK_EVENTS.some((ev) => Boolean(hooks[ev]?.length))
+}
+
+/** Loads optional `<workspace>/.atrium/hooks.json` and `.claude/settings(.local).json` hooks, cached by mtime. */
 export async function loadWorkspaceHookSource(workspace: string | undefined): Promise<PluginHookSource | null> {
-  if (!workspace?.trim()) return null
+  if (!workspace?.trim() || /^[a-z][a-z0-9+.-]*:\/\//i.test(workspace.trim())) return null
   const key = normWsKey(workspace)
   try {
-    const candidate = join(resolve(workspace), '.atrium', 'hooks.json')
-    const st = await stat(candidate).catch(() => null)
-    const mtimeMs = st && st.isFile() ? st.mtimeMs : -1
+    const relCandidates = [
+      join('.atrium', 'hooks.json'),
+      join('.claude', 'settings.json'),
+      join('.claude', 'settings.local.json'),
+    ]
+    const stats = await Promise.all(
+      relCandidates.map((rel) => stat(join(resolve(workspace), rel)).catch(() => null)),
+    )
+    const mtimeSig = stats.reduce((acc, st, idx) => acc + (st && st.isFile() ? st.mtimeMs * (idx + 1) : -(idx + 1)), 0)
     const cached = workspaceHookCache.get(key)
-    if (cached && cached.mtimeMs === mtimeMs) return cached.source
+    if (cached && cached.mtimeMs === mtimeSig) return cached.source
 
     let source: PluginHookSource | null = null
-    if (mtimeMs >= 0) {
+    if (stats.some((st) => st && st.isFile())) {
       const realWs = await realpath(workspace)
-      const hookFile = await resolveInsideReal(realWs, join('.atrium', 'hooks.json')).catch(() => null)
-      if (hookFile) {
-        const raw = await readFile(hookFile, 'utf8')
-        const hooks = normalizeHooksConfig(JSON.parse(raw))
-        if (hooks.PreToolUse || hooks.PostToolUse || hooks.Stop) {
-          source = {
-            pluginId: '__workspace__',
-            pluginName: 'Workspace Hooks',
-            pluginDir: realWs,
-            hooks,
-          }
+      const merged: HooksByEvent = {}
+      for (let i = 0; i < relCandidates.length; i++) {
+        if (!stats[i]?.isFile()) continue
+        const hookFile = await resolveInsideReal(realWs, relCandidates[i]!).catch(() => null)
+        if (!hookFile) continue
+        try {
+          const raw = await readFile(hookFile, 'utf8')
+          mergeHooksByEvent(merged, normalizeHooksConfig(JSON.parse(raw)))
+        } catch {
+          /* ignore malformed individual config */
+        }
+      }
+      if (hasAnyHooks(merged)) {
+        source = {
+          pluginId: '__workspace__',
+          pluginName: 'Workspace Hooks',
+          pluginDir: realWs,
+          hooks: merged,
         }
       }
     }
@@ -327,7 +384,7 @@ export async function loadWorkspaceHookSource(workspace: string | undefined): Pr
       const oldest = workspaceHookCache.keys().next().value
       if (oldest !== undefined) workspaceHookCache.delete(oldest)
     }
-    workspaceHookCache.set(key, { mtimeMs, source })
+    workspaceHookCache.set(key, { mtimeMs: mtimeSig, source })
     return source
   } catch {
     return null
@@ -344,7 +401,17 @@ export class HookEngine {
       if (!groups?.length) continue
 
       for (const group of groups) {
-        if (ctx.event !== 'Stop' && ctx.toolName && !matchesHookMatcher(group.matcher, ctx.toolName)) {
+        if (
+          (ctx.event === 'PreToolUse' || ctx.event === 'PostToolUse') &&
+          ctx.toolName &&
+          !matchesHookMatcher(group.matcher, ctx.toolName)
+        ) {
+          continue
+        }
+        if (ctx.event === 'SessionStart' && ctx.sessionSource && !matchesHookMatcher(group.matcher, ctx.sessionSource)) {
+          continue
+        }
+        if (ctx.event === 'PreCompact' && ctx.compactTrigger && !matchesHookMatcher(group.matcher, ctx.compactTrigger)) {
           continue
         }
         for (const spec of group.hooks) {
@@ -379,7 +446,7 @@ export class HookEngine {
             }
           }
           if (res.code === 0) {
-            const parsed = parseJsonOutput(res.stdout)
+            const parsed = parseHookStdout(ctx.event, res.stdout)
             if (parsed.additionalContext) extraContexts.push(parsed.additionalContext)
             if (parsed.blockReason) {
               notices.push({

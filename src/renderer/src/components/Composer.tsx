@@ -13,6 +13,7 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Monitor,
   Pencil,
   Plug,
   Plus,
@@ -57,13 +58,16 @@ export type SlashAction =
   | 'bypass'
   | 'revoke'
   | 'browser'
+  | 'desktop'
   | 'remember'
   | 'orchestrator'
   | 'ultracode'
   | 'import'
+  | 'review'
 
 interface Props {
   busy: boolean
+  stopping?: boolean
   disabled?: boolean
   compact?: boolean
   workspace?: string
@@ -122,6 +126,7 @@ function findSlash(value: string, caret: number): string | null {
 
 export function Composer({
   busy,
+  stopping = false,
   disabled,
   compact = false,
   workspace,
@@ -262,6 +267,11 @@ export function Composer({
   const allowBypass = useStore((s) => s.settings?.allowBypassPermissions !== false)
   const orchestratorOn = useStore((s) => s.settings?.orchestratorEnabled === true)
   const ultracodeOn = useStore((s) => s.settings?.ultracode === true)
+  const desktopControlOn = useStore(
+    (s) =>
+      s.settings?.computerUseEnabled !== false &&
+      (s.settings?.desktopControlEnabled === true || s.settings?.computerUseMode === 'desktop'),
+  )
   const voice = useVoiceDictation((spoken) => insertText(spoken))
   const allSlash = [
     ...(onTogglePlan || onSlashCommand ? [{ id: 'plan', cmd: '/plan', desc: t('mode.slashPlan'), icon: ListChecks }] : []),
@@ -290,10 +300,31 @@ export function Composer({
             desc: ft('sessionImport.slashDesc'),
             icon: FolderInput,
           },
+          ...(workspace
+            ? [
+                {
+                  id: 'review',
+                  cmd: '/review',
+                  desc: ft('review.slashDesc'),
+                  icon: FileCode2,
+                },
+              ]
+            : []),
         ]
       : []),
     ...(canCompact && onSlashCommand ? [{ id: 'compact', cmd: '/compact', desc: t('chat.slashCompact'), icon: Minimize2 }] : []),
     ...(onSlashCommand ? [{ id: 'browser', cmd: '/browser', desc: t('chat.slashBrowser'), icon: Globe }] : []),
+    ...(onSlashCommand
+      ? [
+          {
+            id: 'desktop',
+            cmd: '/desktop',
+            desc: t('chat.slashDesktop'),
+            badge: desktopControlOn ? t('ultracode.on') : t('ultracode.off'),
+            icon: Monitor,
+          },
+        ]
+      : []),
     ...(onSlashCommand ? [{ id: 'remember', cmd: '/remember', desc: t('chat.slashRemember'), icon: Brain }] : []),
     ...(onSlashCommand ? [{ id: 'new', cmd: '/new', desc: t('chat.slashNew'), icon: Plus }] : []),
     ...(hasSessionAllows && onSlashCommand ? [{ id: 'revoke', cmd: '/revoke', desc: t('chat.slashRevoke'), icon: ShieldOff }] : []),
@@ -711,7 +742,14 @@ export function Composer({
         </button>
       )}
       {busy ? (
-        <button className="send-btn stop" onClick={onStop} aria-label={t('chat.stop')} title={t('chat.stop')}>
+        <button
+          type="button"
+          className={`send-btn stop${stopping ? ' is-stopping' : ''}`}
+          disabled={stopping}
+          onClick={onStop}
+          aria-label={t('chat.stop')}
+          title={t('chat.stop')}
+        >
           <Square size={12} fill="currentColor" />
         </button>
       ) : (

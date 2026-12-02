@@ -1,10 +1,12 @@
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import {
+  AlertCircle,
   ArrowRightLeft,
   BookOpen,
   Bot,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Circle,
   CircleDot,
@@ -209,6 +211,8 @@ export function ToolRow({
   images,
   onPreviewImage,
   defaultOpen,
+  isLatestPlanInTurn = false,
+  turnBusy = false,
 }: {
   call: ToolCall
   status: ToolRunStatus
@@ -216,20 +220,25 @@ export function ToolRow({
   images?: ImageAttachment[]
   onPreviewImage?: (image: ImageAttachment) => void
   defaultOpen?: boolean
+  isLatestPlanInTurn?: boolean
+  turnBusy?: boolean
 }) {
   const { t } = useTranslation()
   const ft = useFeatureText()
-  const [open, setOpen] = useState(Boolean(defaultOpen))
+  const isPlanTool = call.name === UPDATE_PLAN_TOOL_NAME
+  const parsedPlan = isPlanTool ? parsePlanInput(call.input ?? {}, 0) : null
+  const [open, setOpen] = useState(Boolean(isPlanTool ? false : defaultOpen))
+  const [planCardOpen, setPlanCardOpen] = useState(() =>
+    Boolean(parsedPlan?.ok && parsedPlan.plan && parsedPlan.plan.steps.length <= 10),
+  )
   useEffect(() => {
-    if (defaultOpen !== undefined) setOpen(defaultOpen)
-  }, [defaultOpen])
+    if (!isPlanTool && defaultOpen !== undefined) setOpen(defaultOpen)
+  }, [defaultOpen, isPlanTool])
   const [copiedOut, setCopiedOut] = useState(false)
   const [copiedPlan, setCopiedPlan] = useState(false)
   const { serverId, tool } = splitToolName(call.name)
   const serverName = useStore((s) => (serverId ? s.servers.find((c) => c.id === serverId)?.name : undefined))
   const isHandoffTool = call.name === 'exit_plan_mode' || call.name === 'request_plan_review'
-  const isPlanTool = call.name === UPDATE_PLAN_TOOL_NAME
-  const parsedPlan = isPlanTool ? parsePlanInput(call.input ?? {}, 0) : null
   const displayToolName =
     call.name === 'exit_plan_mode'
       ? ft('orchestrator.tool.handoff')
@@ -287,6 +296,65 @@ export function ToolRow({
 
   const isBrowserTool = BROWSER_TOOLS.has(call.name)
   const previewShot = isBrowserTool && images?.length ? images[0] : undefined
+
+  if (isPlanTool && status !== 'error' && parsedPlan?.ok && parsedPlan.plan && isLatestPlanInTurn && !turnBusy) {
+    const plan = parsedPlan.plan
+    const stats = getPlanStats(plan)
+    const stateCls = stats.hasFailure ? 'is-failed' : stats.isAllDone ? 'is-done' : 'is-pending'
+    const LeadIcon = stats.hasFailure ? AlertCircle : stats.isAllDone ? CheckCircle2 : ListChecks
+    const subtitle = plan.focus ?? (stats.isAllDone ? ft('plan.completed') : stats.activeStep?.title ?? '')
+    return (
+      <div className={`codex-plan-card ${stateCls}${planCardOpen ? ' is-open' : ''}`}>
+        <button
+          type="button"
+          className="codex-plan-head"
+          onClick={() => setPlanCardOpen((v) => !v)}
+          aria-expanded={planCardOpen}
+        >
+          <LeadIcon size={14} className="codex-plan-lead" />
+          <span className="codex-plan-kicker">{ft('plan.title')}</span>
+          {subtitle && <span className="codex-plan-title">{subtitle}</span>}
+          <span className="codex-plan-count">
+            <span>{ft('plan.stepsProgress', { done: stats.done, total: stats.total })}</span>
+            <span className="codex-plan-pct">{stats.percent}%</span>
+          </span>
+          <ChevronDown size={13} className={`codex-plan-chev${planCardOpen ? ' open' : ''}`} />
+        </button>
+        <div className="codex-plan-rail" aria-hidden="true">
+          <div className="codex-plan-fill" style={{ width: `${stats.percent}%` }} />
+        </div>
+        <div className={`codex-plan-expand${planCardOpen ? ' open' : ''}`} aria-hidden={!planCardOpen}>
+          <div className="codex-plan-expand-inner">
+            {plan.explanation && (
+              <div className="codex-plan-note">
+                <span className="plan-dock-note-label">{ft('plan.note')}:</span>
+                <span>{plan.explanation}</span>
+              </div>
+            )}
+            <ol className="plan-steps codex-plan-steps">
+              {plan.steps.map((step, i) => (
+                <li key={`${i}-${step.title}`} className={`plan-step is-${step.status}`}>
+                  {step.status === 'done' ? (
+                    <CheckCircle2 size={13} className="plan-step-icon is-done" />
+                  ) : step.status === 'in_progress' ? (
+                    <CircleDot size={13} className="plan-step-icon is-paused" />
+                  ) : step.status === 'failed' ? (
+                    <XCircle size={13} className="plan-step-icon is-failed" />
+                  ) : step.status === 'skipped' ? (
+                    <MinusCircle size={13} className="plan-step-icon is-skipped" />
+                  ) : (
+                    <Circle size={13} className="plan-step-icon is-pending" />
+                  )}
+                  <span className="plan-step-index">{String(i + 1).padStart(2, '0')}</span>
+                  <span className="plan-step-title">{step.title}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className={`tool-row tool-${status}${isHandoffTool ? ' tool-row-handoff' : ''}`}>

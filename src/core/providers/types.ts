@@ -1,4 +1,4 @@
-import type { Message, ReasoningEffort, ResponsesReasoning, ThinkingBlock, TokenUsage, ToolCall } from '../../shared/types.ts'
+import type { Message, ReasoningEffort, ResponseTelemetry, ResponsesReasoning, ThinkingBlock, TokenUsage, ToolCall } from '../../shared/types.ts'
 
 export interface ToolDef {
   name: string
@@ -38,6 +38,7 @@ export interface ChatResult {
   /** Set when the model refused. The turn must end without running any tools. */
   refusal?: string
   usage?: TokenUsage
+  telemetry?: ResponseTelemetry
 }
 
 export interface ProviderEndpoint {

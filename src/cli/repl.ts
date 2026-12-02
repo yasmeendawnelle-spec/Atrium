@@ -20,6 +20,7 @@ import {
   normalizeContextWindowTokens,
   resolveEffectiveContextLimit,
 } from '../shared/types.ts'
+import { resolveConversationTarget } from '../shared/orchestrator.ts'
 import type { ParsedCliArgs } from './args.ts'
 import {
   buildInitPrompt,
@@ -29,6 +30,7 @@ import {
   expandFileMentions,
   exportConversationMarkdown,
   handleAccountCommand,
+  handleAgentsCommand,
   handleCommitCommand,
   handleConfigCommand,
   handleEffortCommand,
@@ -44,6 +46,7 @@ import {
   handlePolicyCommand,
   handlePreviewCommand,
   handleProviderCommand,
+  handleReviewCommand,
   handleSkillsCommand,
   handleUsageCommand,
   resolveExistingDirectory,
@@ -115,10 +118,12 @@ const SLASH_COMMANDS: readonly ComposerCommandItem[] = [
   { cmd: '/mcp', hint: 'Manage and test MCP servers' },
   { cmd: '/plugin', hint: 'Manage, discover, and import plugins' },
   { cmd: '/skills', hint: 'Browse and toggle skills' },
+  { cmd: '/agents', hint: 'Browse and toggle custom subagents (.claude/agents & .atrium/agents)' },
   { cmd: '/memory', hint: 'View, add, search, or remove memories' },
   { cmd: '/git', hint: 'Inspect Git status or switch/create branches' },
   { cmd: '/commit', hint: 'Stage and commit workspace changes' },
   { cmd: '/diff', hint: 'Inspect uncommitted & checkpointed file diffs' },
+  { cmd: '/review', hint: 'Run AI Code Review on uncommitted or branch changes' },
   { cmd: '/undo', hint: 'Revert last user turn and checkpointed file edits' },
   { cmd: '/rewind', hint: 'Alias for /undo — rewind last user turn & file edits' },
   { cmd: '/new', hint: 'Start a fresh conversation' },
@@ -513,11 +518,27 @@ export async function runInteractiveRepl(
     })
 
   const syncConversationProvider = async (providerId: string): Promise<void> => {
+    const providerModel = runtime.settings.getProvider(providerId)?.model
+    if (providerModel) {
+      await syncConversationModel(providerId, providerModel)
+      return
+    }
     const meta = await runtime.chats.setProvider(conversation.id, providerId)
     conversation = {
       ...conversation,
       providerId: meta.providerId,
+      model: meta.model,
       updatedAt: meta.updatedAt,
+    }
+  }
+
+  const syncConversationModel = async (providerId: string, model: string): Promise<void> => {
+    const meta = await runtime.chats.setModel(conversation.id, providerId, model).catch(() => null)
+    conversation = {
+      ...conversation,
+      providerId: meta?.providerId ?? providerId,
+      model: meta?.model ?? model,
+      ...(meta?.updatedAt ? { updatedAt: meta.updatedAt } : {}),
     }
   }
 
@@ -592,7 +613,12 @@ export async function runInteractiveRepl(
       detectInstructionFiles(ws).catch(() => []),
     ])
     const settings = runtime.settings.get()
-    const provider = runtime.settings.activeProvider()
+    const resolvedTarget = resolveConversationTarget(
+      runtime.settings.listProviders(),
+      settings.activeProviderId,
+      conversation,
+    )
+    const provider = resolvedTarget ? { ...resolvedTarget.provider, model: resolvedTarget.model } : runtime.settings.activeProvider()
     const acc = runtime.account.getState()
     const mcpStatuses = runtime.mcp.statuses()
     const mcpConnected = mcpStatuses.filter((m) => m.state === 'connected').length
@@ -826,7 +852,12 @@ export async function runInteractiveRepl(
 
       case '/status': {
         const settings = runtime.settings.get()
-        const provider = runtime.settings.activeProvider()
+        const resolvedTarget = resolveConversationTarget(
+          runtime.settings.listProviders(),
+          settings.activeProviderId,
+          conversation,
+        )
+        const provider = resolvedTarget ? { ...resolvedTarget.provider, model: resolvedTarget.model } : runtime.settings.activeProvider()
         const acc = runtime.account.getState()
         const limit = resolveEffectiveContextLimit(provider?.model, settings.contextWindowTokens)
         const mcpStatuses = runtime.mcp.statuses()
@@ -868,17 +899,23 @@ export async function runInteractiveRepl(
       case '/model': {
         if (!arg) {
           const providers = runtime.settings.listProviders()
-          const active = runtime.settings.activeProvider()
+          const resolvedTarget = resolveConversationTarget(
+            providers,
+            runtime.settings.get().activeProviderId,
+            conversation,
+          )
+          const activeId = resolvedTarget?.provider.id
+          const activeModel = resolvedTarget?.model
           if (providers.length === 0) {
             stdout.write('No providers configured. Run /login or /provider add.\n')
             return 'continue'
           }
           if (!isTty) {
             for (const p of providers) {
-              const isActiveProvider = active?.id === p.id
+              const isActiveProvider = activeId === p.id
               stdout.write(`${isActiveProvider ? palette.accent('* ') : '  '}${palette.bold(p.name)} (${p.protocol}):\n`)
               for (const m of p.models?.length ? p.models : [p.model]) {
-                const selected = isActiveProvider && p.model === m
+                const selected = isActiveProvider && activeModel === m
                 stdout.write(`    ${selected ? palette.green(`● ${m}`) : palette.dim(`  ${m}`)}\n`)
               }
             }
@@ -888,7 +925,7 @@ export async function runInteractiveRepl(
           let initialIndex = 0
           for (const p of providers) {
             for (const m of p.models?.length ? p.models : [p.model]) {
-              if (active?.id === p.id && p.model === m) {
+              if (activeId === p.id && activeModel === m) {
                 initialIndex = choices.length
               }
               choices.push({
@@ -909,11 +946,11 @@ export async function runInteractiveRepl(
           })
           if (!picked) return 'continue'
           const selected = await runtime.selectModel(picked.model, picked.providerId)
-          await syncConversationProvider(selected.provider.id)
+          await syncConversationModel(selected.provider.id, selected.model)
           return 'continue'
         }
         const selected = await runtime.selectModel(arg)
-        await syncConversationProvider(selected.provider.id)
+        await syncConversationModel(selected.provider.id, selected.model)
         stdout.write(`Active model set to ${palette.green(selected.model)} (${selected.provider.name}).\n`)
         return 'continue'
       }
@@ -1200,6 +1237,28 @@ export async function runInteractiveRepl(
       case '/skills':
         await handleSkillsCommand(runtime, commandIo)
         return 'continue'
+
+      case '/agents':
+        await handleAgentsCommand(runtime, arg, commandIo)
+        return 'continue'
+
+      case '/review': {
+        runtime.assertReady()
+        const fixPrompt = await handleReviewCommand(runtime, conversation, arg, commandIo)
+        if (fixPrompt) {
+          turnActive = true
+          updateWindowTitle(true)
+          try {
+            await runtime.runTurn(conversation, fixPrompt)
+            const latest = await runtime.chats.get(conversation.id)
+            if (latest) conversation = latest
+          } finally {
+            turnActive = false
+            updateWindowTitle(false)
+          }
+        }
+        return 'continue'
+      }
 
       case '/memory':
         await handleMemoryCommand(runtime, arg, commandIo)

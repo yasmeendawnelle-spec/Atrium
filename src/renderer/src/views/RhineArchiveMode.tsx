@@ -98,6 +98,8 @@ export function RhineArchiveMode({ onClose }: Props) {
           platformSessions,
           platformSessionsById: {},
           platformActiveSessionId: null,
+          pinnedApps: [],
+          ideStatus: null,
           toast: null,
         },
         requestExitWithConfirm,

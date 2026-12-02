@@ -480,6 +480,9 @@ export const responsesAdapter: ProviderAdapter = {
       }
     }
 
+    if (req.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
     if (!sawTerminal) {
       return {
         text,

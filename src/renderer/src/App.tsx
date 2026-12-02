@@ -29,6 +29,7 @@ const ConnectionsView = lazy(() => import('./views/ConnectionsView.tsx').then((m
 const KnowledgeView = lazy(() => import('./views/KnowledgeView.tsx').then((m) => ({ default: m.KnowledgeView })))
 const MarketView = lazy(() => import('./views/MarketView.tsx').then((m) => ({ default: m.MarketView })))
 const PlatformView = lazy(() => import('./views/PlatformView.tsx').then((m) => ({ default: m.PlatformView })))
+const AppsView = lazy(() => import('./views/AppsView.tsx').then((m) => ({ default: m.AppsView })))
 const RhineArchiveMode = lazy(() => import('./views/RhineArchiveMode.tsx').then((m) => ({ default: m.RhineArchiveMode })))
 const SettingsModal = lazy(() => import('./views/SettingsView.tsx').then((m) => ({ default: m.SettingsModal })))
 const Onboarding = lazy(() => import('./views/Onboarding.tsx').then((m) => ({ default: m.Onboarding })))
@@ -371,6 +372,7 @@ export function App() {
             {view === 'automations' && <AutomationsView />}
             {view === 'knowledge' && <KnowledgeView />}
             {view === 'platform' && <PlatformView />}
+            {view === 'apps' && <AppsView />}
           </Suspense>
         )}
       </main>

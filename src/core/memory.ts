@@ -1,6 +1,7 @@
 // Cross-session persistent user and project memory store.
 import { join, resolve } from 'node:path'
-import type { Conversation, MemoryCategory, MemoryDraft, MemoryItem, MemoryScope } from '../shared/types.ts'
+import type { Conversation, MemoryCategory, MemoryDraft, MemoryItem, MemoryScope, ProviderConfig } from '../shared/types.ts'
+import { resolveConversationTarget } from '../shared/orchestrator.ts'
 import { chat, endpointFor } from './providers/index.ts'
 import type { SettingsStore } from './settings.ts'
 import { newId, readJson, writeJson } from './store.ts'
@@ -162,7 +163,11 @@ export class MemoryStore {
     return lines.length > 3 ? lines.join('\n') : undefined
   }
 
-  async extractFromConversation(settings: SettingsStore, conversation: Conversation): Promise<MemoryItem[]> {
+  async extractFromConversation(
+    settings: SettingsStore,
+    conversation: Conversation,
+    onBeforeModelCall?: (provider: ProviderConfig, model: string) => Promise<void>,
+  ): Promise<MemoryItem[]> {
     const recent = conversation.messages
       .filter((m): m is Extract<Conversation['messages'][number], { role: 'user' | 'assistant' }> => m.role === 'user' || m.role === 'assistant')
       .slice(-12)
@@ -171,21 +176,25 @@ export class MemoryStore {
     if (!recent.trim()) return []
 
     const candidates: Array<{ content: string; category: MemoryCategory; scope: MemoryScope }> = []
-    const provider = settings.activeProvider()
+    const providers = typeof settings.listProviders === 'function' ? settings.listProviders() : []
+    const resolved = resolveConversationTarget(providers, settings.get().activeProviderId, conversation)
+    const provider = resolved?.provider ?? settings.activeProvider()
+    const targetModel = resolved?.model ?? provider?.model ?? ''
     const existingList = this.list(conversation.workspace)
       .slice(0, 20)
       .map((m) => `- ${m.content}`)
       .join('\n')
 
-    if (provider && (provider.hasKey || /^https?:\/\/(localhost|127\.)/.test(provider.baseUrl))) {
+    if (provider && targetModel && (provider.hasKey || /^https?:\/\/(localhost|127\.)/.test(provider.baseUrl))) {
       try {
+        await onBeforeModelCall?.(provider, targetModel)
         const apiKey = await settings.providerKey(provider.id)
         const endpoint = endpointFor(provider, apiKey)
         const res = await chat(
           provider.protocol,
           endpoint,
           {
-            model: provider.model,
+            model: targetModel,
             system:
               'Extract up to 4 durable, high-signal facts, coding/workflow preferences, or project decisions worth remembering in future conversations. Skip ephemeral tasks. Return strictly a JSON array of objects: [{"content": string, "category": "preference"|"fact"|"workflow"|"decision", "scope": "global"|"workspace"}]. Return [] if nothing durable.',
             messages: [

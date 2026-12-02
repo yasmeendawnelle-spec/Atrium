@@ -1,9 +1,35 @@
 import type { CoreMethod, CoreMethods } from '@shared/ipc.ts'
 import type { BrowserViewLayout } from '@shared/types.ts'
 
+let settingsMutationSeq = 0
+let providersMutationSeq = 0
+
+export function getSettingsMutationSeq(): number {
+  return settingsMutationSeq
+}
+
+export function getProvidersMutationSeq(): number {
+  return providersMutationSeq
+}
+
 /** Typed call into the core process. Rejections carry a readable message. */
 export function call<M extends CoreMethod>(method: M, ...args: Parameters<CoreMethods[M]>): Promise<Awaited<ReturnType<CoreMethods[M]>>> {
-  return window.atrium.call(method, ...args) as Promise<Awaited<ReturnType<CoreMethods[M]>>>
+  const touchesSettings = method === 'settings.update' || method === 'providers.selectModel' || method === 'providers.remove'
+  const touchesProviders =
+    method === 'providers.selectModel' ||
+    method === 'providers.save' ||
+    method === 'providers.setModels' ||
+    method === 'providers.remove'
+  if (touchesSettings) settingsMutationSeq++
+  if (touchesProviders) providersMutationSeq++
+  const p = window.atrium.call(method, ...args) as Promise<Awaited<ReturnType<CoreMethods[M]>>>
+  if (touchesSettings || touchesProviders) {
+    return p.finally(() => {
+      if (touchesSettings) settingsMutationSeq++
+      if (touchesProviders) providersMutationSeq++
+    })
+  }
+  return p
 }
 
 export const shell = {
@@ -22,6 +48,11 @@ export const shell = {
   setTitleBarTheme: (dark: boolean) => window.atrium.shell.setTitleBarTheme(dark),
   pathForFile: (file: unknown) => window.atrium.shell.pathForFile(file),
   stageArtifact: (html: string) => window.atrium.shell.stageArtifact(html),
+  openArtifactApp: (appId: string, opts?: { title?: string; alwaysOnTop?: boolean }) =>
+    window.atrium.shell.openArtifactApp(appId, opts),
+  closeArtifactApp: (appId: string) => window.atrium.shell.closeArtifactApp(appId),
+  setArtifactAppAlwaysOnTop: (appId: string, alwaysOnTop: boolean) =>
+    window.atrium.shell.setArtifactAppAlwaysOnTop(appId, alwaysOnTop),
   captureScreen: () => window.atrium.shell.captureScreen(),
   quickOpenChat: (conversationId: string) => window.atrium.shell.quickOpenChat(conversationId),
   quickHide: () => window.atrium.shell.quickHide(),

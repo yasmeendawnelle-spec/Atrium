@@ -8,6 +8,12 @@ files:
   - package.json
   - build/icon.png
   - build/icon.ico
+extraResources:
+  - from: extensions/vscode-atrium
+    to: extensions/vscode-atrium
+    filter:
+      - "**/*"
+      - "!node_modules/**"
 asar: true
 win:
   target:

@@ -26,7 +26,7 @@ export const COMPUTER_TOOLS: ToolInfo[] = [
   {
     name: 'desktop_screenshot',
     description:
-      'Capture the current OS desktop screen image, cursor coordinates, display list, and visible application windows. Returned coordinates `(x, y)` from `0..shotWidth-1` and `0..shotHeight-1` map directly to `desktop_mouse`.',
+      'Capture the current OS desktop screen image, Atrium virtual cursor coordinates, display list, and visible application windows. Returned coordinates `(x, y)` from `0..shotWidth-1` and `0..shotHeight-1` map directly to `desktop_mouse`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -41,7 +41,7 @@ export const COMPUTER_TOOLS: ToolInfo[] = [
   {
     name: 'desktop_mouse',
     description:
-      'Move, click, double-click, right-click, drag, or scroll the OS mouse cursor using the screenshot pixel coordinates (`x`, `y`) reported by `desktop_screenshot`. Automatically returns an updated screenshot unless `captureAfter: false`.',
+      'Move, click, double-click, right-click, drag, or scroll Atrium’s dedicated virtual desktop cursor using the screenshot pixel coordinates (`x`, `y`) reported by `desktop_screenshot`, without moving or hijacking the user’s physical OS mouse. Automatically returns an updated screenshot unless `captureAfter: false`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -132,6 +132,7 @@ export interface ComputerHostBridge {
   window(input: DesktopWindowInput): Promise<DesktopSnapshot>
   wait(opts?: { seconds?: number; displayIndex?: number }): Promise<DesktopSnapshot>
   setHud(state: ComputerUseHudState): Promise<void>
+  abort?(): Promise<void>
 }
 
 export function formatDesktopSnapshotText(snap: DesktopSnapshot): string {
@@ -152,10 +153,11 @@ export function formatDesktopSnapshotText(snap: DesktopSnapshot): string {
         snap.displays.map((d) => `#${d.index}${d.primary ? '*' : ''} ${d.shotWidth}x${d.shotHeight}`).join(', '),
     )
   }
+  const actionTag = snap.cursor.action && snap.cursor.action !== 'idle' ? ` [${snap.cursor.action}]` : ''
   lines.push(
     snap.cursor.inDisplay
-      ? `Cursor: (${snap.cursor.x}, ${snap.cursor.y})`
-      : `Cursor: (${snap.cursor.x}, ${snap.cursor.y}) [outside display #${snap.displayIndex}]`,
+      ? `Atrium Cursor: (${snap.cursor.x}, ${snap.cursor.y})${actionTag}`
+      : `Atrium Cursor: (${snap.cursor.x}, ${snap.cursor.y})${actionTag} [outside display #${snap.displayIndex}]`,
   )
   if (snap.error) lines.push(`Error: ${snap.error}`)
   if (snap.windows.length > 0) {

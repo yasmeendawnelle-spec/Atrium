@@ -406,12 +406,57 @@ public static class AtriumDesktopHost {
   const uint KEYEVENTF_KEYUP = 0x0002;
   const uint KEYEVENTF_UNICODE = 0x0004;
 
+  const uint WM_NCHITTEST = 0x0084;
+  const uint WM_SYSCOMMAND = 0x0112;
+  const uint WM_NCLBUTTONDOWN = 0x00A1;
+  const uint WM_NCLBUTTONUP = 0x00A2;
+  const uint WM_MOUSEMOVE = 0x0200;
+  const uint WM_LBUTTONDOWN = 0x0201;
+  const uint WM_LBUTTONUP = 0x0202;
+  const uint WM_LBUTTONDBLCLK = 0x0203;
+  const uint WM_RBUTTONDOWN = 0x0204;
+  const uint WM_RBUTTONUP = 0x0205;
+  const uint WM_MBUTTONDOWN = 0x0207;
+  const uint WM_MBUTTONUP = 0x0208;
+  const uint WM_MOUSEWHEEL = 0x020A;
+  const uint WM_MOUSEHWHEEL = 0x020E;
+
+  const int MK_LBUTTON = 0x0001;
+  const int MK_RBUTTON = 0x0002;
+  const int MK_MBUTTON = 0x0010;
+
+  const int HTCLIENT = 1;
+  const int HTCAPTION = 2;
+  const int HTMINBUTTON = 8;
+  const int HTMAXBUTTON = 9;
+  const int HTCLOSE = 20;
+  const int SC_CLOSE = 0xF060;
+
+  const uint CWP_SKIPINVISIBLE = 0x0001;
+  const uint CWP_SKIPDISABLED = 0x0002;
+  const uint CWP_SKIPTRANSPARENT = 0x0004;
+  const uint GA_ROOT = 2;
+  const uint SMTO_ABORTIFHUNG = 0x0002;
+  const uint SWP_NOSIZE = 0x0001;
+  const uint SWP_NOZORDER = 0x0004;
+  const uint SWP_NOACTIVATE = 0x0010;
+  const int GCL_STYLE = -26;
+  const int CS_DBLCLKS = 0x0008;
+
   [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
   [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
-  [DllImport("user32.dll")] static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT lpPoint);
   [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT Point);
+  [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr hwndParent, POINT pt, uint uFlags);
+  [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+  [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll", EntryPoint = "GetClassLong")] static extern uint GetClassLong32(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll", EntryPoint = "GetClassLongPtr")] static extern IntPtr GetClassLongPtr64(IntPtr hWnd, int nIndex);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
   delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
@@ -452,40 +497,55 @@ public static class AtriumDesktopHost {
     }
   }
 
-  static void SendMouseMove(int x, int y) {
-    SetCursorPos(x, y);
-    int vLeft = GetSystemMetrics(76);
-    int vTop = GetSystemMetrics(77);
-    int vW = Math.Max(1, GetSystemMetrics(78) - 1);
-    int vH = Math.Max(1, GetSystemMetrics(79) - 1);
-    int ax = (int)Math.Round((x - vLeft) * 65535.0 / vW);
-    int ay = (int)Math.Round((y - vTop) * 65535.0 / vH);
-    INPUT[] inp = new INPUT[1];
-    inp[0].type = INPUT_MOUSE;
-    inp[0].u.mi.dx = ax;
-    inp[0].u.mi.dy = ay;
-    inp[0].u.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    DispatchInput(inp);
+  static IntPtr MakeLParam(int lo, int hi) {
+    return new IntPtr(((hi & 0xFFFF) << 16) | (lo & 0xFFFF));
   }
 
-  static void SendMouseFlags(uint flags, int data) {
-    INPUT[] inp = new INPUT[1];
-    inp[0].type = INPUT_MOUSE;
-    inp[0].u.mi.mouseData = unchecked((uint)data);
-    inp[0].u.mi.dwFlags = flags;
-    DispatchInput(inp);
+  static IntPtr MakeWheelWParam(int delta, int keyFlags) {
+    int hi = ((short)delta) & 0xFFFF;
+    return new IntPtr((hi << 16) | (keyFlags & 0xFFFF));
   }
 
-  static uint DownFlag(string button) {
-    if (button == "right") return MOUSEEVENTF_RIGHTDOWN;
-    if (button == "middle") return MOUSEEVENTF_MIDDLEDOWN;
-    return MOUSEEVENTF_LEFTDOWN;
+  static bool HasDoubleClickStyle(IntPtr hWnd) {
+    try {
+      long style = IntPtr.Size == 8
+        ? GetClassLongPtr64(hWnd, GCL_STYLE).ToInt64()
+        : (long)GetClassLong32(hWnd, GCL_STYLE);
+      return (style & CS_DBLCLKS) != 0;
+    } catch {
+      return false;
+    }
   }
 
-  static uint UpFlag(string button) {
-    if (button == "right") return MOUSEEVENTF_RIGHTUP;
-    if (button == "middle") return MOUSEEVENTF_MIDDLEUP;
-    return MOUSEEVENTF_LEFTUP;
+  static IntPtr ResolveTargetWindow(POINT screenPt) {
+    IntPtr cur = WindowFromPoint(screenPt);
+    if (cur == IntPtr.Zero) return IntPtr.Zero;
+    for (int depth = 0; depth < 16; depth++) {
+      POINT clientPt = screenPt;
+      if (!ScreenToClient(cur, ref clientPt)) break;
+      IntPtr child = ChildWindowFromPointEx(cur, clientPt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+      if (child == IntPtr.Zero || child == cur) break;
+      cur = child;
+    }
+    return cur;
+  }
+
+  static uint DownMsg(string button) {
+    if (button == "right") return WM_RBUTTONDOWN;
+    if (button == "middle") return WM_MBUTTONDOWN;
+    return WM_LBUTTONDOWN;
+  }
+
+  static uint UpMsg(string button) {
+    if (button == "right") return WM_RBUTTONUP;
+    if (button == "middle") return WM_MBUTTONUP;
+    return WM_LBUTTONUP;
+  }
+
+  static int ButtonMk(string button) {
+    if (button == "right") return MK_RBUTTON;
+    if (button == "middle") return MK_MBUTTON;
+    return MK_LBUTTON;
   }
 
   public static int[] Cursor() {
@@ -495,85 +555,151 @@ public static class AtriumDesktopHost {
     return new int[] { p.X, p.Y };
   }
 
+  // Cursorless Win32 virtual pointer dispatch: targets the exact HWND under (x, y) via
+  // WindowFromPoint + ChildWindowFromPointEx + PostMessage without calling SetCursorPos or hijacking physical mouse.
   public static void Mouse(string action, int x, int y, int endX, int endY, int deltaX, int deltaY, string button) {
     Init();
     string btn = string.IsNullOrEmpty(button) ? "left" : button;
+    POINT pt;
+    pt.X = x;
+    pt.Y = y;
+    IntPtr target = ResolveTargetWindow(pt);
+    if (target == IntPtr.Zero) return;
+
+    IntPtr topHwnd = GetAncestor(target, GA_ROOT);
+    if (topHwnd == IntPtr.Zero) topHwnd = target;
+
+    if (action != "move" && action != "scroll" && action != "up" && topHwnd != IntPtr.Zero) {
+      if (GetForegroundWindow() != topHwnd) {
+        FocusWindow(topHwnd.ToInt64());
+        Thread.Sleep(15);
+      }
+    }
+
+    IntPtr hitRes;
+    IntPtr screenLParam = MakeLParam(x, y);
+    IntPtr hitOk = SendMessageTimeout(target, WM_NCHITTEST, IntPtr.Zero, screenLParam, SMTO_ABORTIFHUNG, 120, out hitRes);
+    int hit = hitOk != IntPtr.Zero ? hitRes.ToInt32() : HTCLIENT;
+
+    if (hit != HTCLIENT && hit > 0 && action != "move" && action != "scroll") {
+      if (action == "click") {
+        if (hit == HTCLOSE) {
+          PostMessage(topHwnd, WM_SYSCOMMAND, new IntPtr(SC_CLOSE), screenLParam);
+          return;
+        }
+        if (hit == HTMINBUTTON) {
+          ShowWindow(topHwnd, 6);
+          return;
+        }
+        if (hit == HTMAXBUTTON) {
+          ShowWindow(topHwnd, IsZoomed(topHwnd) ? 9 : 3);
+          return;
+        }
+        PostMessage(target, WM_NCLBUTTONDOWN, new IntPtr(hit), screenLParam);
+        Thread.Sleep(16);
+        PostMessage(target, WM_NCLBUTTONUP, new IntPtr(hit), screenLParam);
+        return;
+      }
+      if (action == "double_click" && hit == HTCAPTION) {
+        ShowWindow(topHwnd, IsZoomed(topHwnd) ? 9 : 3);
+        return;
+      }
+      if (action == "drag" && hit == HTCAPTION) {
+        RECT winRect;
+        if (GetWindowRect(topHwnd, out winRect)) {
+          int steps = 8;
+          for (int i = 1; i <= steps; i++) {
+            int nx = winRect.Left + (int)Math.Round((endX - x) * (double)i / steps);
+            int ny = winRect.Top + (int)Math.Round((endY - y) * (double)i / steps);
+            SetWindowPos(topHwnd, IntPtr.Zero, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            Thread.Sleep(14);
+          }
+          return;
+        }
+      }
+    }
+
+    POINT cpt = pt;
+    ScreenToClient(target, ref cpt);
+    IntPtr lParam = MakeLParam(cpt.X, cpt.Y);
+
     if (action == "move") {
-      SendMouseMove(x, y);
+      PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
       return;
     }
-    POINT prevPt;
-    bool hasPrev = GetCursorPos(out prevPt);
     if (action == "click") {
-      SendMouseMove(x, y);
-      Thread.Sleep(15);
-      SendMouseFlags(MOUSEEVENTF_LEFTDOWN, 0);
-      Thread.Sleep(15);
-      SendMouseFlags(MOUSEEVENTF_LEFTUP, 0);
-      if (hasPrev) { Thread.Sleep(15); SetCursorPos(prevPt.X, prevPt.Y); }
+      PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+      Thread.Sleep(12);
+      PostMessage(target, DownMsg(btn), new IntPtr(ButtonMk(btn)), lParam);
+      Thread.Sleep(18);
+      PostMessage(target, UpMsg(btn), IntPtr.Zero, lParam);
       return;
     }
     if (action == "double_click") {
-      SendMouseMove(x, y);
-      Thread.Sleep(15);
-      SendMouseFlags(MOUSEEVENTF_LEFTDOWN, 0);
-      SendMouseFlags(MOUSEEVENTF_LEFTUP, 0);
-      Thread.Sleep(45);
-      SendMouseFlags(MOUSEEVENTF_LEFTDOWN, 0);
-      SendMouseFlags(MOUSEEVENTF_LEFTUP, 0);
-      if (hasPrev) { Thread.Sleep(15); SetCursorPos(prevPt.X, prevPt.Y); }
+      PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+      Thread.Sleep(10);
+      PostMessage(target, WM_LBUTTONDOWN, new IntPtr(MK_LBUTTON), lParam);
+      PostMessage(target, WM_LBUTTONUP, IntPtr.Zero, lParam);
+      Thread.Sleep(28);
+      uint secondDown = HasDoubleClickStyle(target) ? WM_LBUTTONDBLCLK : WM_LBUTTONDOWN;
+      PostMessage(target, secondDown, new IntPtr(MK_LBUTTON), lParam);
+      Thread.Sleep(14);
+      PostMessage(target, WM_LBUTTONUP, IntPtr.Zero, lParam);
       return;
     }
     if (action == "right_click") {
-      SendMouseMove(x, y);
-      Thread.Sleep(15);
-      SendMouseFlags(MOUSEEVENTF_RIGHTDOWN, 0);
-      Thread.Sleep(15);
-      SendMouseFlags(MOUSEEVENTF_RIGHTUP, 0);
-      if (hasPrev) { Thread.Sleep(15); SetCursorPos(prevPt.X, prevPt.Y); }
+      PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+      Thread.Sleep(12);
+      PostMessage(target, WM_RBUTTONDOWN, new IntPtr(MK_RBUTTON), lParam);
+      Thread.Sleep(18);
+      PostMessage(target, WM_RBUTTONUP, IntPtr.Zero, lParam);
       return;
     }
     if (action == "middle_click") {
-      SendMouseMove(x, y);
-      Thread.Sleep(15);
-      SendMouseFlags(MOUSEEVENTF_MIDDLEDOWN, 0);
-      Thread.Sleep(15);
-      SendMouseFlags(MOUSEEVENTF_MIDDLEUP, 0);
-      if (hasPrev) { Thread.Sleep(15); SetCursorPos(prevPt.X, prevPt.Y); }
+      PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+      Thread.Sleep(12);
+      PostMessage(target, WM_MBUTTONDOWN, new IntPtr(MK_MBUTTON), lParam);
+      Thread.Sleep(18);
+      PostMessage(target, WM_MBUTTONUP, IntPtr.Zero, lParam);
       return;
     }
     if (action == "down") {
-      SendMouseMove(x, y);
-      Thread.Sleep(10);
-      SendMouseFlags(DownFlag(btn), 0);
+      PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+      Thread.Sleep(8);
+      PostMessage(target, DownMsg(btn), new IntPtr(ButtonMk(btn)), lParam);
       return;
     }
     if (action == "up") {
-      SendMouseMove(x, y);
-      Thread.Sleep(10);
-      SendMouseFlags(UpFlag(btn), 0);
+      PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+      Thread.Sleep(8);
+      PostMessage(target, UpMsg(btn), IntPtr.Zero, lParam);
       return;
     }
     if (action == "drag") {
-      SendMouseMove(x, y);
-      Thread.Sleep(20);
-      SendMouseFlags(DownFlag(btn), 0);
+      int btnMk = ButtonMk(btn);
+      PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+      Thread.Sleep(16);
+      PostMessage(target, DownMsg(btn), new IntPtr(btnMk), lParam);
       int steps = 10;
       for (int i = 1; i <= steps; i++) {
-        int ix = x + (int)Math.Round((endX - x) * (double)i / steps);
-        int iy = y + (int)Math.Round((endY - y) * (double)i / steps);
-        SendMouseMove(ix, iy);
+        POINT spt;
+        spt.X = x + (int)Math.Round((endX - x) * (double)i / steps);
+        spt.Y = y + (int)Math.Round((endY - y) * (double)i / steps);
+        ScreenToClient(target, ref spt);
+        PostMessage(target, WM_MOUSEMOVE, new IntPtr(btnMk), MakeLParam(spt.X, spt.Y));
         Thread.Sleep(14);
       }
-      SendMouseFlags(UpFlag(btn), 0);
+      POINT endPt;
+      endPt.X = endX;
+      endPt.Y = endY;
+      ScreenToClient(target, ref endPt);
+      PostMessage(target, UpMsg(btn), IntPtr.Zero, MakeLParam(endPt.X, endPt.Y));
       return;
     }
     if (action == "scroll") {
-      SendMouseMove(x, y);
-      Thread.Sleep(15);
-      if (deltaY != 0) SendMouseFlags(MOUSEEVENTF_WHEEL, -deltaY);
-      if (deltaX != 0) SendMouseFlags(MOUSEEVENTF_HWHEEL, deltaX);
-      if (hasPrev) { Thread.Sleep(15); SetCursorPos(prevPt.X, prevPt.Y); }
+      PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+      if (deltaY != 0) PostMessage(target, WM_MOUSEWHEEL, MakeWheelWParam(-deltaY, 0), screenLParam);
+      if (deltaX != 0) PostMessage(target, WM_MOUSEHWHEEL, MakeWheelWParam(deltaX, 0), screenLParam);
       return;
     }
   }
@@ -799,11 +925,30 @@ function modMask(mods) {
   return mask;
 }
 
-function sendMouse(type, x, y, btn) {
+function findWindowPidAt(x, y) {
+  var listRef = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, $.kCGNullWindowID);
+  var items = ObjC.deepUnwrap(listRef) || [];
+  for (var i = 0; i < items.length; i++) {
+    var w = items[i];
+    if (!w || Number(w.kCGWindowLayer || 0) !== 0) continue;
+    var b = w.kCGWindowBounds || {};
+    var wx = Number(b.X || 0);
+    var wy = Number(b.Y || 0);
+    var ww = Number(b.Width || 0);
+    var wh = Number(b.Height || 0);
+    if (ww < 20 || wh < 20) continue;
+    if (x >= wx && x <= wx + ww && y >= wy && y <= wy + wh) {
+      return Number(w.kCGWindowOwnerPID || 0);
+    }
+  }
+  return 0;
+}
+
+function sendMouse(pid, type, x, y, btn) {
   var pt = $.CGPointMake(x, y);
   var ev = $.CGEventCreateMouseEvent(null, type, pt, btn);
-  if (ev) {
-    $.CGEventPost($.kCGHIDEventTap, ev);
+  if (ev && pid > 0) {
+    $.CGEventPostToPid(pid, ev);
   }
 }
 
@@ -867,8 +1012,17 @@ function run() {
     var cgBtn = button === 'right' ? $.kCGMouseButtonRight : button === 'middle' ? $.kCGMouseButtonCenter : $.kCGMouseButtonLeft;
     var downType = button === 'right' ? $.kCGEventRightMouseDown : button === 'middle' ? $.kCGEventOtherMouseDown : $.kCGEventLeftMouseDown;
     var upType = button === 'right' ? $.kCGEventRightMouseUp : button === 'middle' ? $.kCGEventOtherMouseUp : $.kCGEventLeftMouseUp;
+    var targetPid = findWindowPidAt(x, y);
+    if (!targetPid) {
+      var front = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+      targetPid = front ? Number(front.processIdentifier) : 0;
+    }
+    if (targetPid > 0 && act !== 'move' && act !== 'scroll' && act !== 'up') {
+      var appRef = $.NSRunningApplication.runningApplicationWithProcessIdentifier(targetPid);
+      if (appRef) appRef.activateWithOptions($.NSApplicationActivateIgnoringOtherApps);
+    }
 
-    sendMouse($.kCGEventMouseMoved, x, y, $.kCGMouseButtonLeft);
+    sendMouse(targetPid, $.kCGEventMouseMoved, x, y, $.kCGMouseButtonLeft);
     delay(0.012);
     if (act === 'move') {
       return JSON.stringify({ ok: true });
@@ -877,9 +1031,9 @@ function run() {
       var b = act === 'right_click' ? $.kCGMouseButtonRight : act === 'middle_click' ? $.kCGMouseButtonCenter : cgBtn;
       var dt = act === 'right_click' ? $.kCGEventRightMouseDown : act === 'middle_click' ? $.kCGEventOtherMouseDown : downType;
       var ut = act === 'right_click' ? $.kCGEventRightMouseUp : act === 'middle_click' ? $.kCGEventOtherMouseUp : upType;
-      sendMouse(dt, x, y, b);
+      sendMouse(targetPid, dt, x, y, b);
       delay(0.015);
-      sendMouse(ut, x, y, b);
+      sendMouse(targetPid, ut, x, y, b);
       return JSON.stringify({ ok: true });
     }
     if (act === 'double_click') {
@@ -887,42 +1041,42 @@ function run() {
       for (var c = 1; c <= 2; c++) {
         var dEv = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, pt, $.kCGMouseButtonLeft);
         $.CGEventSetIntegerValueField(dEv, $.kCGMouseEventClickState, c);
-        $.CGEventPost($.kCGHIDEventTap, dEv);
+        if (targetPid > 0) $.CGEventPostToPid(targetPid, dEv);
         var uEv = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, pt, $.kCGMouseButtonLeft);
         $.CGEventSetIntegerValueField(uEv, $.kCGMouseEventClickState, c);
-        $.CGEventPost($.kCGHIDEventTap, uEv);
+        if (targetPid > 0) $.CGEventPostToPid(targetPid, uEv);
         delay(0.018);
       }
       return JSON.stringify({ ok: true });
     }
     if (act === 'down') {
-      sendMouse(downType, x, y, cgBtn);
+      sendMouse(targetPid, downType, x, y, cgBtn);
       return JSON.stringify({ ok: true });
     }
     if (act === 'up') {
-      sendMouse(upType, x, y, cgBtn);
+      sendMouse(targetPid, upType, x, y, cgBtn);
       return JSON.stringify({ ok: true });
     }
     if (act === 'drag') {
       var ex = Number(req.endX || x);
       var ey = Number(req.endY || y);
-      sendMouse($.kCGEventLeftMouseDown, x, y, $.kCGMouseButtonLeft);
+      sendMouse(targetPid, $.kCGEventLeftMouseDown, x, y, $.kCGMouseButtonLeft);
       delay(0.025);
       var steps = 10;
       for (var s = 1; s <= steps; s++) {
         var cx = x + ((ex - x) * s) / steps;
         var cy = y + ((ey - y) * s) / steps;
-        sendMouse($.kCGEventLeftMouseDragged, cx, cy, $.kCGMouseButtonLeft);
+        sendMouse(targetPid, $.kCGEventLeftMouseDragged, cx, cy, $.kCGMouseButtonLeft);
         delay(0.01);
       }
-      sendMouse($.kCGEventLeftMouseUp, ex, ey, $.kCGMouseButtonLeft);
+      sendMouse(targetPid, $.kCGEventLeftMouseUp, ex, ey, $.kCGMouseButtonLeft);
       return JSON.stringify({ ok: true });
     }
     if (act === 'scroll') {
       var dy = Math.round(Number(req.deltaY || 0) / 12);
       var dx = Math.round(Number(req.deltaX || 0) / 12);
       var sEv = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 2, -dy, -dx);
-      $.CGEventPost($.kCGHIDEventTap, sEv);
+      if (targetPid > 0) $.CGEventPostToPid(targetPid, sEv);
       return JSON.stringify({ ok: true });
     }
     return JSON.stringify({ ok: false, error: 'Unsupported macOS mouse action: ' + act });
@@ -1192,47 +1346,48 @@ export class DesktopWorker {
     deltaY?: number
     button?: 'left' | 'right' | 'middle'
   }): Promise<void> {
-    const x = String(Math.round(opts.x))
-    const y = String(Math.round(opts.y))
+    if (opts.action === 'move') {
+      return
+    }
+    const rx = Math.round(opts.x)
+    const ry = Math.round(opts.y)
+    const windows = await this.listLinuxWindows().catch(() => [] as DesktopWindowInfo[])
+    const targetWin = windows.find((w) => rx >= w.x && rx <= w.x + w.width && ry >= w.y && ry <= w.y + w.height)
+    const widArgs = targetWin ? ['--window', targetWin.hwnd] : []
     const btnNum = opts.button === 'right' ? '3' : opts.button === 'middle' ? '2' : '1'
-    await execXdotool(['mousemove', '--sync', x, y])
     switch (opts.action) {
-      case 'move':
-        return
       case 'click':
-        await execXdotool(['click', btnNum])
+        await execXdotool(['click', ...widArgs, btnNum])
         return
       case 'double_click':
-        await execXdotool(['click', '--repeat', '2', '--delay', '40', '1'])
+        await execXdotool(['click', ...widArgs, '--repeat', '2', '--delay', '40', '1'])
         return
       case 'right_click':
-        await execXdotool(['click', '3'])
+        await execXdotool(['click', ...widArgs, '3'])
         return
       case 'middle_click':
-        await execXdotool(['click', '2'])
+        await execXdotool(['click', ...widArgs, '2'])
         return
       case 'down':
-        await execXdotool(['mousedown', btnNum])
+        await execXdotool(['mousedown', ...widArgs, btnNum])
         return
       case 'up':
-        await execXdotool(['mouseup', btnNum])
+        await execXdotool(['mouseup', ...widArgs, btnNum])
         return
-      case 'drag': {
-        const ex = String(Math.round(opts.endX ?? opts.x))
-        const ey = String(Math.round(opts.endY ?? opts.y))
-        await execXdotool(['mousedown', '1', 'mousemove', '--sync', ex, ey, 'mouseup', '1'])
+      case 'drag':
+        await execXdotool(['mousedown', ...widArgs, '1'])
+        await execXdotool(['mouseup', ...widArgs, '1'])
         return
-      }
       case 'scroll': {
         const dy = Math.round(opts.deltaY ?? 0)
         const dx = Math.round(opts.deltaX ?? 0)
         if (dy !== 0) {
           const clicks = Math.max(1, Math.min(12, Math.round(Math.abs(dy) / 100)))
-          await execXdotool(['click', '--repeat', String(clicks), dy > 0 ? '5' : '4'])
+          await execXdotool(['click', ...widArgs, '--repeat', String(clicks), dy > 0 ? '5' : '4'])
         }
         if (dx !== 0) {
           const clicks = Math.max(1, Math.min(12, Math.round(Math.abs(dx) / 100)))
-          await execXdotool(['click', '--repeat', String(clicks), dx > 0 ? '7' : '6'])
+          await execXdotool(['click', ...widArgs, '--repeat', String(clicks), dx > 0 ? '7' : '6'])
         }
         return
       }

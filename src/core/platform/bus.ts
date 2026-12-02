@@ -35,7 +35,7 @@ export const PLATFORM_TOOL_DEFS: readonly PlatformToolDef[] = [
       properties: {
         target_agent: {
           type: 'string',
-          description: 'Target agent ID (from platform_list_agents), e.g. "agy", "codex", "gemini-cli", "atrium", "claude-code".',
+          description: 'Target agent ID (from platform_list_agents), e.g. "agy", "codex", "dsh", "gemini-cli", "atrium", "claude-code".',
         },
         task: {
           type: 'string',
@@ -247,6 +247,81 @@ main().catch((err) => {
 })
 `
 
+const BUS_MCP_STDIO_PROXY_SOURCE = `// Ephemeral Atrium Platform stdio-to-HTTP MCP proxy for Codex CLI & DSH.
+const busUrl = process.env.ATRIUM_PLATFORM_BUS_URL
+const token = process.env.ATRIUM_PLATFORM_BUS_TOKEN
+const taskId = process.argv[2] || process.env.ATRIUM_PLATFORM_TASK_ID || ''
+
+if (!busUrl || !token) {
+  process.stderr.write('Missing ATRIUM_PLATFORM_BUS_URL or ATRIUM_PLATFORM_BUS_TOKEN\\n')
+  process.exit(1)
+}
+
+let framedMode = false
+let rawBuf = Buffer.alloc(0)
+
+async function forwardRpc(jsonText) {
+  let msg
+  try {
+    msg = JSON.parse(jsonText)
+  } catch {
+    return
+  }
+  const res = await fetch(busUrl + '/mcp', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer ' + token,
+      ...(taskId ? { 'X-Atrium-Task-Id': taskId } : {}),
+    },
+    body: JSON.stringify(msg),
+  })
+  if (res.status === 202 || res.status === 204 || msg.id === undefined) return
+  const replyText = await res.text()
+  if (!replyText.trim()) return
+  if (framedMode) {
+    const bodyBuf = Buffer.from(replyText, 'utf8')
+    process.stdout.write('Content-Length: ' + bodyBuf.length + '\\r\\n\\r\\n')
+    process.stdout.write(bodyBuf)
+  } else {
+    process.stdout.write(replyText.trim() + '\\n')
+  }
+}
+
+let chain = Promise.resolve()
+function enqueue(jsonText) {
+  chain = chain.then(() => forwardRpc(jsonText)).catch((err) => {
+    process.stderr.write((err && err.message ? err.message : String(err)) + '\\n')
+  })
+}
+
+process.stdin.on('data', (chunk) => {
+  rawBuf = Buffer.concat([rawBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)])
+  while (rawBuf.length > 0) {
+    const headPreview = rawBuf.subarray(0, Math.min(rawBuf.length, 32)).toString('utf8')
+    if (/^Content-Length:/i.test(headPreview)) {
+      framedMode = true
+      const sepIdx = rawBuf.indexOf('\\r\\n\\r\\n')
+      if (sepIdx < 0) return
+      const headerStr = rawBuf.subarray(0, sepIdx).toString('utf8')
+      const m = /Content-Length:\\s*(\\d+)/i.exec(headerStr)
+      const len = m ? Number(m[1]) : 0
+      const total = sepIdx + 4 + len
+      if (rawBuf.length < total) return
+      const payload = rawBuf.subarray(sepIdx + 4, total).toString('utf8')
+      rawBuf = rawBuf.subarray(total)
+      if (payload.trim()) enqueue(payload)
+      continue
+    }
+    const nlIdx = rawBuf.indexOf(10) // '\\n'
+    if (nlIdx < 0) return
+    const line = rawBuf.subarray(0, nlIdx).toString('utf8').replace(/\\r$/, '').trim()
+    rawBuf = rawBuf.subarray(nlIdx + 1)
+    if (line) enqueue(line)
+  }
+})
+`
+
 function readBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
@@ -281,6 +356,7 @@ export class PlatformBusServer {
   private server: Server | null = null
   private port = 0
   private helperScriptPath: string | null = null
+  private mcpStdioScriptPath: string | null = null
   private dispatcher: PlatformBusDispatcher
 
   constructor(opts: { sessionId: string; runtimeDir: string; dispatcher: PlatformBusDispatcher }) {
@@ -320,12 +396,29 @@ export class PlatformBusServer {
     this.server = server
   }
 
-  async prepareTaskBridgeFiles(taskId: string): Promise<{ mcpConfigPath: string; helperPath: string; env: Record<string, string> }> {
+  async prepareTaskBridgeFiles(taskId: string): Promise<{
+    mcpConfigPath: string
+    mcpStdioConfigPath: string
+    mcpStdioScriptPath: string
+    helperPath: string
+    env: Record<string, string>
+  }> {
     await mkdir(this.runtimeDir, { recursive: true })
     if (!this.helperScriptPath) {
       const helper = join(this.runtimeDir, 'atrium-bus.mjs')
       await writeFile(helper, BUS_CLI_HELPER_SOURCE, 'utf8')
       this.helperScriptPath = helper
+    }
+    if (!this.mcpStdioScriptPath) {
+      const stdioProxy = join(this.runtimeDir, 'atrium-mcp-stdio.mjs')
+      await writeFile(stdioProxy, BUS_MCP_STDIO_PROXY_SOURCE, 'utf8')
+      this.mcpStdioScriptPath = stdioProxy
+    }
+    const env: Record<string, string> = {
+      ATRIUM_PLATFORM_BUS_URL: this.baseUrl,
+      ATRIUM_PLATFORM_BUS_TOKEN: this.token,
+      ATRIUM_PLATFORM_TASK_ID: taskId,
+      ATRIUM_PLATFORM_SESSION_ID: this.sessionId,
     }
     const mcpConfigPath = join(this.runtimeDir, `mcp-${taskId}.json`)
     const mcpConfig = {
@@ -340,16 +433,27 @@ export class PlatformBusServer {
         },
       },
     }
-    await writeFile(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), 'utf8')
+    const mcpStdioConfigPath = join(this.runtimeDir, `mcp-stdio-${taskId}.json`)
+    const mcpStdioConfig = {
+      mcpServers: {
+        'atrium-platform': {
+          type: 'stdio',
+          command: process.execPath,
+          args: [this.mcpStdioScriptPath, taskId],
+          env,
+        },
+      },
+    }
+    await Promise.all([
+      writeFile(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), 'utf8'),
+      writeFile(mcpStdioConfigPath, JSON.stringify(mcpStdioConfig, null, 2), 'utf8'),
+    ])
     return {
       mcpConfigPath,
+      mcpStdioConfigPath,
+      mcpStdioScriptPath: this.mcpStdioScriptPath,
       helperPath: this.helperScriptPath,
-      env: {
-        ATRIUM_PLATFORM_BUS_URL: this.baseUrl,
-        ATRIUM_PLATFORM_BUS_TOKEN: this.token,
-        ATRIUM_PLATFORM_TASK_ID: taskId,
-        ATRIUM_PLATFORM_SESSION_ID: this.sessionId,
-      },
+      env,
     }
   }
 
@@ -361,6 +465,7 @@ export class PlatformBusServer {
     }
     await rm(this.runtimeDir, { recursive: true, force: true }).catch(() => undefined)
     this.helperScriptPath = null
+    this.mcpStdioScriptPath = null
   }
 
   private isAuthorized(req: IncomingMessage): boolean {

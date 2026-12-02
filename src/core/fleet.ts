@@ -244,7 +244,9 @@ export class WorktreeFleetManager {
     }
 
     const copyEnv = this.deps.settings.get().copyEnvOnWorktree !== false
-    const providerId = this.deps.settings.activeProvider()?.id
+    const activeProvider = this.deps.settings.activeProvider()
+    const providerId = activeProvider?.id
+    const model = activeProvider?.model
 
     const created: Array<{
       conversation: Conversation
@@ -263,6 +265,7 @@ export class WorktreeFleetManager {
           id,
           workspace: wt.worktreePath,
           providerId,
+          model,
           worktreeBaseWorkspace: wt.baseWorkspace,
           worktreeBranch: wt.branch,
           worktreeBaseBranch: wt.baseBranch,

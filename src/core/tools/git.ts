@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { FileChangeEntry, GitCommitResult, GitHubIssueSummary, GitPrUrlResult, GitPushResult, GitRepoStatus, WorktreeMergeResult } from '../../shared/types.ts'
 import { netFetch } from '../net.ts'
+import { callRemoteWorkspace, isRemoteWorkspaceUri } from '../remoteClient.ts'
 import { buildCompactDiff } from './patch.ts'
 
 const DIFF_CHAR_CAP = 48_000
@@ -77,6 +78,9 @@ export function parseGitHubIssueQuery(raw?: string): number | undefined {
 /** Returns quick Git status summary for a workspace directory. */
 export async function getGitRepoStatus(dir: string | undefined): Promise<GitRepoStatus> {
   if (!dir) return { isRepo: false, dirtyCount: 0 }
+  if (isRemoteWorkspaceUri(dir)) {
+    return callRemoteWorkspace<GitRepoStatus>(dir, 'git.repoStatus', {}).catch(() => ({ isRepo: false, dirtyCount: 0 }))
+  }
   const top = await runGit(dir, ['rev-parse', '--show-toplevel'])
   if (top.code !== 0) return { isRepo: false, dirtyCount: 0 }
   const [branchRes, headRes, statusRes, originRes, allRemotesRes] = await Promise.all([
@@ -116,6 +120,14 @@ export async function getGitQuickStatus(
   timeoutMs = 3_000,
 ): Promise<{ isRepo: boolean; branch?: string; dirtyCount: number }> {
   if (!dir) return { isRepo: false, dirtyCount: 0 }
+  if (isRemoteWorkspaceUri(dir)) {
+    return callRemoteWorkspace<{ isRepo: boolean; branch?: string; dirtyCount: number }>(
+      dir,
+      'git.quickStatus',
+      {},
+      { timeoutMs },
+    ).catch(() => ({ isRepo: false, dirtyCount: 0 }))
+  }
   const res = await runGit(dir, ['--no-optional-locks', 'status', '--porcelain=v1', '--branch'], timeoutMs)
   if (res.code !== 0) return { isRepo: false, dirtyCount: 0 }
   const lines = res.stdout.split(/\r?\n/)
@@ -135,6 +147,7 @@ export function parseStatusBranch(head: string): string | undefined {
 }
 
 export async function isLinkedWorktree(dir: string): Promise<boolean> {
+  if (isRemoteWorkspaceUri(dir)) return false
   const [gitDir, commonDir] = await Promise.all([
     runGit(dir, ['rev-parse', '--git-dir']),
     runGit(dir, ['rev-parse', '--git-common-dir']),
@@ -228,6 +241,9 @@ export async function removeGitWorktree(
 
 /** Stages changes (all or scoped paths; respects already-staged selection when `paths` is omitted) and creates a Git commit in `dir`. */
 export async function commitGitChanges(dir: string, message: string, paths?: string[]): Promise<GitCommitResult> {
+  if (isRemoteWorkspaceUri(dir)) {
+    return callRemoteWorkspace<GitCommitResult>(dir, 'git.commit', { message, ...(paths ? { paths } : {}) })
+  }
   const cleanMsg = message.trim()
   if (!cleanMsg) throw new Error('Commit message is required.')
   const status = await getGitRepoStatus(dir)
@@ -272,6 +288,10 @@ export async function commitGitChanges(dir: string, message: string, paths?: str
 }
 
 export async function stageGitFiles(dir: string, paths: string[], staged: boolean): Promise<void> {
+  if (isRemoteWorkspaceUri(dir)) {
+    await callRemoteWorkspace(dir, 'git.stage', { paths, stage: staged })
+    return
+  }
   const cleanPaths = paths.map((p) => p.trim()).filter(Boolean)
   if (staged) {
     const args = cleanPaths.length > 0 ? ['add', '-A', '--', ...cleanPaths] : ['add', '-A']
@@ -298,12 +318,21 @@ export async function stageGitFiles(dir: string, paths: string[], staged: boolea
 }
 
 export async function listGitBranches(dir: string): Promise<string[]> {
+  if (isRemoteWorkspaceUri(dir)) {
+    return callRemoteWorkspace<string[]>(dir, 'git.branches', {}).catch(() => [])
+  }
   const res = await runGit(dir, ['for-each-ref', '--format=%(refname:short)', '--sort=-committerdate', 'refs/heads'])
   if (res.code !== 0) return []
   return res.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
 }
 
 export async function getGitAheadBehind(dir: string): Promise<{ ahead: number; behind: number }> {
+  if (isRemoteWorkspaceUri(dir)) {
+    return callRemoteWorkspace<{ ahead: number; behind: number }>(dir, 'git.aheadBehind', {}).catch(() => ({
+      ahead: 0,
+      behind: 0,
+    }))
+  }
   const res = await runGit(dir, ['rev-list', '--left-right', '--count', '@{upstream}...HEAD'])
   if (res.code !== 0) return { ahead: 0, behind: 0 }
   const parts = res.stdout.trim().split(/\s+/)
@@ -313,6 +342,9 @@ export async function getGitAheadBehind(dir: string): Promise<{ ahead: number; b
 }
 
 export async function checkoutGitBranch(dir: string, branch: string, createNew = false): Promise<GitRepoStatus> {
+  if (isRemoteWorkspaceUri(dir)) {
+    return callRemoteWorkspace<GitRepoStatus>(dir, 'git.checkout', { branch, createNew })
+  }
   const clean = branch.trim()
   if (!clean || clean.startsWith('-')) throw new Error('Invalid branch name.')
   const valid = await runGit(dir, ['check-ref-format', '--branch', clean])
@@ -326,6 +358,9 @@ export async function checkoutGitBranch(dir: string, branch: string, createNew =
 }
 
 export async function pushGitBranch(dir: string): Promise<GitPushResult> {
+  if (isRemoteWorkspaceUri(dir)) {
+    return callRemoteWorkspace<GitPushResult>(dir, 'git.push', {})
+  }
   const status = await getGitRepoStatus(dir)
   if (!status.isRepo) throw new Error('Workspace is not a Git repository.')
   if (!status.branch) throw new Error('Cannot push from a detached HEAD. Checkout a branch first.')
@@ -600,6 +635,11 @@ interface ParsedStatusEntry {
 
 /** Reads uncommitted working tree diffs (or commits vs baseBranch in worktree mode). */
 export async function getGitChanges(dir: string, baseBranch?: string): Promise<FileChangeEntry[]> {
+  if (isRemoteWorkspaceUri(dir)) {
+    return callRemoteWorkspace<FileChangeEntry[]>(dir, 'git.changes', { ...(baseBranch ? { baseBranch } : {}) }).catch(
+      () => [],
+    )
+  }
   const statusRes = await runGit(dir, ['status', '--porcelain=v1', '-uall'])
   if (statusRes.code !== 0) return []
 
@@ -702,6 +742,97 @@ export async function getGitChanges(dir: string, baseBranch?: string): Promise<F
   }
 
   return [...items.values()]
+}
+
+/** Resolves the repository's default base branch (preferred, origin/HEAD, main, master, develop). */
+export async function detectDefaultBaseBranch(dir: string, preferred?: string): Promise<string | undefined> {
+  const candidates: string[] = []
+  if (preferred?.trim()) candidates.push(preferred.trim())
+  const sym = await runGit(dir, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
+  if (sym.code === 0 && sym.stdout.trim()) {
+    const shortRef = sym.stdout.trim()
+    candidates.push(shortRef)
+    if (shortRef.startsWith('origin/')) candidates.push(shortRef.slice('origin/'.length))
+  }
+  candidates.push('main', 'master', 'develop', 'origin/main', 'origin/master')
+  const seen = new Set<string>()
+  for (const ref of candidates) {
+    if (!ref || seen.has(ref)) continue
+    seen.add(ref)
+    const verify = await runGit(dir, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
+    if (verify.code === 0) return ref
+  }
+  return undefined
+}
+
+/** Reads committed + uncommitted diffs between the merge-base of `baseBranch` and the current working tree / HEAD. */
+export async function getGitBranchChanges(
+  dir: string,
+  preferredBase?: string,
+): Promise<{ baseRef: string; headRef: string; items: FileChangeEntry[] } | null> {
+  if (isRemoteWorkspaceUri(dir)) {
+    return callRemoteWorkspace<{ baseRef: string; headRef: string; items: FileChangeEntry[] } | null>(
+      dir,
+      'git.branchChanges',
+      { ...(preferredBase ? { preferredBase } : {}) },
+    ).catch(() => null)
+  }
+  const baseRef = await detectDefaultBaseBranch(dir, preferredBase)
+  if (!baseRef) return null
+  const headBranchRes = await runGit(dir, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  const headRef = headBranchRes.code === 0 && headBranchRes.stdout.trim() ? headBranchRes.stdout.trim() : 'HEAD'
+  const mbRes = await runGit(dir, ['merge-base', baseRef, 'HEAD'])
+  const mergeBase = mbRes.code === 0 && mbRes.stdout.trim() ? mbRes.stdout.trim() : baseRef
+
+  const statusRes = await runGit(dir, ['diff', '--name-status', '-M', mergeBase])
+  if (statusRes.code !== 0) return null
+
+  const parsed: Array<{ rel: string; fromPath?: string; status: FileChangeEntry['status'] }> = []
+  for (const line of statusRes.stdout.split(/\r?\n/).filter(Boolean).slice(0, 60)) {
+    const parts = line.split('\t')
+    const code = parts[0]?.[0] ?? 'M'
+    const rel = unquoteGitPath(parts[parts.length - 1] ?? '').replace(/\\/g, '/')
+    if (!rel) continue
+    const fromPath =
+      code === 'R' && parts.length >= 3 ? unquoteGitPath(parts[1] ?? '').replace(/\\/g, '/') : undefined
+    parsed.push({
+      rel,
+      ...(fromPath ? { fromPath } : {}),
+      status: code === 'A' ? 'added' : code === 'D' ? 'deleted' : code === 'R' ? 'renamed' : 'modified',
+    })
+  }
+
+  const diffMap = await batchDiffMap(
+    dir,
+    [mergeBase],
+    parsed.map((p) => p.rel),
+    mergeBase,
+  )
+  const items: FileChangeEntry[] = parsed.map((entry) => {
+    const diff = diffMap.get(entry.rel) ?? ''
+    const { additions, deletions } = countDiffLines(diff)
+    return {
+      path: entry.rel,
+      ...(entry.fromPath ? { fromPath: entry.fromPath } : {}),
+      status: entry.status,
+      additions,
+      deletions,
+      diff,
+      revertible: false,
+    }
+  })
+
+  // Also include untracked working-tree files so branch review sees newly created un-staged files.
+  const workingItems = await getGitChanges(dir)
+  const seen = new Set(items.map((i) => i.path))
+  for (const wi of workingItems) {
+    if (!seen.has(wi.path)) {
+      items.push(wi)
+      seen.add(wi.path)
+    }
+  }
+
+  return { baseRef, headRef, items }
 }
 
 function normalizeGitHubIssue(item: Record<string, unknown>): GitHubIssueSummary {

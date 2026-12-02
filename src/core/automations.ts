@@ -18,6 +18,7 @@ import type { SettingsStore } from './settings.ts'
 import { newId, readJson, writeJson } from './store.ts'
 import type { TerminalManager } from './terminal.ts'
 import type { CheckpointStore } from './tools/changes.ts'
+import type { CustomAgentsManager } from './tools/customAgents.ts'
 import { createGitWorktree, getGitRepoStatus } from './tools/git.ts'
 import type { SkillsManager } from './tools/skills.ts'
 import { systemPrompt } from './prompt.ts'
@@ -149,6 +150,7 @@ export interface AutomationDeps {
   mcp: McpManager
   checkpoints?: CheckpointStore
   skills?: SkillsManager
+  customAgents?: CustomAgentsManager
   plugins?: PluginManager
   terminal?: TerminalManager
   memory?: MemoryStore
@@ -382,6 +384,7 @@ export class AutomationManager {
         dataDir: this.deps.dataDir,
         checkpoints: this.deps.checkpoints,
         skills: this.deps.skills,
+        customAgents: this.deps.customAgents,
         plugins: this.deps.plugins,
         terminal: this.deps.terminal,
         memory: this.deps.memory,

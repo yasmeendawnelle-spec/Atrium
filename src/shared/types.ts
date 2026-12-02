@@ -161,6 +161,8 @@ export interface McpServerConfig {
   oauth?: McpOAuthConfig
   source?: { kind: 'manual' | 'registry' | 'github' | 'import' | 'plugin'; ref?: string }
   pluginId?: string
+  /** Defer spawning stdio MCP process at startup when cached tool schemas exist. */
+  lazy?: boolean
 }
 
 export type McpState = 'off' | 'connecting' | 'connected' | 'error'
@@ -210,6 +212,8 @@ export interface McpServerStatus {
   state: McpState
   error?: string
   needsAuth?: boolean
+  /** True when serving warm cached tools/resources/prompts before spawning the stdio server on first call. */
+  lazyStandby?: boolean
   tools: ToolInfo[]
   resources?: McpResourceInfo[]
   prompts?: McpPromptInfo[]
@@ -262,6 +266,15 @@ export interface TokenUsage {
   cacheWriteTokens?: number
 }
 
+export interface ResponseTelemetry {
+  /** Milliseconds from request start to first streamed text or reasoning token. */
+  ttftMs?: number
+  /** Total generation wall-clock duration in milliseconds for this model call. */
+  durationMs: number
+  /** Output generation throughput (outputTokens / generation window in seconds). */
+  tokensPerSec?: number
+}
+
 export interface ImageAttachment {
   id: string
   name: string
@@ -309,6 +322,7 @@ export type Message =
       /** OpenAI Responses reasoning items (encrypted_content / summary), replayed verbatim. */
       reasoningItems?: ResponsesReasoning[]
       usage?: TokenUsage
+      telemetry?: ResponseTelemetry
       mode?: AgentMode
       workScene?: WorkScene
       /** Model id that produced this assistant message (helpful when switching models mid-turn). */
@@ -340,6 +354,7 @@ export interface ConversationMeta {
   createdAt: number
   updatedAt: number
   providerId?: string
+  model?: string
   workspace?: string
   messageCount?: number
   titleSource?: 'heuristic' | 'ai' | 'user'
@@ -574,6 +589,7 @@ export interface PlanStep {
 }
 
 export interface ConversationPlan {
+  id?: string
   focus?: string
   explanation?: string
   steps: PlanStep[]
@@ -583,6 +599,10 @@ export interface ConversationPlan {
 export interface Conversation extends ConversationMeta {
   messages: Message[]
   plan?: ConversationPlan
+  /** Message count cutoff at which the previous task plan was retired, stopped, or cleared. */
+  planClearedMessageCount?: number
+  /** True when the previous plan was explicitly stopped or dismissed by the user (suppresses auto-resuming). */
+  planStopped?: boolean
 }
 
 // ---- Tool runs and approvals ----
@@ -608,7 +628,13 @@ export interface ApprovalRequest {
 
 export type ApprovalDecision = 'allow' | 'allow_session' | 'allow_always' | 'deny'
 
-export type HookEventName = 'PreToolUse' | 'PostToolUse' | 'Stop'
+export type HookEventName =
+  | 'PreToolUse'
+  | 'PostToolUse'
+  | 'Stop'
+  | 'UserPromptSubmit'
+  | 'SessionStart'
+  | 'PreCompact'
 
 // ---- Events streamed from the agent to the UI ----
 
@@ -649,6 +675,7 @@ export type AgentEvent =
       executorModel: string
       handoffCount: number
     }
+  | { type: 'orchestrator_clear'; conversationId: string }
   | { type: 'plan_update'; conversationId: string; plan: ConversationPlan | null }
   | { type: 'error'; conversationId: string; message: string }
   | {
@@ -1169,6 +1196,13 @@ export interface AppSettings {
   lastExecMode?: ExecMode
   workScene?: WorkScene
   disabledSkills?: string[]
+  disabledAgents?: string[]
+  /** Defer spawning warm-cached stdio MCP servers until their first tool/resource/prompt call (default true). */
+  mcpLazyLoad?: boolean
+  /** Fold MCP tool schemas behind `mcp_search_tools` when total MCP tools exceed this count (default 16, 0 = off). */
+  mcpToolSearchThreshold?: number
+  /** Automatically attach live VS Code / Cursor selection & file diagnostics when sending messages in matching workspaces. */
+  ideAutoIncludeContext?: boolean
   transcriptWidth?: TranscriptWidth
   defaultTranscriptView?: TranscriptViewMode
   codeFont?: string
@@ -1208,7 +1242,7 @@ export interface AppSettings {
   allowedToolRules?: Record<string, string[]>
   /** Copy local root `.env*` config files automatically when creating a Git worktree. */
   copyEnvOnWorktree?: boolean
-  /** Maximum tool-call rounds per assistant turn (10-100, default 40). */
+  /** Maximum tool-call rounds per assistant turn (1-10000, or 0 for unlimited; default 40). */
   maxAgentRounds?: number
   /** Automatically extract durable preferences/facts into MemoryStore after substantive turns. */
   autoExtractMemory?: boolean
@@ -1218,6 +1252,36 @@ export interface AppSettings {
   contextWindowTokens?: number
   /** Active CLI color theme identifier. */
   cliTheme?: CliThemeId
+}
+
+export const DEFAULT_MAX_AGENT_ROUNDS = 40
+export const MIN_MAX_AGENT_ROUNDS = 1
+export const MAX_CUSTOM_AGENT_ROUNDS = 10_000
+/** Preset choices for max tool rounds per turn; `0` means unlimited. */
+export const MAX_AGENT_ROUNDS_PRESETS = [25, 40, 60, 100, 200, 0] as const
+
+/** Normalizes maxAgentRounds: `0` (or `'unlimited'` / `Infinity`) means unlimited; otherwise integer clamped to 1..10000. */
+export function normalizeMaxAgentRounds(raw: unknown, fallback = DEFAULT_MAX_AGENT_ROUNDS): number {
+  if (raw === 0 || raw === Number.POSITIVE_INFINITY) return 0
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase()
+    if (!clean) return fallback
+    if (clean === '0' || clean === 'unlimited' || clean === 'infinite' || clean === 'inf' || clean === '∞' || clean === '不限') {
+      return 0
+    }
+    const parsed = Number(clean)
+    if (!Number.isFinite(parsed) || parsed < 0) return fallback
+    return parsed === 0
+      ? 0
+      : Math.max(MIN_MAX_AGENT_ROUNDS, Math.min(MAX_CUSTOM_AGENT_ROUNDS, Math.floor(parsed)))
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw < 0) return fallback
+    return raw === 0
+      ? 0
+      : Math.max(MIN_MAX_AGENT_ROUNDS, Math.min(MAX_CUSTOM_AGENT_ROUNDS, Math.floor(raw)))
+  }
+  return fallback
 }
 
 export const CONTEXT_WINDOW_PRESETS = [0, 64_000, 128_000, 200_000, 256_000, 400_000, 1_000_000] as const
@@ -1579,7 +1643,13 @@ export interface DesktopSnapshot {
   displays: DesktopDisplayInfo[]
   shotWidth: number
   shotHeight: number
-  cursor: { x: number; y: number; inDisplay: boolean }
+  cursor: {
+    x: number
+    y: number
+    inDisplay: boolean
+    action?: DesktopMouseAction | 'type' | 'key' | 'hotkey' | 'idle'
+    virtual?: boolean
+  }
   windows: DesktopWindowInfo[]
   screenshotDataUrl?: string
   error?: string
@@ -1631,4 +1701,194 @@ export interface ComputerUseHudState {
   active: boolean
   label?: string
   shortcut?: string
+}
+
+// ---- Custom Subagents & Built-in AI Code Review ----
+
+export type CustomAgentScope = 'workspace' | 'user' | 'plugin'
+
+export interface CustomAgentInfo {
+  name: string
+  description: string
+  scope: CustomAgentScope
+  source: string
+  pluginId?: string
+  pluginName?: string
+  tools?: string[]
+  disallowedTools?: string[]
+  model?: string
+  maxRounds?: number
+  isolation?: 'worktree'
+  readOnly: boolean
+  enabled: boolean
+}
+
+export interface CustomAgentDetail extends CustomAgentInfo {
+  instructions: string
+  raw: string
+  path: string
+}
+
+export type ReviewSeverity = 'critical' | 'warning' | 'suggestion' | 'nit'
+export type ReviewScope = 'uncommitted' | 'branch'
+
+export interface CodeReviewFinding {
+  id: string
+  severity: ReviewSeverity
+  path: string
+  line?: number
+  endLine?: number
+  title: string
+  body: string
+  suggestion?: string
+}
+
+export interface CodeReviewResult {
+  scope: ReviewScope
+  baseRef?: string
+  headRef?: string
+  filesReviewed: number
+  durationMs: number
+  reviewedAt: number
+  summary: string
+  verdict: 'clean' | 'comment' | 'warning' | 'blocking'
+  findings: CodeReviewFinding[]
+  model: string
+}
+
+export interface RemoteWorkspaceConnectionResult {
+  canonicalUri: string
+  workspace: string
+  platform: string
+  hostname: string
+  version: string
+}
+
+// ---- P2: Pinned Artifact Micro-Apps & Controlled Storage / AI Bridge ----
+
+export type ArtifactAppKind = 'html' | 'svg' | 'mermaid' | 'react'
+
+export interface PinnedArtifactApp {
+  id: string
+  identifier: string
+  title: string
+  kind: ArtifactAppKind
+  language?: string
+  content: string
+  icon?: string
+  conversationId?: string
+  workspace?: string
+  alwaysOnTop?: boolean
+  storageKeysCount: number
+  storageBytes: number
+  createdAt: number
+  updatedAt: number
+  lastOpenedAt?: number
+}
+
+export interface PinArtifactAppDraft {
+  id?: string
+  identifier: string
+  title: string
+  kind: ArtifactAppKind
+  language?: string
+  content: string
+  icon?: string
+  conversationId?: string
+  workspace?: string
+  alwaysOnTop?: boolean
+}
+
+export interface ArtifactStorageGetResult {
+  key: string
+  value: string
+  shared: boolean
+}
+
+export interface ArtifactStorageListResult {
+  keys: string[]
+  prefix?: string
+  shared: boolean
+}
+
+export interface ArtifactStorageDeleteResult {
+  key: string
+  deleted: boolean
+  shared: boolean
+}
+
+export interface ArtifactCompleteRequest {
+  scopeId: string
+  conversationId?: string
+  prompt: string
+  system?: string
+  maxTokens?: number
+}
+
+export interface ArtifactCompleteResult {
+  text: string
+  model: string
+}
+
+// ---- P2: VS Code / Cursor Companion IDE Bridge & LSP Diagnostics ----
+
+export type IdeDiagnosticSeverity = 'error' | 'warning' | 'info' | 'hint'
+
+export interface IdeDiagnosticItem {
+  file: string
+  line: number
+  column: number
+  endLine?: number
+  endColumn?: number
+  severity: IdeDiagnosticSeverity
+  message: string
+  source?: string
+  code?: string
+}
+
+export interface IdeSelectionInfo {
+  file: string
+  startLine: number
+  startColumn: number
+  endLine: number
+  endColumn: number
+  text: string
+}
+
+export interface IdeClientSession {
+  clientId: string
+  ideName: string
+  ideVersion?: string
+  workspaceFolders: string[]
+  activeFile?: string
+  languageId?: string
+  cursor?: { line: number; column: number }
+  selection?: IdeSelectionInfo
+  openTabs: string[]
+  diagnostics: IdeDiagnosticItem[]
+  connectedAt: number
+  updatedAt: number
+}
+
+export interface IdeBridgeStatus {
+  running: boolean
+  port?: number
+  discoveryFile: string
+  autoIncludeContext: boolean
+  clients: IdeClientSession[]
+}
+
+export interface IdeIncomingActionEvent {
+  action: 'send_selection' | 'explain_selection' | 'fix_diagnostics' | 'focus_atrium' | 'new_chat'
+  conversationId?: string
+  workspace?: string
+  prompt?: string
+  file?: string
+  autoSent?: boolean
+}
+
+export interface IdeExtensionInstallResult {
+  installedTargets: string[]
+  extensionDir: string
+  errors: string[]
 }

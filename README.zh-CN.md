@@ -74,7 +74,7 @@
   - 支持一键发现并导入本机 **Claude Code**、**Codex**、**OpenCode** 与 **Antigravity** 历史会话。
 
 - **插件市场 v2 与「莱茵生命 · Rhine Lab」官方主题套件（`v1.0.0`）**
-  - 推出官方 **Co-contributor 精选展区** 与社区插件审核发布流（`market.rpulse.top`），支持声明式主题、开机动画与工作区背景特效。
+  - 推出官方 **Co-contributor 精选展区** 与社区插件审核发布流，支持声明式主题、开机动画与工作区背景特效。
   - 由 **Lucas Qiu** 贡献官方 **Rhine Lab · 莱茵生命** 插件（`plugins/rhine-lab-theme`），内置温润石灰岩/深矿石双极性主题、光学亚克力卡片、Web Audio 玻璃音效、工作台实时 3D PBR CAD 背景以及全屏 **3D 档案提取模式**（`Ctrl+Shift+A`）。
 
 - **声明式项目安全策略与敏感文件防泄漏护盾（`.atrium/policy.json`）**

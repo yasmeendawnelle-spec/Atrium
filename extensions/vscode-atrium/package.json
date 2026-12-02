@@ -1,0 +1,99 @@
+{
+  "name": "atrium-vscode",
+  "displayName": "Atrium Companion",
+  "description": "Syncs active file, editor selection, and live LSP diagnostics from VS Code / Cursor to Atrium Desktop, with one-shortcut quick actions.",
+  "version": "1.0.2",
+  "publisher": "atrium",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other",
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "atrium.openOrFocus",
+        "title": "Atrium: Summon / Focus Atrium Desktop"
+      },
+      {
+        "command": "atrium.sendSelection",
+        "title": "Atrium: Send Selection & Context to Composer"
+      },
+      {
+        "command": "atrium.explainSelection",
+        "title": "Atrium: Explain Selection in Atrium"
+      },
+      {
+        "command": "atrium.fixDiagnostics",
+        "title": "Atrium: Fix File LSP Diagnostics in Atrium"
+      },
+      {
+        "command": "atrium.newChat",
+        "title": "Atrium: New Workspace Chat"
+      },
+      {
+        "command": "atrium.toggleAutoSync",
+        "title": "Atrium: Toggle Live Context & Diagnostics Sync"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "atrium.openOrFocus",
+        "key": "alt+shift+a",
+        "mac": "cmd+shift+a"
+      },
+      {
+        "command": "atrium.sendSelection",
+        "key": "ctrl+shift+l",
+        "mac": "cmd+shift+l",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "atrium.fixDiagnostics",
+        "key": "ctrl+shift+;",
+        "mac": "cmd+shift+;",
+        "when": "editorTextFocus"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "atrium.sendSelection",
+          "when": "editorHasSelection",
+          "group": "navigation@1"
+        },
+        {
+          "command": "atrium.explainSelection",
+          "when": "editorHasSelection",
+          "group": "navigation@2"
+        },
+        {
+          "command": "atrium.fixDiagnostics",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Atrium Companion",
+      "properties": {
+        "atrium.autoSync": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically sync active file, selection, and workspace LSP diagnostics to Atrium Desktop."
+        },
+        "atrium.autoSendQuickActions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically start the AI turn when triggering Explain Selection or Fix Diagnostics."
+        }
+      }
+    }
+  }
+}

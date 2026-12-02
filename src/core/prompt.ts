@@ -5,6 +5,7 @@ export interface SystemPromptOptions {
   mode?: AgentMode
   workScene?: WorkScene
   skillsSummary?: string
+  agentsSummary?: string
   pluginRules?: string
   memoryPrompt?: string
   knowledgePrompt?: string
@@ -13,6 +14,8 @@ export interface SystemPromptOptions {
   desktopControl?: boolean
   /** Ultracode: plan a multi-subagent workflow for each substantive task. */
   ultracode?: boolean
+  /** Remind model that an earlier task checklist was stopped/cleared by the user. */
+  clearedPlanNote?: boolean
   /** Dual-Model Orchestrator active phase metadata. */
   orchestrator?: {
     phase: OrchestratorPhase
@@ -53,13 +56,19 @@ export function systemPrompt(
     'When enabled, use web_search and web_fetch to verify current facts, release notes, or online documentation.',
     'When generating a rich standalone interactive web widget, React app, SVG graphic, or Mermaid architecture diagram meant for live preview, wrap it in `<artifact type="html|react|svg|mermaid" title="Concise Title">...</artifact>`.',
     'For `type="react"` artifacts (TSX/JSX with `export default function App()`), Atrium bundles an offline runtime with `react`, `lucide-react`, `recharts` charts (`ResponsiveContainer`, `BarChart`, `LineChart`, `AreaChart`, `PieChart`, etc.), and common Tailwind utility classes — zero external CDNs needed since previews run strictly sandboxed.',
+    'Interactive `react` and `html` artifacts can also be pinned by the user as standalone desktop micro-apps ("Pin as App") and may use Atrium’s controlled host bridge: persistent KV storage via `await window.storage.get(key)` / `set(key, str)` / `delete(key)` / `list(prefix)` (also aliased at `window.atriumApp.storage`) and live LLM completions via `await window.atriumApp.complete(promptOrOpts)` (or `await window.claude.complete(prompt)`).',
     "Reply in the user's language.",
     '',
     '## Task Plan & Live Progress',
-    '- For substantive or multi-step tasks (3+ distinct steps), call `update_plan` early with an ordered checklist of concise imperative `steps` (`pending` / `in_progress` / `done` / `skipped` / `failed`), marking the active step `in_progress` and optionally setting a brief `focus` label.',
-    '- Call `update_plan` with the updated full list whenever you finish a step and move to the next, and once more before giving your final reply so every step reflects its final status (`done`, `skipped`, or `failed`).',
+    '- For substantive or multi-step tasks (3+ distinct steps), call `update_plan` early with an ordered checklist of concise imperative `steps` (`pending` / `in_progress` / `done` / `skipped` / `failed`), keeping at most one step `in_progress` at a time (unless running parallel subagents) and optionally setting a brief `focus` label.',
+    '- Do not jump steps straight from `pending` to `done`: mark each step `in_progress` as you begin it, update the full list whenever you advance or adapt the plan (providing a short `explanation` when changing approach), and call `update_plan` once more before your final answer so all steps are in a terminal state (`done`, `skipped`, or `failed`).',
     '- Skip `update_plan` for simple questions, casual conversation, or trivial 1-2 step requests.',
   )
+  if (opts?.clearedPlanNote) {
+    lines.push(
+      '- IMPORTANT: The previous task checklist in earlier messages was stopped or cleared by the user and is no longer active. Do NOT resume or continue remaining steps from that cleared checklist unless the user explicitly asks to continue them.',
+    )
+  }
 
   if (opts?.orchestrator) {
     lines.push('', orchestratorDirective({ ...opts.orchestrator, ultracode: opts.ultracode }))
@@ -79,6 +88,7 @@ export function systemPrompt(
   if (opts?.ultracode) lines.push('', ultracodeDirective(mode))
 
   if (opts?.skillsSummary) lines.push('', opts.skillsSummary)
+  if (opts?.agentsSummary) lines.push('', opts.agentsSummary)
   if (opts?.pluginRules) lines.push('', opts.pluginRules)
   if (opts?.memoryPrompt) lines.push('', opts.memoryPrompt)
   if (opts?.knowledgePrompt) lines.push('', opts.knowledgePrompt)
@@ -95,9 +105,14 @@ export function systemPrompt(
     lines.push(
       '',
       'OS Desktop Computer Use (`desktop_*` tools) is explicitly enabled as an advanced fallback ONLY when the task requires automating native OS desktop windows/applications outside the workspace and built-in browser:',
+      '- Every `desktop_mouse` action operates Atrium’s dedicated virtual desktop cursor and dispatches window-targeted events directly without moving or hijacking the user’s physical OS mouse cursor.',
       '- Still prioritize workspace file/shell tools for coding tasks and `browser_*` tools inside the built-in browser for any web task; use `desktop_*` ONLY for native desktop apps.',
       '- Begin desktop tasks with `desktop_screenshot` (or `desktop_window` with `action: "list"`/`"focus"`) to confirm exact screenshot coordinates `(x, y)` before clicking or typing.',
       '- Inspect the fresh screenshot returned after each action before chaining the next desktop step.',
+    )
+  } else if (opts?.browserComputerUse) {
+    lines.push(
+      '- Direct OS desktop control (`desktop_*` tools) is currently OFF. If the user asks to control native Windows/macOS/Linux desktop apps outside the built-in browser, briefly tell them to toggle on the "OS Desktop / 全局操控" switch in the chat bar rather than building custom desktop drivers or scripts.',
     )
   }
 
