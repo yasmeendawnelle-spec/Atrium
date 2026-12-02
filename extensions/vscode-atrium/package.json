@@ -2,7 +2,7 @@
   "name": "atrium-vscode",
   "displayName": "Atrium Companion",
   "description": "Syncs active file, editor selection, and live LSP diagnostics from VS Code / Cursor to Atrium Desktop, with one-shortcut quick actions.",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "publisher": "atrium",
   "license": "MIT",
   "engines": {

@@ -343,11 +343,16 @@ test('P2-2b: installIdeCompanionExtension installs bundled VS Code extension and
       ],
     })
 
+    const extPkg = JSON.parse(
+      await readFile(join(process.cwd(), 'extensions', 'vscode-atrium', 'package.json'), 'utf8'),
+    ) as { version: string }
+    const extFolder = `atrium.atrium-vscode-${extPkg.version}`
+
     assert.deepEqual(result.errors, [])
     assert.deepEqual(result.installedTargets, ['VS Code', 'Cursor'])
-    assert.ok(existsSync(join(vscodeExtDir, 'atrium.atrium-vscode-1.0.2', 'package.json')))
-    assert.ok(existsSync(join(vscodeExtDir, 'atrium.atrium-vscode-1.0.2', 'dist', 'extension.js')))
-    assert.ok(existsSync(join(cursorExtDir, 'atrium.atrium-vscode-1.0.2', 'dist', 'extension.js')))
+    assert.ok(existsSync(join(vscodeExtDir, extFolder, 'package.json')))
+    assert.ok(existsSync(join(vscodeExtDir, extFolder, 'dist', 'extension.js')))
+    assert.ok(existsSync(join(cursorExtDir, extFolder, 'dist', 'extension.js')))
 
     const updatedRegistry = JSON.parse(await readFile(join(vscodeExtDir, 'extensions.json'), 'utf8')) as Array<{
       identifier?: { id?: string }

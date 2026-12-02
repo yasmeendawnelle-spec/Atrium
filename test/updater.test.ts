@@ -17,6 +17,7 @@ import {
   sanitizeUpdaterErrorMessage,
   type AutoUpdaterLike,
 } from '../src/main/updater.ts'
+import { CLI_VERSION } from '../src/cli/index.ts'
 import { mergeMacManifests } from '../scripts/merge-mac-manifest.mjs'
 import type { UpdateState } from '../src/shared/types.ts'
 
@@ -474,4 +475,5 @@ test('release versions stay synchronized across root app, CLI package, and VS Co
     rootPkg.version,
     'extensions/vscode-atrium/package.json version must match root package.json',
   )
+  assert.equal(CLI_VERSION, rootPkg.version, 'src/cli/index.ts CLI_VERSION must match root package.json')
 })
