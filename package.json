@@ -25,7 +25,7 @@
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
     "typecheck": "npm run runtime:artifacts && npm run typecheck:node && npm run typecheck:web",
-    "test": "node --test --test-timeout=60000 --experimental-strip-types \"test/**/*.test.ts\"",
+    "test": "npm run build:vscode && node --test --test-timeout=60000 --experimental-strip-types \"test/**/*.test.ts\"",
     "dist": "npm run build && electron-builder --win --dir",
     "dist:installer": "npm run build && electron-builder --win nsis --publish never",
     "dist:mac": "npm run build && electron-builder --mac dmg zip --publish never",

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -324,6 +325,13 @@ test('P2-2a: IdeBridgeManager + VS Code AtriumCompanionClient sync live context,
 })
 
 test('P2-2b: installIdeCompanionExtension installs bundled VS Code extension and updates extensions.json registry', async () => {
+  const bundledDistEntry = join(process.cwd(), 'extensions', 'vscode-atrium', 'dist', 'extension.js')
+  if (!existsSync(bundledDistEntry)) {
+    execFileSync(process.execPath, [join(process.cwd(), 'scripts', 'build-vscode-ext.mjs')], {
+      cwd: process.cwd(),
+      stdio: 'pipe',
+    })
+  }
   const root = await mkdtemp(join(tmpdir(), 'atrium-p2-extinstall-'))
   try {
     const vscodeExtDir = join(root, '.vscode', 'extensions')
