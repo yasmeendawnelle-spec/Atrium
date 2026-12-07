@@ -310,7 +310,15 @@ export interface QueuedMessage {
 export type OrchestratorPhase = 'plan' | 'execute' | 'review'
 
 export type Message =
-  | { role: 'user'; text: string; images?: ImageAttachment[]; documents?: DocumentAttachment[]; isSummary?: boolean }
+  | {
+      role: 'user'
+      text: string
+      images?: ImageAttachment[]
+      documents?: DocumentAttachment[]
+      /** Ephemeral-to-UI turn context (e.g. live IDE snapshot) kept on this turn so earlier prefixes stay cache-stable. */
+      turnContext?: string
+      isSummary?: boolean
+    }
   | {
       role: 'assistant'
       text: string
@@ -507,6 +515,74 @@ export interface GitHubIssueSummary {
   updatedAt: string
 }
 
+export interface GitHubPrCheck {
+  name: string
+  status: 'pass' | 'fail' | 'pending' | 'neutral'
+  conclusion?: string
+  url?: string
+  summary?: string
+}
+
+export interface GitHubPrStatus {
+  available: boolean
+  authenticated: boolean
+  repo?: string
+  branch?: string
+  pr?: {
+    number: number
+    title: string
+    url: string
+    state: string
+    isDraft?: boolean
+    baseBranch?: string
+    headBranch?: string
+    mergeable?: string
+    reviewDecision?: string
+    additions?: number
+    deletions?: number
+    changedFiles?: number
+    checks: GitHubPrCheck[]
+    failingChecks: number
+    pendingChecks: number
+    passingChecks: number
+    reviewCommentsCount?: number
+  }
+  error?: string
+}
+
+export interface GitHubPrCreateResult {
+  number?: number
+  url: string
+  title: string
+  branch: string
+  baseBranch: string
+  createdVia: 'api' | 'gh' | 'browser'
+  pushed: boolean
+}
+
+export interface GitHubPrPostReviewResult {
+  posted: number
+  reviewUrl?: string
+  summary: string
+}
+
+export interface WorkspaceTrustStatus {
+  workspace?: string
+  trusted: boolean
+  hasLocalHooks: boolean
+  hookFiles: string[]
+  hookCount: number
+  hooksGloballyEnabled: boolean
+}
+
+export interface SideQueryResult {
+  queryId: string
+  question: string
+  answer: string
+  model?: string
+  usage?: TokenUsage
+}
+
 export interface GitCommitResult {
   commitHash: string
   summary: string
@@ -677,6 +753,16 @@ export type AgentEvent =
     }
   | { type: 'orchestrator_clear'; conversationId: string }
   | { type: 'plan_update'; conversationId: string; plan: ConversationPlan | null }
+  | { type: 'side_delta'; conversationId: string; queryId: string; text: string }
+  | {
+      type: 'side_done'
+      conversationId: string
+      queryId: string
+      answer: string
+      model?: string
+      usage?: TokenUsage
+      error?: string
+    }
   | { type: 'error'; conversationId: string; message: string }
   | {
       type: 'turn_end'
@@ -1248,6 +1334,10 @@ export interface AppSettings {
   autoExtractMemory?: boolean
   /** Execute lifecycle hooks (PreToolUse / PostToolUse / Stop) declared by enabled plugins or workspace. */
   enablePluginHooks?: boolean
+  /** Explicitly trusted workspace directories allowed to execute project-local hooks (`.atrium/hooks.json`, `.claude/settings.json`). */
+  trustedWorkspaces?: string[]
+  /** Prevent OS sleep while agent runs, fleet workers, or automations are active (default true). */
+  keepAwakeWhileRunning?: boolean
   /** Custom context window limit in tokens (0 or undefined = auto-detect from active model). */
   contextWindowTokens?: number
   /** Active CLI color theme identifier. */

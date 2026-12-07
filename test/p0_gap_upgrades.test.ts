@@ -279,16 +279,22 @@ test('P0-1A: CustomAgentsManager discovers .claude/agents & .atrium/agents and A
   }
   await loop.run(conv, 'Run security-reviewer on notes.txt')
 
+  const textOf = (c: unknown): string =>
+    typeof c === 'string'
+      ? c
+      : Array.isArray(c)
+        ? c.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('\n')
+        : ''
   assert.equal(mock.requests.length, 4)
   // Parent turn uses sonnet and includes `<available_subagents>` in system prompt
   assert.equal(mock.requests[0].model, 'claude-sonnet-4-6')
-  assert.match(mock.requests[0].messages[0].content, /<available_subagents>/)
+  assert.match(textOf(mock.requests[0].messages[0].content), /<available_subagents>/)
 
   // Subagent turn uses fast haiku model, includes custom instructions, and exposes ONLY read_file + search_files
   assert.equal(mock.requests[1].model, 'claude-haiku-4-5')
   const subToolNames = (mock.requests[1].tools as Array<{ function: { name: string } }>).map((x) => x.function.name).sort()
   assert.deepEqual(subToolNames, ['read_file', 'search'])
-  const subSystemPrompt = mock.requests[1].messages[0]?.content ?? ''
+  const subSystemPrompt = textOf(mock.requests[1].messages[0]?.content)
   assert.match(subSystemPrompt, /<custom_subagent name="security-reviewer">/)
 
   const toolMsg = conv.messages.find((m) => m.role === 'tool')
@@ -352,7 +358,13 @@ test('P0-1B: Parallel worktree-isolated subagents run concurrently, preserve dir
       }
     }
 
-    const userText: string = body.messages.find((m: any) => m.role === 'user')?.content ?? ''
+    const rawUserContent = body.messages.find((m: any) => m.role === 'user')?.content
+    const userText: string =
+      typeof rawUserContent === 'string'
+        ? rawUserContent
+        : Array.isArray(rawUserContent)
+          ? rawUserContent.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('\n')
+          : ''
     const hasToolResult = body.messages.some((m: any) => m.role === 'tool')
 
     if (userText.includes('WORKER_EDIT') && !hasToolResult) {
@@ -608,7 +620,13 @@ test('P0-3: AgentLoop records ResponseTelemetry and runAiCodeReview reviews unco
   )
 
   const reviewMock = await startMockServer((body) => {
-    const promptText: string = body.messages[body.messages.length - 1]?.content ?? ''
+    const rawPrompt = body.messages[body.messages.length - 1]?.content
+    const promptText: string =
+      typeof rawPrompt === 'string'
+        ? rawPrompt
+        : Array.isArray(rawPrompt)
+          ? rawPrompt.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('\n')
+          : ''
     if (promptText.includes('Review scope: branch')) {
       return {
         text: JSON.stringify({
@@ -668,7 +686,14 @@ test('P0-3: AgentLoop records ResponseTelemetry and runAiCodeReview reviews unco
   assert.equal(uncommittedRes.findings[0]?.line, 2)
 
   // Verify line-numbered diff (`L2 | +`) was sent to the reviewer model!
-  assert.match(reviewMock.requests[0].messages[1].content, /L2 \| \+  return a \+ b \+ 1/)
+  const rawReviewUser = reviewMock.requests[0].messages[1].content
+  const reviewUserText =
+    typeof rawReviewUser === 'string'
+      ? rawReviewUser
+      : Array.isArray(rawReviewUser)
+        ? rawReviewUser.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('\n')
+        : ''
+  assert.match(reviewUserText, /L2 \| \+  return a \+ b \+ 1/)
 
   const branchRes = await runAiCodeReview({
     settings: reviewSettings,

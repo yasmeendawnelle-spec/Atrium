@@ -401,7 +401,14 @@ test('AgentLoop orchestrator: plan review hand-back loop and maxHandoffs guardra
     ],
   )
   // Review request prompt must contain [plan review]
-  assert.match(mock.requests[2].messages[0].content, /\[plan review\]/)
+  const rawReviewSys = mock.requests[2].messages[0].content
+  const reviewSysText =
+    typeof rawReviewSys === 'string'
+      ? rawReviewSys
+      : Array.isArray(rawReviewSys)
+        ? rawReviewSys.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('\n')
+        : ''
+  assert.match(reviewSysText, /\[plan review\]/)
   // Capped second request_plan_review keeps executor on round 4 instead of transitioning again
   assert.equal(mock.requests[4].model, 'claude-haiku-4-5')
 })
@@ -593,12 +600,18 @@ test('Per-conversation model memory: separate chats & subagents remember their o
 
   let subCount = 0
   let spawnedSub = false
+  const textOf = (c: unknown): string =>
+    typeof c === 'string'
+      ? c
+      : Array.isArray(c)
+        ? c.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('\n')
+        : ''
   const mock = await startMockOpenAi(t, (body) => {
-    if (body.messages?.some((m: any) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('Subtask in A'))) {
+    if (body.messages?.some((m: any) => m.role === 'user' && textOf(m.content).includes('Subtask in A'))) {
       subCount++
       return { text: 'Subagent A done' }
     }
-    if (!spawnedSub && body.messages?.some((m: any) => m.role === 'user' && m.content === 'Prompt for A')) {
+    if (!spawnedSub && body.messages?.some((m: any) => m.role === 'user' && textOf(m.content) === 'Prompt for A')) {
       spawnedSub = true
       return { toolCalls: [{ name: 'run_subagent', args: JSON.stringify({ role: 'explorer', task: 'Subtask in A' }) }] }
     }

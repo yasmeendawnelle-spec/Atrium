@@ -20,7 +20,7 @@ import {
   joinUrl,
   ProviderError,
   repairHistory,
-  retainRecentToolImages,
+  retainToolImagesForCache,
   type ChatRequest,
   type ChatResult,
   type ProviderAdapter,
@@ -63,7 +63,7 @@ export function toResponsesInput(messages: Message[]): Record<string, unknown>[]
     pendingToolImages = []
   }
 
-  for (const m of retainRecentToolImages(repairHistory(messages))) {
+  for (const m of retainToolImagesForCache(repairHistory(messages))) {
     if (m.role !== 'tool') flushToolImages()
     if (m.role === 'user') {
       const content: Record<string, unknown>[] = []
@@ -123,7 +123,8 @@ function buildBody(req: ChatRequest, rich: boolean, effortCap?: WireEffort): Rec
     input: toResponsesInput(req.messages),
     stream: true,
   }
-  if (req.system) body.instructions = req.system
+  const fullInstructions = [req.system, req.systemDynamic?.trim()].filter(Boolean).join('\n\n')
+  if (fullInstructions) body.instructions = fullInstructions
   if (req.maxTokens) body.max_output_tokens = req.maxTokens
   if (req.tools.length) {
     body.tools = req.tools.map((t) => ({
@@ -258,7 +259,12 @@ export const responsesAdapter: ProviderAdapter = {
       if (!u) return
       const inputTokens = typeof u.input_tokens === 'number' ? u.input_tokens : 0
       const outputTokens = typeof u.output_tokens === 'number' ? u.output_tokens : 0
-      const cached = typeof u.input_tokens_details?.cached_tokens === 'number' ? u.input_tokens_details.cached_tokens : 0
+      const cached =
+        typeof u.input_tokens_details?.cached_tokens === 'number'
+          ? u.input_tokens_details.cached_tokens
+          : typeof u.cache_read_input_tokens === 'number'
+            ? u.cache_read_input_tokens
+            : 0
       if (inputTokens > 0 || outputTokens > 0) {
         usage = {
           inputTokens,

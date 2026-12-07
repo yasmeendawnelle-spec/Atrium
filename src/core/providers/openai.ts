@@ -10,7 +10,7 @@ import {
   joinUrl,
   ProviderError,
   repairHistory,
-  retainRecentToolImages,
+  retainToolImagesForCache,
   type ChatRequest,
   type ChatResult,
   type ProviderAdapter,
@@ -18,8 +18,11 @@ import {
   type StreamHandlers,
 } from './types.ts'
 
-// Endpoints that rejected `stream_options` or `thinking` fall back to plain bodies.
+// Granular per-host/model fallback caches so rejecting one optional parameter never disables prompt caching or usage telemetry.
 const plainFallbackHosts = new Set<string>()
+const noCacheControlHosts = new Set<string>()
+const noToolArrayCacheHosts = new Set<string>()
+const noCacheKeyHosts = new Set<string>()
 
 function hostOf(baseUrl: string): string {
   try {
@@ -29,10 +32,57 @@ function hostOf(baseUrl: string): string {
   }
 }
 
-export function buildOpenAiBody(endpoint: ProviderEndpoint, req: ChatRequest, rich: boolean): Record<string, unknown> {
+export function isClaudeModel(model: string): boolean {
+  const m = model.trim().toLowerCase()
+  return m.includes('claude') || m.includes('sonnet') || m.includes('opus') || m.includes('haiku') || m.includes('fable')
+}
+
+function isLocalOllamaHost(baseUrl: string): boolean {
+  const host = hostOf(baseUrl)
+  return host.includes(':11434') || host.includes('ollama')
+}
+
+export function supportsOpenAiPromptCacheKey(baseUrl: string, model: string): boolean {
+  if (isLocalOllamaHost(baseUrl)) return false
+  const m = model.trim().toLowerCase()
+  return m.startsWith('gpt-') || /^o[134](?:-|$)/.test(m) || m.includes('codex') || m.includes('chatgpt')
+}
+
+export function supportsOpenAiClaudeCacheControl(baseUrl: string, model: string): boolean {
+  if (isLocalOllamaHost(baseUrl)) return false
+  return isClaudeModel(model)
+}
+
+export interface OpenAiRichCapabilities {
+  streamOptions?: boolean
+  thinking?: boolean
+  promptCacheKey?: boolean
+  claudeCacheControl?: boolean
+  claudeToolArrayCache?: boolean
+}
+
+export function buildOpenAiBody(
+  endpoint: ProviderEndpoint,
+  req: ChatRequest,
+  rich: boolean,
+  caps?: OpenAiRichCapabilities,
+): Record<string, unknown> {
+  const allowCacheControl = rich && (caps?.claudeCacheControl ?? supportsOpenAiClaudeCacheControl(endpoint.baseUrl, req.model))
+  const allowToolArrayCache = allowCacheControl && (caps?.claudeToolArrayCache ?? true)
+  const allowPromptCacheKey =
+    rich &&
+    Boolean(req.cacheKey) &&
+    (caps?.promptCacheKey ?? supportsOpenAiPromptCacheKey(endpoint.baseUrl, req.model))
+  const allowStreamOptions = rich && (caps?.streamOptions ?? true)
+  const allowThinking = rich && (caps?.thinking ?? true)
+
   const body: Record<string, unknown> = {
     model: req.model,
-    messages: toOpenAiMessages(req.system, req.messages),
+    messages: toOpenAiMessages(req.system, req.messages, {
+      systemDynamic: req.systemDynamic,
+      cacheControl: allowCacheControl,
+      cacheToolMessages: allowToolArrayCache,
+    }),
     stream: true,
   }
   if (req.maxTokens) body.max_tokens = req.maxTokens
@@ -43,8 +93,14 @@ export function buildOpenAiBody(endpoint: ProviderEndpoint, req: ChatRequest, ri
     }))
   }
   if (!rich) return body
-  body.stream_options = { include_usage: true }
+  if (allowStreamOptions) {
+    body.stream_options = { include_usage: true }
+  }
+  if (allowPromptCacheKey && req.cacheKey) {
+    body.prompt_cache_key = req.cacheKey
+  }
   if (
+    allowThinking &&
     supportsDeepSeekThinking(endpoint.baseUrl, req.model) &&
     (req.effort === 'medium' || req.effort === 'high' || req.effort === 'xhigh' || req.effort === 'max')
   ) {
@@ -60,17 +116,41 @@ function parseUsageChunk(raw: Record<string, any>, prev?: TokenUsage): TokenUsag
       ? raw.prompt_cache_hit_tokens
       : typeof raw.prompt_tokens_details?.cached_tokens === 'number'
         ? raw.prompt_tokens_details.cached_tokens
-        : prev?.cacheReadTokens
+        : typeof raw.cache_read_input_tokens === 'number'
+          ? raw.cache_read_input_tokens
+          : prev?.cacheReadTokens
+  const cacheWrite =
+    typeof raw.cache_creation_input_tokens === 'number'
+      ? raw.cache_creation_input_tokens
+      : typeof raw.prompt_tokens_details?.cache_creation_tokens === 'number'
+        ? raw.prompt_tokens_details.cache_creation_tokens
+        : prev?.cacheWriteTokens
+  let inputTokens = typeof raw.prompt_tokens === 'number' ? raw.prompt_tokens : (prev?.inputTokens ?? 0)
+  // Some Anthropic-over-OpenAI proxies report only uncached tokens in `prompt_tokens` alongside
+  // `cache_read_input_tokens` / `cache_creation_input_tokens`; ensure `inputTokens` is total input.
+  if (
+    typeof raw.cache_read_input_tokens === 'number' &&
+    typeof raw.prompt_tokens_details?.cached_tokens !== 'number' &&
+    typeof raw.prompt_cache_hit_tokens !== 'number' &&
+    inputTokens < raw.cache_read_input_tokens
+  ) {
+    inputTokens = inputTokens + raw.cache_read_input_tokens + (typeof raw.cache_creation_input_tokens === 'number' ? raw.cache_creation_input_tokens : 0)
+  }
   return {
-    inputTokens: typeof raw.prompt_tokens === 'number' ? raw.prompt_tokens : (prev?.inputTokens ?? 0),
+    inputTokens,
     outputTokens: typeof raw.completion_tokens === 'number' ? raw.completion_tokens : (prev?.outputTokens ?? 0),
-    ...(cacheHit !== undefined ? { cacheReadTokens: cacheHit } : {}),
+    ...(cacheHit !== undefined && cacheHit > 0 ? { cacheReadTokens: cacheHit } : {}),
+    ...(cacheWrite !== undefined && cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {}),
   }
 }
 
+type CacheControl = { type: 'ephemeral' }
+
+type TextPart = { type: 'text'; text: string; cache_control?: CacheControl }
+
 type UserContentPart =
-  | { type: 'text'; text: string }
-  | { type: 'image_url'; image_url: { url: string } }
+  | TextPart
+  | { type: 'image_url'; image_url: { url: string }; cache_control?: CacheControl }
 
 type WireMessage =
   | { role: 'system' | 'user'; content: string | UserContentPart[] }
@@ -80,7 +160,7 @@ type WireMessage =
       tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]
       reasoning_content?: string
     }
-  | { role: 'tool'; tool_call_id: string; content: string }
+  | { role: 'tool'; tool_call_id: string; content: string | TextPart[] }
 
 function headers(endpoint: ProviderEndpoint): Record<string, string> {
   const h: Record<string, string> = { 'content-type': 'application/json' }
@@ -88,8 +168,38 @@ function headers(endpoint: ProviderEndpoint): Record<string, string> {
   return h
 }
 
-export function toOpenAiMessages(system: string, messages: Message[]): WireMessage[] {
-  const out: WireMessage[] = [{ role: 'system', content: system }]
+function attachOpenAiCacheControl(msg: WireMessage): void {
+  if (msg.role === 'assistant') return
+  if (typeof msg.content === 'string') {
+    const text = msg.content || ' '
+    msg.content = [{ type: 'text', text, cache_control: { type: 'ephemeral' } }]
+    return
+  }
+  if (Array.isArray(msg.content) && msg.content.length > 0) {
+    const last = msg.content[msg.content.length - 1]
+    if (last) last.cache_control = { type: 'ephemeral' }
+  }
+}
+
+export function toOpenAiMessages(
+  system: string,
+  messages: Message[],
+  opts?: { systemDynamic?: string; cacheControl?: boolean; cacheToolMessages?: boolean },
+): WireMessage[] {
+  const dynamicSys = opts?.systemDynamic?.trim() || ''
+  const sysMsg: WireMessage = opts?.cacheControl
+    ? {
+        role: 'system',
+        content: [
+          { type: 'text' as const, text: system, cache_control: { type: 'ephemeral' as const } },
+          ...(dynamicSys ? [{ type: 'text' as const, text: dynamicSys }] : []),
+        ],
+      }
+    : {
+        role: 'system',
+        content: dynamicSys ? [system, dynamicSys].filter(Boolean).join('\n\n') : system,
+      }
+  const out: WireMessage[] = [sysMsg]
   let pendingToolImages: ImageAttachment[] = []
   const flushToolImages = () => {
     if (pendingToolImages.length === 0) return
@@ -101,7 +211,7 @@ export function toOpenAiMessages(system: string, messages: Message[]): WireMessa
     pendingToolImages = []
   }
 
-  for (const m of retainRecentToolImages(repairHistory(messages))) {
+  for (const m of retainToolImagesForCache(repairHistory(messages))) {
     if (m.role !== 'tool') flushToolImages()
     if (m.role === 'user') {
       const promptText = formatUserMessagePrompt(m)
@@ -132,6 +242,28 @@ export function toOpenAiMessages(system: string, messages: Message[]): WireMessa
     }
   }
   flushToolImages()
+
+  if (opts?.cacheControl) {
+    // Place rolling cache checkpoints on the last 2 non-assistant turn tails (1 system + 2 turns = 3 <= 4 max).
+    const allowTool = opts.cacheToolMessages !== false
+    const anchors: WireMessage[] = []
+    for (let i = 1; i < out.length; i++) {
+      const cur = out[i]!
+      const next = out[i + 1]
+      const isTurnTail = !next || next.role === 'assistant'
+      if (cur.role === 'user' && isTurnTail) {
+        anchors.push(cur)
+      } else if (allowTool && cur.role === 'tool' && isTurnTail) {
+        anchors.push(cur)
+      } else if (!allowTool && cur.role === 'user') {
+        anchors.push(cur)
+      }
+    }
+    for (const anchor of anchors.slice(-2)) {
+      attachOpenAiCacheControl(anchor)
+    }
+  }
+
   return out
 }
 
@@ -157,23 +289,65 @@ export const openAiAdapter: ProviderAdapter = {
   async chat(endpoint: ProviderEndpoint, req: ChatRequest, handlers: StreamHandlers): Promise<ChatResult> {
     const url = joinUrl(endpoint.baseUrl, 'chat/completions')
     const host = hostOf(endpoint.baseUrl)
+    const hostModelKey = `${host}::${req.model.trim().toLowerCase()}`
     const rich = !plainFallbackHosts.has(host)
 
-    const send = (withRich: boolean) =>
+    const currentCaps = (): OpenAiRichCapabilities => ({
+      streamOptions: rich,
+      thinking: rich,
+      promptCacheKey:
+        rich && Boolean(req.cacheKey) && supportsOpenAiPromptCacheKey(endpoint.baseUrl, req.model) && !noCacheKeyHosts.has(hostModelKey),
+      claudeCacheControl: rich && supportsOpenAiClaudeCacheControl(endpoint.baseUrl, req.model) && !noCacheControlHosts.has(hostModelKey),
+      claudeToolArrayCache:
+        rich &&
+        supportsOpenAiClaudeCacheControl(endpoint.baseUrl, req.model) &&
+        !noCacheControlHosts.has(hostModelKey) &&
+        !noToolArrayCacheHosts.has(hostModelKey),
+    })
+
+    const send = (withRich: boolean, caps?: OpenAiRichCapabilities) =>
       netFetch(url, {
         method: 'POST',
         headers: headers(endpoint),
-        body: JSON.stringify(buildOpenAiBody(endpoint, req, withRich)),
+        body: JSON.stringify(buildOpenAiBody(endpoint, req, withRich, caps)),
         signal: req.signal,
       })
 
-    let res = await send(rich)
+    let caps = currentCaps()
+    let res = await send(rich, caps)
     if (rich && (res.status === 400 || res.status === 422)) {
       const errPreview = await res.clone().text().catch(() => '')
-      // Only fall back when the server rejects extra parameters, not prompt length overflow.
-      if (!/context[_ ]?length|too many tokens|maximum context|token limit/i.test(errPreview)) {
-        plainFallbackHosts.add(host)
-        res = await send(false)
+      const isOverflow = /context[_ ]?length|too many tokens|maximum context|token limit/i.test(errPreview)
+      if (!isOverflow) {
+        // Staged downgrade: drop optional cache fields one at a time before falling back to plain body.
+        if (caps.claudeToolArrayCache && req.messages.some((m) => m.role === 'tool')) {
+          caps = { ...caps, claudeToolArrayCache: false }
+          res = await send(true, caps)
+          if (res.ok) {
+            if (noToolArrayCacheHosts.size > 200) noToolArrayCacheHosts.clear()
+            noToolArrayCacheHosts.add(hostModelKey)
+          }
+        }
+        if ((res.status === 400 || res.status === 422) && caps.claudeCacheControl) {
+          caps = { ...caps, claudeCacheControl: false, claudeToolArrayCache: false }
+          res = await send(true, caps)
+          if (res.ok) {
+            if (noCacheControlHosts.size > 200) noCacheControlHosts.clear()
+            noCacheControlHosts.add(hostModelKey)
+          }
+        }
+        if ((res.status === 400 || res.status === 422) && caps.promptCacheKey) {
+          caps = { ...caps, promptCacheKey: false }
+          res = await send(true, caps)
+          if (res.ok) {
+            if (noCacheKeyHosts.size > 200) noCacheKeyHosts.clear()
+            noCacheKeyHosts.add(hostModelKey)
+          }
+        }
+        if (res.status === 400 || res.status === 422) {
+          plainFallbackHosts.add(host)
+          res = await send(false)
+        }
       }
     }
     if (!res.ok || !res.body) throw await httpError(res, 'The model API')

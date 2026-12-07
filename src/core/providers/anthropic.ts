@@ -13,7 +13,7 @@ import {
   parseDataUrl,
   ProviderError,
   repairHistory,
-  retainRecentToolImages,
+  retainToolImagesForCache,
   type ChatRequest,
   type ChatResult,
   type ProviderAdapter,
@@ -91,7 +91,7 @@ export function toAnthropicMessages(messages: Message[], opts?: { cache?: boolea
     if (last && last.role === role) last.content.push(...blocks)
     else out.push({ role, content: blocks })
   }
-  for (const m of retainRecentToolImages(repairHistory(messages))) {
+  for (const m of retainToolImagesForCache(repairHistory(messages))) {
     if (m.role === 'user') {
       const blocks: Block[] = []
       for (const img of m.images ?? []) {
@@ -133,42 +133,58 @@ interface OpenBlock {
   data: string
 }
 
+interface AnthropicRichOpts {
+  cache: boolean
+  thinking: boolean
+  effortCap?: WireEffort
+}
+
 function buildBody(
   endpoint: ProviderEndpoint,
   req: ChatRequest,
-  rich: boolean,
-  effortCap?: WireEffort,
+  opts: AnthropicRichOpts,
 ): Record<string, unknown> {
   const maxTokens = req.maxTokens ?? 64_000
   const body: Record<string, unknown> = {
     model: req.model,
     max_tokens: maxTokens,
-    messages: toAnthropicMessages(req.messages, { cache: rich }),
+    messages: toAnthropicMessages(req.messages, { cache: opts.cache }),
     stream: true,
   }
-  if (req.system) {
-    body.system = rich ? [{ type: 'text', text: req.system, cache_control: { type: 'ephemeral' } }] : req.system
+  const staticSys = req.system?.trim() || ''
+  const dynamicSys = req.systemDynamic?.trim() || ''
+  if (staticSys || dynamicSys) {
+    if (opts.cache) {
+      const sysBlocks: Array<{ type: 'text'; text: string; cache_control?: CacheControl }> = []
+      if (staticSys) sysBlocks.push({ type: 'text', text: req.system, cache_control: { type: 'ephemeral' } })
+      if (dynamicSys) sysBlocks.push({ type: 'text', text: dynamicSys })
+      body.system = sysBlocks
+    } else {
+      body.system = [req.system, dynamicSys].filter(Boolean).join('\n\n')
+    }
   }
   if (req.tools.length) {
     body.tools = req.tools.map((t, i) => {
       const def: Record<string, unknown> = { name: t.name, description: t.description, input_schema: t.inputSchema }
-      if (rich && i === req.tools.length - 1) def.cache_control = { type: 'ephemeral' }
+      if (opts.cache && i === req.tools.length - 1) def.cache_control = { type: 'ephemeral' }
       return def
     })
   }
-  if (rich && endpoint.anthropicDirect) {
+  if (opts.thinking && endpoint.anthropicDirect) {
     const { thinking, outputConfig } = buildAnthropicThinking(req.model, maxTokens, req.effort)
     if (thinking) body.thinking = thinking
     if (outputConfig) {
       const effort = outputConfig.effort as WireEffort | undefined
-      body.output_config = effort ? { ...outputConfig, effort: capEffort(effort, effortCap) } : outputConfig
+      body.output_config = effort ? { ...outputConfig, effort: capEffort(effort, opts.effortCap) } : outputConfig
     }
   }
   return body
 }
 
-/** Remembers endpoints/models that rejected rich Anthropic fields so subsequent rounds skip the 400/422 probe. */
-const plainFallbackHosts = new Set<string>()
+/** Remembers endpoints/models that rejected thinking/output_config so cache_control stays active. */
+const noThinkingHosts = new Set<string>()
+/** Remembers endpoints/models that rejected cache_control itself. */
+const noCacheHosts = new Set<string>()
 /** Highest effort level each host+model accepted after a higher level was rejected. */
 const effortCaps = new Map<string, WireEffort>()
 
@@ -176,26 +192,31 @@ export const anthropicAdapter: ProviderAdapter = {
   async chat(endpoint: ProviderEndpoint, req: ChatRequest, handlers: StreamHandlers): Promise<ChatResult> {
     const url = messagesUrl(endpoint.baseUrl, 'messages')
     const cacheKey = `${endpoint.baseUrl}::${req.model}`
-    const wantRich = Boolean(endpoint.anthropicDirect) && (req.maxTokens ?? 64_000) > 64 && !plainFallbackHosts.has(cacheKey)
+    const allowRich = Boolean(endpoint.anthropicDirect) && (req.maxTokens ?? 64_000) > 64
+    const wantCache = allowRich && !noCacheHosts.has(cacheKey)
+    const wantThinking = allowRich && !noThinkingHosts.has(cacheKey)
     const post = (body: Record<string, unknown>) =>
       netFetch(url, { method: 'POST', headers: headers(endpoint), body: JSON.stringify(body), signal: req.signal })
-    let body = buildBody(endpoint, req, wantRich, effortCaps.get(cacheKey))
+    let body = buildBody(endpoint, req, {
+      cache: wantCache,
+      thinking: wantThinking,
+      effortCap: effortCaps.get(cacheKey),
+    })
     let res = await post(body)
-    // Some third-party Anthropic proxies forward unknown fields verbatim and 400/422 on
-    // cache_control/output_config/thinking. Fall back once and cache per host+model.
-    if (wantRich && (res.status === 400 || res.status === 422)) {
+    // Staged fallback on 400/422: step down effort -> drop thinking/output_config while
+    // preserving prompt cache_control -> drop cache_control only as a last resort.
+    if ((wantCache || wantThinking) && (res.status === 400 || res.status === 422)) {
       let errText = await res.text().catch(() => '')
       const isContextOverflow =
         /context[_ ]?length|maximum context|too many tokens|prompt is too long|exceeds.*(?:context|limit)|reduce the length/i.test(errText)
       if (isContextOverflow) {
         throw await httpError(new Response(errText, { status: res.status, headers: res.headers }), 'The model API')
       }
-      // A model that rejects only the effort level steps down (max -> xhigh -> high) and keeps
-      // caching and thinking, instead of dropping every rich field for this host+model.
+      // 1. Step down effort level (max -> xhigh -> high) while keeping caching and thinking.
       let sent = (body.output_config as { effort?: WireEffort } | undefined)?.effort
       let lower = sent ? lowerEffort(sent) : undefined
       while (lower && isEffortRejection(errText)) {
-        body = buildBody(endpoint, req, true, lower)
+        body = buildBody(endpoint, req, { cache: wantCache, thinking: wantThinking, effortCap: lower })
         res = await post(body)
         if (res.ok) {
           if (effortCaps.size > 200) effortCaps.clear()
@@ -207,16 +228,23 @@ export const anthropicAdapter: ProviderAdapter = {
         sent = lower
         lower = lowerEffort(sent)
       }
-    }
-    if (wantRich && (res.status === 400 || res.status === 422)) {
-      if (plainFallbackHosts.size > 200) plainFallbackHosts.clear()
-      plainFallbackHosts.add(cacheKey)
-      res = await netFetch(url, {
-        method: 'POST',
-        headers: headers(endpoint),
-        body: JSON.stringify(buildBody(endpoint, req, false)),
-        signal: req.signal,
-      })
+      // 2. If thinking/output_config was sent, drop only thinking/output_config and KEEP cache_control!
+      if ((res.status === 400 || res.status === 422) && wantThinking && (body.thinking || body.output_config)) {
+        body = buildBody(endpoint, req, { cache: wantCache, thinking: false })
+        res = await post(body)
+        if (res.ok) {
+          if (noThinkingHosts.size > 200) noThinkingHosts.clear()
+          noThinkingHosts.add(cacheKey)
+        }
+      }
+      // 3. Only if cache_control itself was rejected, drop cache_control too.
+      if ((res.status === 400 || res.status === 422) && wantCache) {
+        if (noThinkingHosts.size > 200) noThinkingHosts.clear()
+        if (noCacheHosts.size > 200) noCacheHosts.clear()
+        noThinkingHosts.add(cacheKey)
+        noCacheHosts.add(cacheKey)
+        res = await post(buildBody(endpoint, req, { cache: false, thinking: false }))
+      }
     }
     if (!res.ok || !res.body) throw await httpError(res, 'The model API')
 

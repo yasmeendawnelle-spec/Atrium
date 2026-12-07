@@ -14,6 +14,8 @@ export interface ProjectPolicyConfig {
   allowCommands?: string[]
   sandboxMode?: SandboxMode
   allowNetwork?: boolean
+  /** Optional domain allowlist enforced by the sandbox network proxy (e.g. `["github.com", "*.npmjs.org"]`). */
+  allowedDomains?: string[]
 }
 
 export interface PolicySourceInfo {
@@ -39,6 +41,7 @@ export interface PolicyInspection {
     allowCommands: string[]
     sandboxMode?: SandboxMode
     allowNetwork?: boolean
+    allowedDomains: string[]
   }
   projectConfig: ProjectPolicyConfig
   localConfig: ProjectPolicyConfig
@@ -122,4 +125,37 @@ export interface FleetLaunchResult {
     prompt: string
     error: string
   }>
+}
+
+// ---- Context & Skill Token Budget Diagnostics ----
+
+export interface ContextBudgetEntry {
+  name: string
+  chars: number
+  estimatedTokens: number
+  detail?: string
+}
+
+export interface ContextBudgetReport {
+  workspace?: string
+  totalChars: number
+  totalEstimatedTokens: number
+  sections: {
+    basePrompt: ContextBudgetEntry
+    projectInstructions: ContextBudgetEntry
+    securityPolicy: ContextBudgetEntry
+    skills: { totalChars: number; estimatedTokens: number; count: number; items: ContextBudgetEntry[] }
+    customAgents: { totalChars: number; estimatedTokens: number; count: number; items: ContextBudgetEntry[] }
+    pluginRules: { totalChars: number; estimatedTokens: number; items: ContextBudgetEntry[] }
+    memories: { totalChars: number; estimatedTokens: number; count: number }
+    knowledge: { totalChars: number; estimatedTokens: number }
+    mcpTools: {
+      totalChars: number
+      estimatedTokens: number
+      toolCount: number
+      lazySearchActive: boolean
+      servers: ContextBudgetEntry[]
+    }
+  }
+  warnings: string[]
 }

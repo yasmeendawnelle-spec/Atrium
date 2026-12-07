@@ -114,7 +114,8 @@ function AssistantActions({
     })
   }
 
-  const cacheDenom = (usage?.inputTokens ?? 0) + (usage?.cacheReadTokens ?? 0)
+  // `usage.inputTokens` already represents total input tokens across all providers (Anthropic, OpenAI, Responses).
+  const cacheDenom = Math.max(usage?.inputTokens ?? 0, usage?.cacheReadTokens ?? 0)
   const cachePct =
     usage?.cacheReadTokens && cacheDenom > 0
       ? Math.min(100, Math.round((usage.cacheReadTokens / cacheDenom) * 100))

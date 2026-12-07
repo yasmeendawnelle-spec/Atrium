@@ -123,7 +123,8 @@ export class McpManager {
       if (!config.enabled) continue
       const st = this.statusOf(config.id)
       if (st.state !== 'connected') continue
-      for (const tool of st.tools) {
+      const sortedTools = [...st.tools].sort((a, b) => a.name.localeCompare(b.name))
+      for (const tool of sortedTools) {
         out.push({ serverId: config.id, serverName: config.name, tool, exposedName: expose(config.id, tool.name) })
       }
     }

@@ -198,8 +198,8 @@ export function formatUsageLine(
   }
   parts.push(`in ${formatCompactTokens(usage.inputTokens)}`, `out ${formatCompactTokens(usage.outputTokens)}`)
   if (usage.cacheReadTokens) {
-    const denom = usage.inputTokens + usage.cacheReadTokens
-    const pct = denom > 0 ? Math.round((usage.cacheReadTokens / denom) * 100) : 0
+    const denom = Math.max(usage.inputTokens, usage.cacheReadTokens)
+    const pct = denom > 0 ? Math.min(100, Math.round((usage.cacheReadTokens / denom) * 100)) : 0
     parts.push(`cache ${formatCompactTokens(usage.cacheReadTokens)}${pct > 0 ? ` (${pct}%)` : ''}`)
   }
   return `  ${palette.accent('✦')} ${palette.subtle(parts.join(' · '))}`

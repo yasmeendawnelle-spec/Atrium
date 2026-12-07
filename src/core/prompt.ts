@@ -1,9 +1,14 @@
 import { normalizeAgentMode, type AgentMode, type ExecMode, type OrchestratorPhase, type WorkScene } from '../shared/types.ts'
 import { orchestratorDirective } from './orchestrator.ts'
 
+export const CLEARED_PLAN_SYSTEM_NOTE =
+  'IMPORTANT: The previous task checklist in earlier messages was stopped or cleared by the user and is no longer active. Do NOT resume or continue remaining steps from that cleared checklist unless the user explicitly asks to continue them.'
+
 export interface SystemPromptOptions {
   mode?: AgentMode
   workScene?: WorkScene
+  /** Pinned YYYY-MM-DD session date to keep the system prompt prefix invariant across UTC midnight. */
+  sessionDate?: string
   skillsSummary?: string
   agentsSummary?: string
   pluginRules?: string
@@ -32,7 +37,7 @@ export function systemPrompt(
   projectNotes?: string,
   opts?: SystemPromptOptions,
 ): string {
-  const today = new Date().toISOString().slice(0, 10)
+  const today = opts?.sessionDate || new Date().toISOString().slice(0, 10)
   const mode = normalizeAgentMode(opts?.mode, 'auto')
   const scene: WorkScene = opts?.workScene === 'work' ? 'work' : 'code'
 
@@ -65,9 +70,7 @@ export function systemPrompt(
     '- Skip `update_plan` for simple questions, casual conversation, or trivial 1-2 step requests.',
   )
   if (opts?.clearedPlanNote) {
-    lines.push(
-      '- IMPORTANT: The previous task checklist in earlier messages was stopped or cleared by the user and is no longer active. Do NOT resume or continue remaining steps from that cleared checklist unless the user explicitly asks to continue them.',
-    )
+    lines.push(`- ${CLEARED_PLAN_SYSTEM_NOTE}`)
   }
 
   if (opts?.orchestrator) {

@@ -9,6 +9,8 @@ export interface ToolDef {
 export interface ChatRequest {
   model: string
   system: string
+  /** Optional volatile per-turn system instructions placed AFTER the cached static system prefix. */
+  systemDynamic?: string
   messages: Message[]
   tools: ToolDef[]
   signal: AbortSignal
@@ -95,10 +97,11 @@ export function joinUrl(base: string, path: string): string {
   return `${base.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`
 }
 
-/** Formats a user message with any attached parsed documents for model APIs. */
+/** Formats a user message with any turn context and attached parsed documents for model APIs. */
 export function formatUserMessagePrompt(m: Extract<Message, { role: 'user' }>): string {
-  if (!m.documents?.length) return m.text
-  const docBlocks = m.documents.map((doc) => {
+  const turnCtx = m.turnContext?.trim()
+  if (!turnCtx && !m.documents?.length) return m.text
+  const docBlocks = (m.documents ?? []).map((doc) => {
     const attrs = [
       `name="${doc.name.replace(/"/g, "'")}"`,
       `kind="${doc.docKind}"`,
@@ -110,7 +113,7 @@ export function formatUserMessagePrompt(m: Extract<Message, { role: 'user' }>): 
     ].join(' ')
     return `<attached_document ${attrs}>\n${doc.content}\n</attached_document>`
   })
-  return [...docBlocks, m.text.trim()].filter(Boolean).join('\n\n')
+  return [turnCtx, ...docBlocks, m.text.trim()].filter(Boolean).join('\n\n')
 }
 
 /** Extracts media type and base64 payload from an `ImageAttachment.dataUrl`. */
@@ -164,6 +167,34 @@ export function retainRecentToolImages(messages: Message[], keepCount = 3): Mess
   }
   return messages.map((m, idx) => {
     if (m.role !== 'tool' || !m.images?.length || keepIndices.has(idx)) return m
+    const { images: _dropped, ...rest } = m
+    return rest
+  })
+}
+
+/**
+ * Cache-friendly quantized tool-screenshot retention for API request serialization.
+ * Instead of evicting 1 image on every single step (which mutates the early prefix and
+ * busts 100% of prompt cache on every frame after `keepMin`), retains between `keepMin`
+ * and `keepMin + batchStep - 1` screenshots and evicts only at fixed `batchStep` boundaries.
+ */
+export function retainToolImagesForCache(messages: Message[], keepMin = 3, batchStep = 3): Message[] {
+  const safeMin = Math.max(1, Math.floor(keepMin))
+  const safeStep = Math.max(1, Math.floor(batchStep))
+  const maxBeforeEvict = safeMin + safeStep - 1
+  const imageMsgIndices: number[] = []
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!
+    if (m.role === 'tool' && m.images && m.images.length > 0) {
+      imageMsgIndices.push(i)
+    }
+  }
+  if (imageMsgIndices.length <= maxBeforeEvict) return messages
+  const evictCount = Math.floor((imageMsgIndices.length - safeMin) / safeStep) * safeStep
+  if (evictCount <= 0) return messages
+  const dropSet = new Set(imageMsgIndices.slice(0, evictCount))
+  return messages.map((m, idx) => {
+    if (!dropSet.has(idx) || m.role !== 'tool') return m
     const { images: _dropped, ...rest } = m
     return rest
   })
