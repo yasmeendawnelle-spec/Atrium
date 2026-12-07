@@ -10,6 +10,7 @@ import {
   Globe,
   ListChecks,
   ListPlus,
+  MessageSquareDashed,
   Mic,
   MicOff,
   Minimize2,
@@ -17,6 +18,7 @@ import {
   Pencil,
   Plug,
   Plus,
+  Rocket,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
@@ -64,6 +66,8 @@ export type SlashAction =
   | 'ultracode'
   | 'import'
   | 'review'
+  | 'btw'
+  | 'ship'
 
 interface Props {
   busy: boolean
@@ -308,8 +312,20 @@ export function Composer({
                   desc: ft('review.slashDesc'),
                   icon: FileCode2,
                 },
+                {
+                  id: 'ship',
+                  cmd: '/ship',
+                  desc: ft('ship.slashDesc'),
+                  icon: Rocket,
+                },
               ]
             : []),
+          {
+            id: 'btw',
+            cmd: '/btw',
+            desc: ft('btw.slashDesc'),
+            icon: MessageSquareDashed,
+          },
         ]
       : []),
     ...(canCompact && onSlashCommand ? [{ id: 'compact', cmd: '/compact', desc: t('chat.slashCompact'), icon: Minimize2 }] : []),
@@ -466,6 +482,17 @@ export function Composer({
       const ins = `/${skillName} `
       const replaceLeadingSlash = !value.trim() || value.trim().startsWith('/')
       const next = replaceLeadingSlash ? ins : `${value.trimEnd()}\n${ins}`
+      onChangeText(next)
+      requestAnimationFrame(() => {
+        const el = ref.current
+        if (!el) return
+        el.focus()
+        el.setSelectionRange(next.length, next.length)
+      })
+      return
+    }
+    if (id === 'btw') {
+      const next = '/btw '
       onChangeText(next)
       requestAnimationFrame(() => {
         const el = ref.current

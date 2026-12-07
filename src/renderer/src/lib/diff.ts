@@ -8,16 +8,19 @@ export interface ParsedDiffLine {
   newLine?: number
   side?: 'old' | 'new'
   line?: number
+  /** 0-based hunk index when `kind === 'hunk'`. */
+  hunkIndex?: number
 }
 
 const HUNK_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/
 
-/** Parses unified diff output and attaches 1-based old/new file line coordinates. */
+/** Parses unified diff output and attaches 1-based old/new file line coordinates and 0-based hunk indices. */
 export function parseUnifiedDiff(diff: string): ParsedDiffLine[] {
   const raw = diff.split('\n')
   const out: ParsedDiffLine[] = []
   let oldPtr = 0
   let newPtr = 0
+  let hunkCount = 0
 
   for (let i = 0; i < raw.length; i++) {
     const text = raw[i] ?? ''
@@ -29,7 +32,7 @@ export function parseUnifiedDiff(diff: string): ParsedDiffLine[] {
     if (hunk) {
       oldPtr = Number(hunk[1])
       newPtr = Number(hunk[2])
-      out.push({ index: i, kind: 'hunk', text })
+      out.push({ index: i, kind: 'hunk', text, hunkIndex: hunkCount++ })
       continue
     }
     if (text.startsWith('+')) {
@@ -60,6 +63,7 @@ export interface SplitDiffRow {
   index: number
   kind: 'file' | 'hunk' | 'pair'
   headerText?: string
+  hunkIndex?: number
   left?: ParsedDiffLine
   right?: ParsedDiffLine
 }
@@ -72,7 +76,12 @@ export function buildSplitDiffRows(parsed: ParsedDiffLine[]): SplitDiffRow[] {
   while (i < parsed.length) {
     const cur = parsed[i]!
     if (cur.kind === 'file' || cur.kind === 'hunk') {
-      rows.push({ index: rowIdx++, kind: cur.kind, headerText: cur.text })
+      rows.push({
+        index: rowIdx++,
+        kind: cur.kind,
+        headerText: cur.text,
+        ...(cur.hunkIndex !== undefined ? { hunkIndex: cur.hunkIndex } : {}),
+      })
       i++
       continue
     }
@@ -99,6 +108,52 @@ export function buildSplitDiffRows(parsed: ParsedDiffLine[]): SplitDiffRow[] {
     }
   }
   return rows
+}
+
+/** Extracts a standalone unified diff patch for a 0-based hunk index inside a file diff. */
+export function extractHunkPatch(fileDiff: string, hunkIndex: number, fallbackPath?: string): string | null {
+  if (!fileDiff.trim() || hunkIndex < 0) return null
+  const lines = fileDiff.replace(/\r\n/g, '\n').split('\n')
+  const headers: string[] = []
+  const hunks: string[][] = []
+  let currentHunk: string[] | null = null
+
+  for (const line of lines) {
+    if (line.startsWith('@@ ')) {
+      currentHunk = [line]
+      hunks.push(currentHunk)
+      continue
+    }
+    if (currentHunk) {
+      currentHunk.push(line)
+    } else if (
+      line.startsWith('diff --git ') ||
+      line.startsWith('index ') ||
+      line.startsWith('--- ') ||
+      line.startsWith('+++ ') ||
+      line.startsWith('new file mode') ||
+      line.startsWith('deleted file mode')
+    ) {
+      headers.push(line)
+    }
+  }
+
+  const target = hunks[hunkIndex]
+  if (!target || target.length === 0) return null
+  while (target.length > 1 && target[target.length - 1] === '') {
+    target.pop()
+  }
+
+  const hasMinus = headers.some((h) => h.startsWith('--- '))
+  const hasPlus = headers.some((h) => h.startsWith('+++ '))
+  const finalHeaders = [...headers]
+  if (!hasMinus || !hasPlus) {
+    const cleanRel = (fallbackPath ?? '').replace(/\\/g, '/').replace(/^\/+/, '')
+    if (!cleanRel) return null
+    if (!hasMinus) finalHeaders.push(`--- a/${cleanRel}`)
+    if (!hasPlus) finalHeaders.push(`+++ b/${cleanRel}`)
+  }
+  return `${finalHeaders.join('\n')}\n${target.join('\n')}\n`
 }
 
 /** Formats pending inline diff comments into an actionable prompt for the agent. */

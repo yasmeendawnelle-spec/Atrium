@@ -37,6 +37,9 @@ import type {
   ExternalSessionScanResult,
   GitCommitResult,
   GitHubIssueSummary,
+  GitHubPrCreateResult,
+  GitHubPrPostReviewResult,
+  GitHubPrStatus,
   GitPrUrlResult,
   GitPushResult,
   GithubImportResult,
@@ -48,6 +51,7 @@ import type {
   PickedFileResult,
   QueuedMessage,
   ReviewScope,
+  SideQueryResult,
   SkillDetail,
   SkillDraft,
   SkillInfo,
@@ -97,8 +101,10 @@ import type {
   WorktreeMergeResult,
   WorkspaceChanges,
   WorkspaceFilePreview,
+  WorkspaceTrustStatus,
 } from './types.ts'
 import type {
+  ContextBudgetReport,
   FleetDiffResult,
   FleetLaunchResult,
   FleetTaskDraft,
@@ -218,6 +224,8 @@ export interface CoreMethods {
   'agent.regenerate': (conversationId: string) => void
   'agent.compact': (conversationId: string) => Conversation
   'agent.stop': (conversationId: string) => void
+  'agent.sideQuery': (conversationId: string, question: string, queryId?: string) => SideQueryResult
+  'agent.stopSideQuery': (queryId: string) => void
   'agent.approve': (approvalId: string, decision: ApprovalDecision) => void
   'agent.allows': (workspace?: string) => string[]
   'agent.revokeAllows': (workspace?: string) => void
@@ -231,9 +239,24 @@ export interface CoreMethods {
   'workspace.gitInfo': (workspace?: string) => GitRepoStatus
   'workspace.gitCommit': (workspace: string, message: string, paths?: string[]) => GitCommitResult
   'workspace.gitStage': (workspace: string, paths: string[], staged: boolean) => WorkspaceChanges
+  'workspace.gitStageHunk': (workspace: string, hunkPatch: string, staged: boolean, conversationId?: string) => WorkspaceChanges
+  'workspace.gitRevertHunk': (workspace: string, hunkPatch: string, conversationId?: string) => WorkspaceChanges
   'workspace.gitCheckout': (workspace: string, branch: string, createNew?: boolean) => GitRepoStatus
   'workspace.gitPush': (workspace: string) => GitPushResult
   'workspace.gitPrUrl': (workspace: string, title?: string) => GitPrUrlResult
+  'workspace.githubPrStatus': (workspace?: string) => GitHubPrStatus
+  'workspace.githubCreatePr': (
+    workspace: string,
+    opts?: { title?: string; body?: string; base?: string; draft?: boolean },
+  ) => GitHubPrCreateResult
+  'workspace.githubPostReview': (
+    workspace: string,
+    prNumber: number,
+    review: CodeReviewResult,
+  ) => GitHubPrPostReviewResult
+  'workspace.trustStatus': (workspace?: string) => WorkspaceTrustStatus
+  'workspace.setTrusted': (workspace: string, trusted: boolean) => WorkspaceTrustStatus
+  'workspace.contextBudget': (workspace?: string) => ContextBudgetReport
   'workspace.suggestCommitMessage': (workspace?: string, conversationId?: string) => string
   'workspace.aiReview': (opts?: {
     workspace?: string
@@ -461,6 +484,8 @@ export const CORE_METHODS: readonly CoreMethod[] = [
   'agent.regenerate',
   'agent.compact',
   'agent.stop',
+  'agent.sideQuery',
+  'agent.stopSideQuery',
   'agent.approve',
   'agent.allows',
   'agent.revokeAllows',
@@ -474,9 +499,17 @@ export const CORE_METHODS: readonly CoreMethod[] = [
   'workspace.gitInfo',
   'workspace.gitCommit',
   'workspace.gitStage',
+  'workspace.gitStageHunk',
+  'workspace.gitRevertHunk',
   'workspace.gitCheckout',
   'workspace.gitPush',
   'workspace.gitPrUrl',
+  'workspace.githubPrStatus',
+  'workspace.githubCreatePr',
+  'workspace.githubPostReview',
+  'workspace.trustStatus',
+  'workspace.setTrusted',
+  'workspace.contextBudget',
   'workspace.suggestCommitMessage',
   'workspace.aiReview',
   'workspace.gitMergeWorktree',
@@ -594,6 +627,7 @@ export interface HostMethods {
   'app.focusMain': () => void
   'app.notify': (opts: { title: string; body: string; conversationId?: string }) => void
   'app.setBackgroundActive': (active: boolean) => void
+  'app.setKeepAwake': (active: boolean) => void
   'app.updateQuickShortcut': (shortcut: string) => { ok: boolean; error?: string }
   'app.syncPinnedApps': (apps: Array<{ id: string; title: string; alwaysOnTop?: boolean }>) => void
   'browser.state': (conversationId?: string) => BrowserSnapshot

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, ChevronRight, ShieldAlert, ShieldCheck, X } from 'lucide-react'
-import type { SandboxMode } from '@shared/types.ts'
+import type { SandboxMode, WorkspaceTrustStatus } from '@shared/types.ts'
 import type { PolicyDecision, PolicyInspection, ProjectPolicyConfig } from '@shared/studio_features.ts'
 import { call, errorMessage } from '../lib/api.ts'
 import { closePolicyModal, toast, useStore } from '../lib/store.ts'
@@ -17,6 +17,7 @@ interface PolicyFormState {
   allowWriteText: string
   denyCommandsText: string
   allowCommandsText: string
+  allowedDomainsText: string
   sandboxMode: '' | SandboxMode
   allowNetwork: 'inherit' | 'allow' | 'deny'
 }
@@ -41,6 +42,7 @@ function configToForm(cfg: ProjectPolicyConfig): PolicyFormState {
     allowWriteText: toLines(cfg.allowWrite),
     denyCommandsText: toLines(cfg.denyCommands),
     allowCommandsText: toLines(cfg.allowCommands),
+    allowedDomainsText: toLines(cfg.allowedDomains),
     sandboxMode: cfg.sandboxMode ?? '',
     allowNetwork: cfg.allowNetwork === true ? 'allow' : cfg.allowNetwork === false ? 'deny' : 'inherit',
   }
@@ -63,6 +65,8 @@ function formToConfig(form: PolicyFormState): ProjectPolicyConfig {
   if (denyCommands.length) out.denyCommands = denyCommands
   const allowCommands = fromLines(form.allowCommandsText)
   if (allowCommands.length) out.allowCommands = allowCommands
+  const allowedDomains = fromLines(form.allowedDomainsText)
+  if (allowedDomains.length) out.allowedDomains = allowedDomains
   if (form.sandboxMode) out.sandboxMode = form.sandboxMode
   if (form.allowNetwork === 'allow') out.allowNetwork = true
   else if (form.allowNetwork === 'deny') out.allowNetwork = false
@@ -80,6 +84,7 @@ export function PolicyModal() {
 
   const [scope, setScope] = useState<'project' | 'local'>('project')
   const [inspection, setInspection] = useState<PolicyInspection | null>(null)
+  const [trustStatus, setTrustStatus] = useState<WorkspaceTrustStatus | null>(null)
   const [form, setForm] = useState<PolicyFormState>(() => configToForm({}))
   const [showDefaults, setShowDefaults] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -93,8 +98,12 @@ export function PolicyModal() {
         return
       }
       try {
-        const res = await call('policy.inspect', workspace)
+        const [res, trust] = await Promise.all([
+          call('policy.inspect', workspace),
+          call('workspace.trustStatus', workspace).catch(() => null),
+        ])
         setInspection(res)
+        setTrustStatus(trust)
         setForm(configToForm(targetScope === 'local' ? res.localConfig : res.projectConfig))
       } catch (err) {
         toast(errorMessage(err), 'error')
@@ -180,6 +189,18 @@ export function PolicyModal() {
   const allowWriteCount = fromLines(form.allowWriteText).length
   const denyCmdCount = fromLines(form.denyCommandsText).length
   const allowCmdCount = fromLines(form.allowCommandsText).length
+  const allowedDomainsCount = fromLines(form.allowedDomainsText).length
+
+  const toggleWorkspaceTrust = async () => {
+    if (!workspace || !trustStatus) return
+    try {
+      const next = await call('workspace.setTrusted', workspace, !trustStatus.trusted)
+      setTrustStatus(next)
+      toast(next.trusted ? ft('trust.trustedToast') : ft('trust.revokedToast'))
+    } catch (err) {
+      toast(errorMessage(err), 'error')
+    }
+  }
 
   return createPortal(
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && closePolicyModal()}>
@@ -216,6 +237,21 @@ export function PolicyModal() {
                     <span>{inspection.protectSensitiveFiles ? ft('policy.shieldActive') : ft('policy.shieldPaused')}</span>
                   </span>
                   <span className="small">{ft('policy.rulesCount', { count: inspection.activeRuleCount })}</span>
+                </div>
+              )}
+
+              {trustStatus && (
+                <div className={`feature-banner ${trustStatus.trusted ? 'ok' : trustStatus.hasLocalHooks ? 'warn' : ''}`}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
+                    {trustStatus.trusted ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />}
+                    <span>
+                      {trustStatus.trusted ? ft('trust.trustedLabel') : ft('trust.untrustedLabel')}
+                      {trustStatus.hasLocalHooks ? ` (${trustStatus.hookFiles.join(', ')})` : ''}
+                    </span>
+                  </span>
+                  <button type="button" className="btn btn-small" onClick={() => void toggleWorkspaceTrust()}>
+                    {trustStatus.trusted ? ft('trust.revokeBtn') : ft('trust.trustBtn')}
+                  </button>
                 </div>
               )}
 
@@ -420,6 +456,23 @@ export function PolicyModal() {
                     value={form.allowCommandsText}
                     onChange={(e) => setForm((f) => ({ ...f, allowCommandsText: e.target.value }))}
                   />
+                </div>
+                <div className="policy-field" style={{ gridColumn: '1 / -1' }}>
+                  <div className="policy-field-head">
+                    <label htmlFor="policy-allowed-domains" className="policy-field-title">
+                      <span className="policy-rule-dot allow" aria-hidden />
+                      <span>{ft('policy.allowedDomains')}</span>
+                    </label>
+                    {allowedDomainsCount > 0 && <span className="policy-rule-count">{allowedDomainsCount}</span>}
+                  </div>
+                  <textarea
+                    id="policy-allowed-domains"
+                    className="policy-textarea"
+                    value={form.allowedDomainsText}
+                    onChange={(e) => setForm((f) => ({ ...f, allowedDomainsText: e.target.value }))}
+                    placeholder={'github.com\n*.npmjs.org\napi.pypi.org'}
+                  />
+                  <span className="muted small">{ft('policy.allowedDomainsHint')}</span>
                 </div>
               </div>
 

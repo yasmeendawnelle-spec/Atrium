@@ -1841,6 +1841,7 @@ function ImportExportSection() {
 
 function SystemSection() {
   const { t } = useTranslation()
+  const ft = useFeatureText()
   const settings = useStore((s) => s.settings)!
   const [proxyUrl, setProxyUrl] = useState(settings.proxyUrl ?? '')
   const [shortcutInput, setShortcutInput] = useState(settings.quickEntryShortcut ?? 'Alt+Space')
@@ -1921,6 +1922,21 @@ function SystemSection() {
               type="checkbox"
               checked={Boolean(settings.runInBackground)}
               onChange={(e) => void updateSetting({ runInBackground: e.target.checked })}
+            />
+            <span />
+          </label>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-row-meta">
+            <strong>{ft('settings.keepAwakeTitle')}</strong>
+            <span>{ft('settings.keepAwakeDesc')}</span>
+          </div>
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={settings.keepAwakeWhileRunning !== false}
+              onChange={(e) => void updateSetting({ keepAwakeWhileRunning: e.target.checked })}
             />
             <span />
           </label>

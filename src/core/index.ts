@@ -28,6 +28,8 @@ import { MemoryStore } from './memory.ts'
 import { detectRuntimes } from './runtimes.ts'
 import { prewarmPtyHelper } from './pty.ts'
 import { detectSandboxCapabilities } from './sandbox.ts'
+import { analyzeContextBudget } from './diagnostics.ts'
+import { inspectWorkspaceHooks } from './hooks.ts'
 import { hasSpeechApiKey, saveSpeechApiKey, transcribeSpeech } from './speech.ts'
 import { TerminalManager } from './terminal.ts'
 import {
@@ -54,16 +56,21 @@ import {
   buildGitHubPrUrl,
   checkoutGitBranch,
   commitGitChanges,
+  createGitHubPr,
   createGitWorktree,
   fetchGitHubIssues,
   getGitAheadBehind,
   getGitChanges,
+  getGitHubPrStatus,
   getGitRepoStatus,
   isLinkedWorktree,
   listGitBranches,
+  postGitHubPrReview,
   pushGitBranch,
   removeGitWorktree,
+  revertGitHunk,
   stageGitFiles,
+  stageGitHunk,
 } from './tools/git.ts'
 import { SkillsManager } from './tools/skills.ts'
 
@@ -255,6 +262,22 @@ async function main(): Promise<void> {
     onAction: (req, formattedPrompt) => dispatchIdeAction(req, formattedPrompt),
   })
 
+  const activeKeepAwakeRuns = new Set<string>()
+  const syncKeepAwake = () => {
+    const active = activeKeepAwakeRuns.size > 0 && settings.get().keepAwakeWhileRunning !== false
+    void callHost('app.setKeepAwake', active).catch(() => undefined)
+  }
+  const trackAgentKeepAwake = (payload: Parameters<typeof emit>[0]['payload']) => {
+    if (!payload || typeof payload !== 'object' || !('type' in payload) || !('conversationId' in payload)) return
+    const ev = payload as { type: string; conversationId: string }
+    if (ev.type === 'turn_start') {
+      activeKeepAwakeRuns.add(ev.conversationId)
+      syncKeepAwake()
+    } else if (ev.type === 'turn_end') {
+      if (activeKeepAwakeRuns.delete(ev.conversationId)) syncKeepAwake()
+    }
+  }
+
   const agent = new AgentLoop({
     settings,
     mcp,
@@ -271,6 +294,7 @@ async function main(): Promise<void> {
     preview: previews,
     ideBridge,
     emit: (payload) => {
+      trackAgentKeepAwake(payload)
       emit({ channel: 'agent', payload })
       if (payload.type === 'message_saved' && payload.message.role === 'assistant' && payload.message.usage) {
         const provider = payload.message.providerId
@@ -347,7 +371,10 @@ async function main(): Promise<void> {
     terminal,
     memory,
     knowledge,
-    emitAgent: (payload) => emit({ channel: 'agent', payload }),
+    emitAgent: (payload) => {
+      trackAgentKeepAwake(payload)
+      emit({ channel: 'agent', payload })
+    },
     onChange: (rules) => emit({ channel: 'automations', payload: rules }),
     onChatsChanged: () => emit({ channel: 'chats', payload: chats.list() }),
     notify: (opts) => callHost('app.notify', opts).catch(() => undefined),
@@ -430,6 +457,7 @@ async function main(): Promise<void> {
       const prevMode = resolveConfiguredBrowserMode(settings.get())
       const updated = await settings.update(patch)
       automations.syncBackgroundState()
+      if (patch.keepAwakeWhileRunning !== undefined) syncKeepAwake()
       if (patch.quickEntryShortcut !== undefined && (updated.quickEntryShortcut ?? '') !== prevShortcut) {
         await callHost('app.updateQuickShortcut', updated.quickEntryShortcut ?? '').catch(() => undefined)
       }
@@ -722,6 +750,14 @@ async function main(): Promise<void> {
       return agent.compact(conversation)
     },
     'agent.stop': (conversationId) => agent.stop(conversationId),
+    'agent.sideQuery': async (conversationId, question, queryId) => {
+      requireAccount()
+      await syncRelayPulseForConversation(conversationId)
+      const conversation = await chats.get(conversationId)
+      if (!conversation) throw new Error(`No chat with id "${conversationId}".`)
+      return agent.sideQuery(conversation, question, queryId ? { queryId } : undefined)
+    },
+    'agent.stopSideQuery': (queryId) => agent.stopSideQuery(queryId),
     'agent.approve': (approvalId, decision) => agent.approve(approvalId, decision),
     'agent.allows': (workspace) => agent.sessionAllowsFor(workspace ?? settings.get().workspace),
     'agent.revokeAllows': (workspace) => agent.clearSessionAllows(workspace ?? settings.get().workspace),
@@ -768,6 +804,19 @@ async function main(): Promise<void> {
       await stageGitFiles(ws, paths, staged)
       return computeWorkspaceChanges(chats, checkpoints, ws)
     },
+    'workspace.gitStageHunk': async (workspace, hunkPatch, staged, conversationId) => {
+      const ws = workspace || settings.get().workspace
+      if (!ws) throw new Error('No workspace folder is set.')
+      await stageGitHunk(ws, hunkPatch, staged)
+      return computeWorkspaceChanges(chats, checkpoints, ws, conversationId)
+    },
+    'workspace.gitRevertHunk': async (workspace, hunkPatch, conversationId) => {
+      const ws = workspace || settings.get().workspace
+      if (!ws) throw new Error('No workspace folder is set.')
+      await revertGitHunk(ws, hunkPatch)
+      invalidateWorkspaceFilesCache(ws)
+      return computeWorkspaceChanges(chats, checkpoints, ws, conversationId)
+    },
     'workspace.gitCheckout': async (workspace, branch, createNew) => {
       const ws = workspace || settings.get().workspace
       if (!ws) throw new Error('No workspace folder is set.')
@@ -785,6 +834,52 @@ async function main(): Promise<void> {
       if (!ws) throw new Error('No workspace folder is set.')
       return buildGitHubPrUrl(ws, title)
     },
+    'workspace.githubPrStatus': (workspace) => getGitHubPrStatus(workspace ?? settings.get().workspace),
+    'workspace.githubCreatePr': async (workspace, opts) => {
+      const ws = workspace || settings.get().workspace
+      if (!ws) throw new Error('No workspace folder is set.')
+      return createGitHubPr(ws, opts)
+    },
+    'workspace.githubPostReview': async (workspace, prNumber, review) => {
+      const ws = workspace || settings.get().workspace
+      if (!ws) throw new Error('No workspace folder is set.')
+      return postGitHubPrReview(ws, prNumber, review)
+    },
+    'workspace.trustStatus': async (workspace) => {
+      const ws = workspace ?? settings.get().workspace
+      const hooks = await inspectWorkspaceHooks(ws)
+      return {
+        ...(ws ? { workspace: ws } : {}),
+        trusted: settings.isWorkspaceTrusted(ws),
+        hasLocalHooks: hooks.hasLocalHooks,
+        hookFiles: hooks.hookFiles,
+        hookCount: hooks.hookCount,
+        hooksGloballyEnabled: settings.get().enablePluginHooks === true,
+      }
+    },
+    'workspace.setTrusted': async (workspace, trusted) => {
+      await settings.setWorkspaceTrusted(workspace, trusted)
+      const hooks = await inspectWorkspaceHooks(workspace)
+      return {
+        workspace,
+        trusted: settings.isWorkspaceTrusted(workspace),
+        hasLocalHooks: hooks.hasLocalHooks,
+        hookFiles: hooks.hookFiles,
+        hookCount: hooks.hookCount,
+        hooksGloballyEnabled: settings.get().enablePluginHooks === true,
+      }
+    },
+    'workspace.contextBudget': (workspace) =>
+      analyzeContextBudget({
+        workspace: workspace ?? settings.get().workspace,
+        settings,
+        mcp,
+        skills,
+        customAgents,
+        plugins,
+        memory,
+        knowledge,
+      }),
     'workspace.suggestCommitMessage': (workspace, conversationId) =>
       suggestCommitMessage(settings, chats, checkpoints, workspace, conversationId, ensureProviderRoute),
     'workspace.gitMergeWorktree': (conversationId, opts) => fleet.merge(conversationId, opts),

@@ -36,6 +36,7 @@ import type {
   CodeReviewResult,
   DiffReviewComment,
   FileChangeEntry,
+  GitHubPrStatus,
   ImageAttachment,
   ReviewScope,
   WorkspaceChanges,
@@ -43,7 +44,7 @@ import type {
 } from '@shared/types.ts'
 import { useFeatureText } from '../locales/features.ts'
 import type { ParsedArtifact } from '../lib/artifacts.ts'
-import { buildSplitDiffRows, parseUnifiedDiff, type ParsedDiffLine } from '../lib/diff.ts'
+import { buildSplitDiffRows, extractHunkPatch, parseUnifiedDiff, type ParsedDiffLine } from '../lib/diff.ts'
 import { highlightCode } from '../lib/highlight.ts'
 import { useGlider } from '../lib/glider.ts'
 import { useDismissPopover } from '../lib/popover.ts'
@@ -131,6 +132,8 @@ function ChangeDiffLines({
   comments = [],
   onAddComment,
   onRemoveComment,
+  onStageHunk,
+  onRevertHunk,
 }: {
   path: string
   diff: string
@@ -138,15 +141,76 @@ function ChangeDiffLines({
   comments?: DiffReviewComment[]
   onAddComment?: (comment: Omit<DiffReviewComment, 'id'>) => void
   onRemoveComment?: (id: string) => void
+  onStageHunk?: (hunkPatch: string, staged: boolean) => Promise<void>
+  onRevertHunk?: (hunkPatch: string) => Promise<void>
 }) {
   const { t } = useTranslation()
+  const ft = useFeatureText()
   const [draftAnchor, setDraftAnchor] = useState<{ line: number; side: 'old' | 'new'; snippet: string } | null>(null)
   const [draftBody, setDraftBody] = useState('')
+  const [busyHunk, setBusyHunk] = useState<number | null>(null)
   const parsed = useMemo(() => parseUnifiedDiff(diff), [diff])
   const splitRows = useMemo(() => (viewMode === 'split' ? buildSplitDiffRows(parsed) : []), [parsed, viewMode])
   const lang = useMemo(() => diffLangFromPath(path), [path])
 
   if (!diff.trim()) return null
+
+  const triggerHunkAction = (hunkIndex: number, action: 'stage' | 'unstage' | 'revert') => {
+    if (busyHunk !== null) return
+    const patch = extractHunkPatch(diff, hunkIndex, path)
+    if (!patch) return
+    setBusyHunk(hunkIndex)
+    const run =
+      action === 'stage'
+        ? onStageHunk?.(patch, true)
+        : action === 'unstage'
+          ? onStageHunk?.(patch, false)
+          : onRevertHunk?.(patch)
+    void Promise.resolve(run).finally(() => setBusyHunk(null))
+  }
+
+  const renderHunkActions = (hunkIndex: number | undefined) => {
+    if (hunkIndex === undefined || (!onStageHunk && !onRevertHunk)) return null
+    const disabled = busyHunk !== null
+    return (
+      <span className="diff-hunk-actions">
+        {onStageHunk && (
+          <>
+            <button
+              type="button"
+              className="diff-hunk-btn"
+              disabled={disabled}
+              onClick={() => triggerHunkAction(hunkIndex, 'stage')}
+              title={ft('hunk.stage')}
+            >
+              + {ft('hunk.stage')}
+            </button>
+            <button
+              type="button"
+              className="diff-hunk-btn"
+              disabled={disabled}
+              onClick={() => triggerHunkAction(hunkIndex, 'unstage')}
+              title={ft('hunk.unstage')}
+            >
+              − {ft('hunk.unstage')}
+            </button>
+          </>
+        )}
+        {onRevertHunk && (
+          <button
+            type="button"
+            className="diff-hunk-btn danger"
+            disabled={disabled}
+            onClick={() => triggerHunkAction(hunkIndex, 'revert')}
+            title={ft('hunk.revert')}
+          >
+            <Undo2 size={10} />
+            <span>{ft('hunk.revert')}</span>
+          </button>
+        )}
+      </span>
+    )
+  }
 
   const commentsByKey = new Map<string, DiffReviewComment[]>()
   for (const c of comments) {
@@ -177,8 +241,9 @@ function ChangeDiffLines({
         {splitRows.map((row) => {
           if (row.kind === 'file' || row.kind === 'hunk') {
             return (
-              <div key={row.index} className={row.kind === 'file' ? 'diff-line diff-file' : 'diff-line diff-hunk'}>
+              <div key={row.index} className={row.kind === 'file' ? 'diff-line diff-file' : 'diff-line diff-hunk diff-hunk-row'}>
                 <span className="diff-code-text">{row.headerText || ' '}</span>
+                {row.kind === 'hunk' && renderHunkActions(row.hunkIndex)}
               </div>
             )
           }
@@ -292,7 +357,7 @@ function ChangeDiffLines({
           entry.kind === 'file'
             ? 'diff-line diff-file'
             : entry.kind === 'hunk'
-              ? 'diff-line diff-hunk'
+              ? 'diff-line diff-hunk diff-hunk-row'
               : entry.kind === 'add'
                 ? 'diff-line diff-add'
                 : entry.kind === 'del'
@@ -327,6 +392,7 @@ function ChangeDiffLines({
                 </span>
               )}
               <span className="diff-code-text">{renderDiffLineCode(entry, lang)}</span>
+              {entry.kind === 'hunk' && renderHunkActions(entry.hunkIndex)}
             </div>
 
             {lineComments.map((comment) => (
@@ -407,6 +473,8 @@ function ChangeRow({
   diffViewMode = 'unified',
   onToggleExpand,
   onToggleStage,
+  onStageHunk,
+  onRevertHunk,
   onPreviewFile,
   onRevert,
   comments,
@@ -419,6 +487,8 @@ function ChangeRow({
   diffViewMode?: 'unified' | 'split'
   onToggleExpand: () => void
   onToggleStage?: (staged: boolean) => void
+  onStageHunk?: (hunkPatch: string, staged: boolean) => Promise<void>
+  onRevertHunk?: (hunkPatch: string) => Promise<void>
   onPreviewFile?: () => void
   onRevert?: () => void
   comments: DiffReviewComment[]
@@ -498,6 +568,8 @@ function ChangeRow({
               comments={comments}
               onAddComment={onAddComment}
               onRemoveComment={onRemoveComment}
+              onStageHunk={item.status === 'modified' ? onStageHunk : undefined}
+              onRevertHunk={item.status === 'modified' ? onRevertHunk : undefined}
             />
           </div>
         </div>
@@ -528,9 +600,16 @@ export function StudioDrawer({
   onSubmitReviewComments,
   onGitCommit,
   onStageGitFiles,
+  onStageGitHunk,
+  onRevertGitHunk,
   onCheckoutBranch,
   onPushGit,
   onCreatePr,
+  prStatus,
+  prLoading,
+  onRefreshPrStatus,
+  onFixFailingCi,
+  onPostReviewToPr,
   onSuggestCommitMessage,
   onMergeWorktree,
   aiReview,
@@ -568,9 +647,16 @@ export function StudioDrawer({
   onSubmitReviewComments?: () => void
   onGitCommit?: (message: string) => Promise<boolean>
   onStageGitFiles?: (paths: string[], staged: boolean) => Promise<void>
+  onStageGitHunk?: (hunkPatch: string, staged: boolean) => Promise<void>
+  onRevertGitHunk?: (hunkPatch: string) => Promise<void>
   onCheckoutBranch?: (branch: string, createNew?: boolean) => Promise<boolean>
   onPushGit?: () => Promise<boolean>
   onCreatePr?: () => Promise<void>
+  prStatus?: GitHubPrStatus | null
+  prLoading?: boolean
+  onRefreshPrStatus?: () => void
+  onFixFailingCi?: (pr: NonNullable<GitHubPrStatus['pr']>) => void
+  onPostReviewToPr?: (prNumber: number, review: CodeReviewResult) => Promise<void>
   onSuggestCommitMessage?: () => Promise<string>
   onMergeWorktree?: (opts: { commitMessage?: string; cleanupWorktree: boolean }) => Promise<boolean>
   aiReview?: CodeReviewResult | null
@@ -1231,6 +1317,73 @@ export function StudioDrawer({
                 </form>
               )}
 
+              {prStatus?.pr && (
+                <div className="studio-pr-card">
+                  <div className="studio-pr-head">
+                    <button
+                      type="button"
+                      className="studio-pr-link"
+                      onClick={() => void shell.openExternal(prStatus.pr!.url)}
+                      title={prStatus.pr.title}
+                    >
+                      <GitPullRequest size={13} />
+                      <strong>{ft('pr.openLabel', { number: prStatus.pr.number })}</strong>
+                      {prStatus.pr.isDraft && <span className="studio-pr-badge neutral">{ft('pr.draft')}</span>}
+                      <span className="studio-pr-title">{prStatus.pr.title}</span>
+                      <ExternalLink size={11} />
+                    </button>
+                    {onRefreshPrStatus && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        disabled={Boolean(prLoading)}
+                        onClick={onRefreshPrStatus}
+                        title={ft('pr.refresh')}
+                        aria-label={ft('pr.refresh')}
+                      >
+                        <RefreshCw size={12} className={prLoading ? 'spin' : undefined} />
+                      </button>
+                    )}
+                  </div>
+                  <div className="studio-pr-meta">
+                    {prStatus.pr.passingChecks > 0 && (
+                      <span className="studio-pr-badge pass">✓ {ft('pr.checksPass', { count: prStatus.pr.passingChecks })}</span>
+                    )}
+                    {prStatus.pr.failingChecks > 0 && (
+                      <span className="studio-pr-badge fail">✕ {ft('pr.checksFail', { count: prStatus.pr.failingChecks })}</span>
+                    )}
+                    {prStatus.pr.pendingChecks > 0 && (
+                      <span className="studio-pr-badge pending">● {ft('pr.checksPending', { count: prStatus.pr.pendingChecks })}</span>
+                    )}
+                    {prStatus.pr.reviewDecision && (
+                      <span className={`studio-pr-badge ${prStatus.pr.reviewDecision === 'APPROVED' ? 'pass' : 'fail'}`}>
+                        {prStatus.pr.reviewDecision === 'APPROVED' ? 'Approved' : 'Changes requested'}
+                      </span>
+                    )}
+                    {prStatus.pr.failingChecks > 0 && onFixFailingCi && (
+                      <button
+                        type="button"
+                        className="btn btn-small studio-pr-act"
+                        onClick={() => onFixFailingCi(prStatus.pr!)}
+                      >
+                        <Sparkles size={11} />
+                        <span>{ft('pr.fixFailingCi')}</span>
+                      </button>
+                    )}
+                    {aiReview && onPostReviewToPr && (
+                      <button
+                        type="button"
+                        className="btn btn-small studio-pr-act"
+                        onClick={() => void onPostReviewToPr(prStatus.pr!.number, aiReview)}
+                      >
+                        <Send size={11} />
+                        <span>{ft('pr.postReview')}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {(aiReviewLoading || aiReview) && (
                 <div className="studio-ai-review-panel">
                   <div className="studio-ai-review-head">
@@ -1417,6 +1570,8 @@ export function StudioDrawer({
                           ? (staged) => void onStageGitFiles([item.path], staged)
                           : undefined
                       }
+                      onStageHunk={changes.isGit ? onStageGitHunk : undefined}
+                      onRevertHunk={changes.isGit ? onRevertGitHunk : undefined}
                       onPreviewFile={() => void onPreviewFile(item.path)}
                       onRevert={item.revertible ? () => onRevertChange(item.path) : undefined}
                       comments={reviewComments.filter((c) => c.path === item.path)}

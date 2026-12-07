@@ -84,7 +84,7 @@ export function ApprovalCard({ request }: { request: ApprovalRequest }) {
           }
           onClick={() => void answer('allow_always')}
         >
-          {t('chat.approval.allowAlways')}
+          {request.alwaysRuleLabel ? `${t('chat.approval.allowAlways')} · ${request.alwaysRuleLabel}` : t('chat.approval.allowAlways')}
         </button>
         <button className="btn btn-approve" disabled={sent} onClick={() => void answer('allow')} autoFocus>
           {t('chat.approval.allow')}

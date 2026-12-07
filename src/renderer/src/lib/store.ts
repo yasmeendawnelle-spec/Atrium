@@ -32,6 +32,7 @@ import type {
   SandboxCapabilities,
   SkillInfo,
   TerminalSessionInfo,
+  TokenUsage,
   ToolRunStatus,
   UpdateState,
 } from '@shared/types.ts'
@@ -156,6 +157,18 @@ export interface State {
   streams: Record<string, StreamTurn>
   unreadChats: Record<string, boolean>
   queued: Record<string, QueuedMessage[]>
+  sideChats: Record<
+    string,
+    {
+      queryId: string
+      question: string
+      answer: string
+      running: boolean
+      model?: string
+      usage?: TokenUsage
+      error?: string
+    }
+  >
   diffComments: Record<string, DiffReviewComment[]>
   drafts: Record<string, ChatDraft>
   sessionAllows: string[]
@@ -218,6 +231,7 @@ let state: State = {
   streams: {},
   unreadChats: {},
   queued: {},
+  sideChats: {},
   diffComments: {},
   drafts: {},
   sessionAllows: [],
@@ -621,6 +635,37 @@ function onAgent(e: AgentEvent): void {
         const msg = e.message ? `: ${e.message}` : ''
         toast(`[${e.pluginName} · ${e.event}]${msg}`, e.decision === 'block' ? 'error' : 'ok')
       }
+      return
+    case 'side_delta':
+      setState((s) => {
+        const cur = s.sideChats[id]
+        if (!cur || cur.queryId !== e.queryId) return {}
+        return {
+          sideChats: {
+            ...s.sideChats,
+            [id]: { ...cur, answer: cur.answer + e.text },
+          },
+        }
+      })
+      return
+    case 'side_done':
+      setState((s) => {
+        const cur = s.sideChats[id]
+        if (!cur || cur.queryId !== e.queryId) return {}
+        return {
+          sideChats: {
+            ...s.sideChats,
+            [id]: {
+              ...cur,
+              running: false,
+              answer: e.answer || cur.answer,
+              ...(e.model ? { model: e.model } : {}),
+              ...(e.usage ? { usage: e.usage } : {}),
+              ...(e.error ? { error: e.error } : {}),
+            },
+          },
+        }
+      })
       return
     case 'error':
       flushStreamDeltas()
@@ -1314,6 +1359,57 @@ export async function acknowledgeDiscoveredPlugins(dismissForever = false): Prom
   }
   const updated = await call('settings.update', patch).catch(() => settings)
   setState({ settings: updated ?? settings, pluginDiscoveryOpen: false })
+}
+
+export async function runSideChat(conversationId: string, question: string): Promise<void> {
+  const clean = question.trim()
+  if (!clean) return
+  const queryId = `btw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+  setState((s) => ({
+    sideChats: {
+      ...s.sideChats,
+      [conversationId]: {
+        queryId,
+        question: clean,
+        answer: '',
+        running: true,
+      },
+    },
+  }))
+  try {
+    await call('agent.sideQuery', conversationId, clean, queryId)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    setState((s) => {
+      const cur = s.sideChats[conversationId]
+      if (!cur || cur.queryId !== queryId) return {}
+      return {
+        sideChats: {
+          ...s.sideChats,
+          [conversationId]: { ...cur, running: false, error: msg },
+        },
+      }
+    })
+  }
+}
+
+export function stopSideChat(conversationId: string): void {
+  const cur = getState().sideChats[conversationId]
+  if (!cur?.running) return
+  void call('agent.stopSideQuery', cur.queryId).catch(() => undefined)
+}
+
+export function clearSideChat(conversationId: string): void {
+  const cur = getState().sideChats[conversationId]
+  if (cur?.running) {
+    void call('agent.stopSideQuery', cur.queryId).catch(() => undefined)
+  }
+  setState((s) => {
+    if (!(conversationId in s.sideChats)) return {}
+    const next = { ...s.sideChats }
+    delete next[conversationId]
+    return { sideChats: next }
+  })
 }
 
 export function toast(text: string, tone: 'ok' | 'error' = 'ok'): void {

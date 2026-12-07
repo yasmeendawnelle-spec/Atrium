@@ -5,16 +5,20 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   FileText,
   FolderOpen,
   FolderSearch,
   GitBranch,
   Globe,
+  MessageSquareDashed,
   PanelRight,
   Plug,
   Plus,
   Search,
+  ShieldAlert,
   Sparkles,
+  Square,
   Store,
   Undo2,
   X,
@@ -26,12 +30,14 @@ import {
   type CodeReviewResult,
   type DiffReviewComment,
   type DocumentAttachment,
+  type GitHubPrStatus,
   type GitRepoStatus,
   type ImageAttachment,
   type QueuedMessage,
   type ReviewScope,
   type WorkspaceChanges,
   type WorkspaceFilePreview,
+  type WorkspaceTrustStatus,
   type WorkScene,
 } from '@shared/types.ts'
 import { groupModelsByVendor, type ModelVendorGroup } from '@shared/relaypulse.ts'
@@ -60,6 +66,7 @@ import {
   addDiffComment,
   browserSnapshotFor,
   clearDiffComments,
+  clearSideChat,
   diffReviewKey,
   draftKey,
   EMPTY_DRAFT,
@@ -71,8 +78,10 @@ import {
   openSettings,
   refreshSkills,
   removeDiffComment,
+  runSideChat,
   setBrowserSnapshot,
   setState,
+  stopSideChat,
   subscribeStream,
   toast,
   toggleDesktopControlEnabled,
@@ -89,6 +98,7 @@ import { EffortMeter, EffortSlider } from '../components/EffortSlider.tsx'
 import { OrchestratorChip, OrchestratorToggle } from '../components/Orchestrator.tsx'
 import { UltracodeChip, UltracodeToggle } from '../components/Ultracode.tsx'
 import { MessageList } from '../components/MessageList.tsx'
+import { Markdown } from '../components/Markdown.tsx'
 import { Oculus, type OculusState } from '../components/Oculus.tsx'
 import { PlanProgressCard } from '../components/PlanProgressCard.tsx'
 import { StudioDrawer, type StudioTab } from '../components/StudioDrawer.tsx'
@@ -459,6 +469,7 @@ export function ChatView() {
   const chatId = useStore((s) => s.activeChatId)
   const conversation = useStore((s) => (chatId ? s.conversations[chatId] : undefined))
   const live = useStore((s) => liveFor(s, chatId))
+  const sideChat = useStore((s) => (chatId ? s.sideChats[chatId] : undefined))
   const queued = useStore((s) => (chatId ? s.queued[chatId] ?? EMPTY_QUEUE : EMPTY_QUEUE))
   const draft = useStore((s) => s.drafts[draftKey(chatId)] ?? EMPTY_DRAFT)
   const providers = useStore((s) => s.providers)
@@ -519,6 +530,10 @@ export function ChatView() {
   const [selectedArtifactUid, setSelectedArtifactUid] = useState<string | null>(null)
   const [drawerFiles, setDrawerFiles] = useState<string[]>([])
   const [workspaceGit, setWorkspaceGit] = useState<GitRepoStatus | null>(null)
+  const [trustStatus, setTrustStatus] = useState<WorkspaceTrustStatus | null>(null)
+  const [trustDismissedWs, setTrustDismissedWs] = useState<string | null>(null)
+  const [prStatus, setPrStatus] = useState<GitHubPrStatus | null>(null)
+  const [prLoading, setPrLoading] = useState(false)
   const [changes, setChanges] = useState<WorkspaceChanges | null>(null)
   const [changesLoading, setChangesLoading] = useState(false)
   const [aiReview, setAiReview] = useState<CodeReviewResult | null>(null)
@@ -680,6 +695,41 @@ export function ChatView() {
     }
   }, [workspace, changesRevision])
 
+  const loadPrStatus = useCallback(() => {
+    if (!workspace || !workspaceGit?.githubRepo) {
+      setPrStatus(null)
+      return
+    }
+    setPrLoading(true)
+    void call('workspace.githubPrStatus', workspace)
+      .then((res) => setPrStatus(res))
+      .catch(() => setPrStatus(null))
+      .finally(() => setPrLoading(false))
+  }, [workspace, workspaceGit?.githubRepo])
+
+  useEffect(() => {
+    if (!studioOpen || studioTab !== 'changes' || !workspaceGit?.githubRepo) return
+    loadPrStatus()
+  }, [studioOpen, studioTab, workspaceGit?.githubRepo, workspaceGit?.branch, changesRevision, loadPrStatus])
+
+  useEffect(() => {
+    if (!workspace) {
+      setTrustStatus(null)
+      return
+    }
+    let alive = true
+    void call('workspace.trustStatus', workspace)
+      .then((res) => {
+        if (alive) setTrustStatus(res)
+      })
+      .catch(() => {
+        if (alive) setTrustStatus(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [workspace])
+
   useEffect(() => {
     if (browserRequestedOpen === lastBrowserReqRef.current) return
     lastBrowserReqRef.current = browserRequestedOpen
@@ -837,6 +887,28 @@ export function ChatView() {
       openSessionImportModal()
     } else if (action === 'review') {
       await handleRunAiReview('uncommitted')
+    } else if (action === 'btw') {
+      toast(ft('btw.hint'))
+    } else if (action === 'ship') {
+      if (!workspace) return
+      const pr = prStatus?.pr
+      const branch = workspaceGit?.branch ?? changes?.branch ?? 'HEAD'
+      const dirtyCount = workspaceGit?.dirtyCount ?? changes?.items.length ?? 0
+      const shipLines = [
+        'Execute the `/ship` delivery workflow end-to-end for the current branch:',
+        '',
+        `Current Git context: branch=\`${branch}\`, uncommitted=${dirtyCount}${pr ? `, open PR=#${pr.number} (${pr.url})` : ', no open PR yet'}.`,
+        '',
+        'Steps:',
+        '1. Inspect `git status` and recent changes; run project verification (typecheck/tests/build) and fix any issues.',
+        '2. If there are uncommitted changes, stage them carefully (excluding secrets/temp files) and create a clear Conventional Commit.',
+        '3. Push the branch (`git push -u origin HEAD`).',
+        pr
+          ? `4. Check PR #${pr.number} CI status (\`gh pr checks ${pr.number}\`); if any check failed, inspect logs, fix, re-verify, and push.`
+          : '4. Create a Pull Request (`gh pr create`) with a concise summary and verification checklist, then check its CI status.',
+        '5. Report the final commit hash, PR URL, and CI readiness.',
+      ]
+      void sendMessage(shipLines.join('\n'))
     }
   }
 
@@ -1213,6 +1285,21 @@ export function ChatView() {
         </>
       }
       onSend={(text, images, documents: DocumentAttachment[]) => {
+        const btwMatch = /^\/btw(?:\s+([\s\S]+))?$/i.exec(text.trim())
+        if (btwMatch && images.length === 0 && documents.length === 0) {
+          const q = (btwMatch[1] ?? '').trim()
+          if (!q) {
+            toast(ft('btw.hint'))
+            return
+          }
+          if (!chatId) {
+            toast(ft('btw.hint'))
+            return
+          }
+          updateDraft(chatId, () => EMPTY_DRAFT)
+          void runSideChat(chatId, q)
+          return
+        }
         updateDraft(chatId, () => EMPTY_DRAFT)
         void sendMessage(text, images, documents)
       }}
@@ -1301,6 +1388,29 @@ export function ChatView() {
     }
   }
 
+  const handleStageGitHunk = async (hunkPatch: string, staged: boolean): Promise<void> => {
+    if (!workspace) return
+    try {
+      const next = await call('workspace.gitStageHunk', workspace, hunkPatch, staged, chatId ?? undefined)
+      setChanges(next)
+      toast(staged ? ft('hunk.stagedToast') : ft('hunk.unstagedToast'))
+    } catch (err) {
+      toast(errorMessage(err), 'error')
+    }
+  }
+
+  const handleRevertGitHunk = async (hunkPatch: string): Promise<void> => {
+    if (!workspace) return
+    try {
+      const next = await call('workspace.gitRevertHunk', workspace, hunkPatch, chatId ?? undefined)
+      setChanges(next)
+      loadFiles()
+      toast(ft('hunk.revertedToast'))
+    } catch (err) {
+      toast(errorMessage(err), 'error')
+    }
+  }
+
   const handleCheckoutBranch = async (branch: string, createNew = false): Promise<boolean> => {
     if (!workspace) return false
     try {
@@ -1332,16 +1442,43 @@ export function ChatView() {
   const handleCreatePr = async (): Promise<void> => {
     if (!workspace) return
     try {
-      const res = await call('workspace.gitPrUrl', workspace, title)
-      try {
-        const snap = await call('browser.open', res.url, chatId ?? undefined)
-        setBrowserSnapshot(snap, chatId)
-        setStudioTab('browser')
-        setStudioOpen(true)
-      } catch {
-        await shell.openExternal(res.url)
+      const res = await call('workspace.githubCreatePr', workspace, { title })
+      if (res.createdVia === 'api' && res.number) {
+        toast(ft('pr.createdToast', { number: res.number }))
+        loadPrStatus()
+      }
+      if (res.url) {
+        try {
+          const snap = await call('browser.open', res.url, chatId ?? undefined)
+          setBrowserSnapshot(snap, chatId)
+          setStudioTab('browser')
+          setStudioOpen(true)
+        } catch {
+          await shell.openExternal(res.url)
+        }
       }
       loadChanges()
+    } catch (err) {
+      toast(errorMessage(err), 'error')
+    }
+  }
+
+  const handleFixFailingCi = (pr: NonNullable<GitHubPrStatus['pr']>) => {
+    const failed = pr.checks.filter((c) => c.status === 'fail')
+    const lines = [
+      `Pull Request #${pr.number} (${pr.url}) has ${failed.length} failing CI check(s). Please inspect the failure logs, fix the root cause, verify locally, and push:`,
+      '',
+      ...failed.map((c, idx) => `${idx + 1}. **${c.name}** (${c.conclusion ?? 'failed'})${c.summary ? ` — ${c.summary}` : ''}${c.url ? ` (${c.url})` : ''}`),
+    ]
+    void sendMessage(lines.join('\n'))
+  }
+
+  const handlePostReviewToPr = async (prNumber: number, review: CodeReviewResult): Promise<void> => {
+    if (!workspace) return
+    try {
+      const res = await call('workspace.githubPostReview', workspace, prNumber, review)
+      toast(res.summary)
+      loadPrStatus()
     } catch (err) {
       toast(errorMessage(err), 'error')
     }
@@ -1453,9 +1590,16 @@ export function ChatView() {
       onSubmitReviewComments={handleSubmitReviewComments}
       onGitCommit={handleGitCommit}
       onStageGitFiles={handleStageGitFiles}
+      onStageGitHunk={handleStageGitHunk}
+      onRevertGitHunk={handleRevertGitHunk}
       onCheckoutBranch={handleCheckoutBranch}
       onPushGit={handlePushGit}
       onCreatePr={handleCreatePr}
+      prStatus={prStatus}
+      prLoading={prLoading}
+      onRefreshPrStatus={loadPrStatus}
+      onFixFailingCi={handleFixFailingCi}
+      onPostReviewToPr={handlePostReviewToPr}
       onSuggestCommitMessage={handleSuggestCommit}
       onMergeWorktree={handleMergeWorktree}
       aiReview={aiReview}
@@ -1565,6 +1709,114 @@ export function ChatView() {
     setRewindTarget(idx)
   }, [])
 
+  const trustBanner =
+    trustStatus &&
+    trustStatus.hasLocalHooks &&
+    !trustStatus.trusted &&
+    workspace &&
+    trustDismissedWs !== workspace ? (
+      <div className="trust-banner" role="alert">
+        <div className="trust-banner-copy">
+          <ShieldAlert size={15} />
+          <div>
+            <strong>{ft('trust.bannerTitle', { count: trustStatus.hookCount })}</strong>
+            <span>{ft('trust.bannerDesc', { files: trustStatus.hookFiles.join(', ') })}</span>
+          </div>
+        </div>
+        <div className="trust-banner-acts">
+          <button
+            type="button"
+            className="btn btn-small"
+            onClick={() => setTrustDismissedWs(workspace)}
+          >
+            {ft('trust.dismissBtn')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-small btn-primary"
+            onClick={() => {
+              void call('workspace.setTrusted', workspace, true)
+                .then((next) => {
+                  setTrustStatus(next)
+                  toast(ft('trust.trustedToast'))
+                })
+                .catch((err) => toast(errorMessage(err), 'error'))
+            }}
+          >
+            {ft('trust.trustBtn')}
+          </button>
+        </div>
+      </div>
+    ) : null
+
+  const sideChatCard =
+    chatId && sideChat ? (
+      <div className="side-chat-card" role="region" aria-label={ft('btw.title')}>
+        <div className="side-chat-head">
+          <div className="side-chat-title">
+            <MessageSquareDashed size={13} />
+            <span>{ft('btw.title')}</span>
+            <span className="side-chat-q" title={sideChat.question}>
+              {sideChat.question}
+            </span>
+          </div>
+          <div className="side-chat-meta">
+            {(sideChat.usage?.cacheReadTokens ?? 0) > 0 && (
+              <span className="side-chat-cache-pill">
+                {ft('btw.cacheHit', {
+                  tokens: `${Math.max(1, Math.round((sideChat.usage?.cacheReadTokens ?? 0) / 1000))}k`,
+                })}
+              </span>
+            )}
+            {sideChat.running ? (
+              <button
+                type="button"
+                className="btn btn-small"
+                onClick={() => stopSideChat(chatId)}
+                title={ft('btw.cancel')}
+              >
+                <Square size={10} />
+                <span>{ft('btw.cancel')}</span>
+              </button>
+            ) : (
+              sideChat.answer && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(sideChat.answer)
+                    toast(ft('btw.copied'))
+                  }}
+                  title={ft('btw.copy')}
+                  aria-label={ft('btw.copy')}
+                >
+                  <Copy size={12} />
+                </button>
+              )
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => clearSideChat(chatId)}
+              title={ft('btw.close')}
+              aria-label={ft('btw.close')}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+        <div className="side-chat-body">
+          {sideChat.error ? (
+            <div className="side-chat-err">{sideChat.error}</div>
+          ) : sideChat.answer ? (
+            <Markdown text={sideChat.answer} streaming={sideChat.running} />
+          ) : (
+            <span className="muted small">{ft('btw.running')}</span>
+          )}
+        </div>
+      </div>
+    ) : null
+
   if (empty) {
     const starters =
       workScene === 'work'
@@ -1671,6 +1923,7 @@ export function ChatView() {
               <p className="start-subtitle">{workScene === 'work' ? t('chat.workSubtitle') : t('chat.subtitle')}</p>
             </div>
             <div className="start-composer">
+              {trustBanner}
               {notice}
               {makeComposer('down')}
             </div>
@@ -1870,6 +2123,8 @@ export function ChatView() {
                 onDismiss={() => chatId && void clearChatPlan(chatId)}
               />
             )}
+            {trustBanner}
+            {sideChatCard}
             {notice}
             {makeComposer('up')}
             <p className="disclaimer">{t('chat.disclaimer')}</p>

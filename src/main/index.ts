@@ -10,6 +10,7 @@ import {
   nativeImage,
   nativeTheme,
   Notification,
+  powerSaveBlocker,
   protocol,
   screen,
   session,
@@ -41,6 +42,7 @@ let quitting = false
 let coreShutdownPromise: Promise<void> | null = null
 let coreShutdownDone = false
 let backgroundActive = false
+let powerSaveBlockerId: number | null = null
 let pinnedTrayApps: Array<{ id: string; title: string; alwaysOnTop?: boolean }> = []
 let tray: Tray | null = null
 let restarts = 0
@@ -257,6 +259,24 @@ const hostMethods: { [M in keyof HostMethods]: (...args: Parameters<HostMethods[
   'app.setBackgroundActive': async (active) => {
     backgroundActive = Boolean(active)
     updateTray()
+  },
+  'app.setKeepAwake': async (active) => {
+    if (screenshotRun) return
+    const want = Boolean(active)
+    if (want) {
+      if (powerSaveBlockerId === null || !powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+        powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension')
+      }
+    } else if (powerSaveBlockerId !== null) {
+      try {
+        if (powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+          powerSaveBlocker.stop(powerSaveBlockerId)
+        }
+      } catch {
+        /* ignore stop race */
+      }
+      powerSaveBlockerId = null
+    }
   },
   'app.updateQuickShortcut': async (shortcut) => quickEntry.updateShortcut(shortcut),
   'app.syncPinnedApps': async (apps) => {
@@ -943,6 +963,14 @@ if (!app.requestSingleInstanceLock()) {
   // Give the core a moment to stop MCP servers, so no child processes are orphaned.
   app.on('before-quit', (event) => {
     quitting = true
+    if (powerSaveBlockerId !== null) {
+      try {
+        if (powerSaveBlocker.isStarted(powerSaveBlockerId)) powerSaveBlocker.stop(powerSaveBlockerId)
+      } catch {
+        /* ignore */
+      }
+      powerSaveBlockerId = null
+    }
     tray?.destroy()
     tray = null
     quickEntry.dispose()

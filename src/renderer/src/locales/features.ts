@@ -485,6 +485,51 @@ const EN = {
   'ide.panelTitle': 'External IDE Companion',
   'ide.panelHint': 'Links VS Code, Cursor, Antigravity, Kiro, or Windsurf to Atrium so selected code and compiler error squiggles sync automatically. Shortcuts: Ctrl+Shift+L (Send Selection), Alt+Shift+A (Focus Atrium), Ctrl+Shift+; (Fix Errors).',
   'ide.noClients': 'No external IDE connected yet. Click "Install / Update" below (if your IDE is already open, run Reload Window once to activate).',
+
+  'policy.allowedDomains': 'Allowed Network Domains (one per line, e.g. github.com or *.npmjs.org)',
+  'policy.allowedDomainsHint': 'When non-empty, sandboxed commands route HTTP/HTTPS through a local allowlist proxy blocking all other hosts.',
+
+  'trust.bannerTitle': 'Untrusted workspace with {count} local hook(s)',
+  'trust.bannerDesc': 'Project hooks ({files}) are blocked until you explicitly trust this folder.',
+  'trust.trustBtn': 'Trust Workspace',
+  'trust.revokeBtn': 'Revoke Trust',
+  'trust.dismissBtn': 'Keep Blocked',
+  'trust.trustedLabel': 'Workspace Trusted for Local Hooks',
+  'trust.untrustedLabel': 'Local Hooks Blocked (Untrusted Folder)',
+  'trust.trustedToast': 'Workspace trusted — project-local hooks are now permitted.',
+  'trust.revokedToast': 'Revoked local hook trust for this workspace.',
+
+  'hunk.stage': 'Stage hunk',
+  'hunk.unstage': 'Unstage hunk',
+  'hunk.revert': 'Revert hunk',
+  'hunk.stagedToast': 'Staged diff hunk.',
+  'hunk.unstagedToast': 'Unstaged diff hunk.',
+  'hunk.revertedToast': 'Reverted diff hunk.',
+
+  'pr.openLabel': 'PR #{number}',
+  'pr.draft': 'Draft',
+  'pr.checksPass': '{count} passed',
+  'pr.checksFail': '{count} failed',
+  'pr.checksPending': '{count} running',
+  'pr.fixFailingCi': 'Fix Failing CI',
+  'pr.postReview': 'Post Review to PR',
+  'pr.postingReview': 'Posting…',
+  'pr.createdToast': 'Created Pull Request #{number}.',
+  'pr.refresh': 'Refresh PR status',
+  'ship.slashDesc': 'Verify, commit, push, open/check PR, and fix failing CI end-to-end',
+
+  'btw.title': 'Side Chat (/btw)',
+  'btw.slashDesc': 'Ask a quick cache-aware side question without polluting the main thread',
+  'btw.cacheHit': 'Cache hit {tokens}',
+  'btw.copy': 'Copy',
+  'btw.copied': 'Copied side answer.',
+  'btw.cancel': 'Stop',
+  'btw.close': 'Dismiss',
+  'btw.hint': 'Type `/btw <your question>` to ask without interrupting the main chat.',
+  'btw.running': 'Thinking in side chat…',
+
+  'settings.keepAwakeTitle': 'Keep computer awake while running',
+  'settings.keepAwakeDesc': 'Prevent OS sleep while an agent turn, Fleet worker, or automation is actively running.',
 } as const
 
 type FeatureKey = keyof typeof EN
@@ -973,6 +1018,51 @@ const ZH: Record<FeatureKey, string> = {
   'ide.panelTitle': '外部编辑器联动 (IDE 伴侣)',
   'ide.panelHint': '打通 VS Code、Cursor、Antigravity、Kiro、Windsurf 与 Atrium：实时同步你在编辑器里选中的代码片段与红线报错。编辑器快捷键：Ctrl+Shift+L（发送选区）、Alt+Shift+A（唤起 Atrium）、Ctrl+Shift+;（一键修报错）。',
   'ide.noClients': '暂未检测到已连接的编辑器窗口。首次安装后若编辑器正处于打开状态，在编辑器按 Ctrl+Shift+P 执行一次 Reload Window 即可自动连上。',
+
+  'policy.allowedDomains': '允许联网域名白名单（每行一个，如 github.com 或 *.npmjs.org）',
+  'policy.allowedDomainsHint': '填写后，沙箱内命令的 HTTP/HTTPS 流量将强制经过本地白名单代理，拦截名单外的所有外连。',
+
+  'trust.bannerTitle': '未信任工作区检测到 {count} 条本地 Hook',
+  'trust.bannerDesc': '仓库内定义的本地脚本钩子（{files}）默认已拦截，确认信任后才会执行。',
+  'trust.trustBtn': '信任此工作区',
+  'trust.revokeBtn': '撤销信任',
+  'trust.dismissBtn': '保持拦截',
+  'trust.trustedLabel': '已信任工作区（允许本地 Hooks）',
+  'trust.untrustedLabel': '未信任工作区（已拦截本地 Hooks）',
+  'trust.trustedToast': '已信任该工作区，项目级 Hooks 现已允许执行。',
+  'trust.revokedToast': '已撤销该工作区的本地 Hook 信任。',
+
+  'hunk.stage': '暂存此块',
+  'hunk.unstage': '取消暂存',
+  'hunk.revert': '回退此块',
+  'hunk.stagedToast': '已暂存该代码块。',
+  'hunk.unstagedToast': '已取消暂存该代码块。',
+  'hunk.revertedToast': '已回退该代码块改动。',
+
+  'pr.openLabel': 'PR #{number}',
+  'pr.draft': '草稿',
+  'pr.checksPass': '{count} 项通过',
+  'pr.checksFail': '{count} 项失败',
+  'pr.checksPending': '{count} 项运行中',
+  'pr.fixFailingCi': '修复失败 CI',
+  'pr.postReview': '发布评审到 PR',
+  'pr.postingReview': '正在发布…',
+  'pr.createdToast': '已创建 Pull Request #{number}。',
+  'pr.refresh': '刷新 PR 状态',
+  'ship.slashDesc': '一键校验、提交、推送、创建/检查 PR 并修复失败 CI',
+
+  'btw.title': '侧边问询 (/btw)',
+  'btw.slashDesc': '复用主对话缓存随口提问，不打断运行且不污染主上下文',
+  'btw.cacheHit': '命中缓存 {tokens}',
+  'btw.copy': '复制',
+  'btw.copied': '已复制侧边回答。',
+  'btw.cancel': '停止',
+  'btw.close': '关闭',
+  'btw.hint': '输入 `/btw 你的问题` 即可在不打断主线程的情况下快速提问。',
+  'btw.running': '正在侧边思考…',
+
+  'settings.keepAwakeTitle': '任务运行期间阻止系统休眠',
+  'settings.keepAwakeDesc': '当对话、并行 Worktree 舰队或定时自动化正在执行时保持电脑唤醒，避免长任务中断。',
 }
 
 export function useFeatureText() {

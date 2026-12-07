@@ -87,6 +87,7 @@ export function RhineArchiveMode({ onClose }: Props) {
           streams: {},
           unreadChats: {},
           queued: {},
+          sideChats: {},
           diffComments: {},
           drafts: {},
           sessionAllows: [],
