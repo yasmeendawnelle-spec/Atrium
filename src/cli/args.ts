@@ -54,6 +54,7 @@ export interface ParsedCliArgs {
   maxTurns?: number
   noPersistence: boolean
   yes: boolean
+  trustWorkspace: boolean
   thinking: boolean
   json: boolean
   color: boolean
@@ -146,6 +147,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     outputFormat: 'text',
     noPersistence: false,
     yes: false,
+    trustWorkspace: false,
     thinking: false,
     json: false,
     color: !process.env.NO_COLOR,
@@ -209,6 +211,10 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
     if (arg === '-y' || arg === '--yes') {
       result.yes = true
+      continue
+    }
+    if (arg === '--trust' || arg === '--trust-workspace') {
+      result.trustWorkspace = true
       continue
     }
     if (arg === '--dangerously-skip-permissions') {
@@ -437,6 +443,7 @@ Options:
   --max-turns <n>                 Limit max tool rounds per turn (1-10000, or 0/unlimited)
   --no-session-persistence        Do not save session history to disk
   -y, --yes                       Auto-approve tool actions in one-shot mode
+  --trust                         Trust workspace-local hooks (.atrium/hooks.json / .claude/settings.json) for this run
   --thinking                      Stream model reasoning/thinking tokens
   --json                          Alias for --output-format stream-json (or JSON subcommand output)
   --no-color                      Disable ANSI colors
@@ -446,8 +453,8 @@ Options:
 Interactive Slash Commands & Composer Shortcuts:
   /help /theme /login /logout /account /status /doctor /model /provider /effort /ultracode /orchestrator /mode
   /scene /context /config /usage /thinking /new /resume /retry /fork /rename /compact
-  /export /cwd /init /mcp /plugin /skills /memory /permissions /policy /diff /undo /rewind /git
-  /commit /fleet /preview /import /clear /exit
+  /export /cwd /init /mcp /plugin /skills /memory /permissions /policy /trust /diff /undo /rewind /git
+  /commit /ship /btw /fleet /preview /import /clear /exit
   Shift+Tab (cycle mode)  Ctrl+O (thinking)  Ctrl+G (editor)  Ctrl+L (clear)  /  @file  !cmd
 `
 }

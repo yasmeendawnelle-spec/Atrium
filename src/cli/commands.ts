@@ -4,6 +4,8 @@ import { access, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { fetchProviderModels, testConnection } from '../core/providers/index.ts'
+import { analyzeContextBudget } from '../core/diagnostics.ts'
+import { inspectWorkspaceHooks } from '../core/hooks.ts'
 import { formatReviewFindingsPrompt, runAiCodeReview } from '../core/review.ts'
 import { discoverExternalSessions, importExternalSessions } from '../core/sessionImport.ts'
 import {
@@ -15,10 +17,13 @@ import {
 } from '../core/policy.ts'
 import { readWorkspacePreview } from '../core/tools/files.ts'
 import {
+  buildShipWorkflowPrompt,
   checkoutGitBranch,
   commitGitChanges,
+  detectDefaultBaseBranch,
   getGitAheadBehind,
   getGitChanges,
+  getGitHubPrStatus,
   getGitRepoStatus,
   listGitBranches,
 } from '../core/tools/git.ts'
@@ -115,7 +120,7 @@ export function estimateConversationTokens(conversation: Conversation): number {
   for (let i = conversation.messages.length - 1; i >= 0; i -= 1) {
     const m = conversation.messages[i]
     if (m?.role === 'assistant' && m.usage) {
-      return m.usage.inputTokens + (m.usage.cacheReadTokens ?? 0) + m.usage.outputTokens
+      return Math.max(m.usage.inputTokens, m.usage.cacheReadTokens ?? 0) + m.usage.outputTokens
     }
   }
   let chars = 0
@@ -1398,12 +1403,24 @@ export async function runDoctorCheck(
   json = false,
   paletteArg?: CliPalette,
 ): Promise<void> {
-  const [standalone, gitVersion, gitRepo, instructionFiles] = await Promise.all([
+  const [standalone, gitVersion, gitRepo, instructionFiles, hooksInfo, contextBudget] = await Promise.all([
     detectStandaloneSea(),
     detectGitVersion(),
     runtime.workspace ? getGitRepoStatus(runtime.workspace).catch(() => null) : Promise.resolve(null),
     detectInstructionFiles(runtime.workspace),
+    inspectWorkspaceHooks(runtime.workspace).catch(() => ({ hasLocalHooks: false, hookFiles: [], hookCount: 0 })),
+    analyzeContextBudget({
+      workspace: runtime.workspace,
+      settings: runtime.settings,
+      mcp: runtime.mcp,
+      skills: runtime.skills,
+      customAgents: runtime.customAgents,
+      plugins: runtime.plugins,
+      memory: runtime.memory,
+      knowledge: runtime.knowledge,
+    }).catch(() => null),
   ])
+  const workspaceTrusted = runtime.settings.isWorkspaceTrusted(runtime.workspace)
   const providers = runtime.settings.listProviders()
   const activeProvider = runtime.settings.activeProvider()
   const account = runtime.account.getState()
@@ -1442,6 +1459,9 @@ export async function runDoctorCheck(
     gitVersion,
     workspaceIsGitRepo: Boolean(gitRepo?.isRepo),
     workspaceBranch: gitRepo?.branch ?? null,
+    workspaceTrusted,
+    workspaceLocalHooks: hooksInfo,
+    contextBudget,
   }
 
   if (json) {
@@ -1473,7 +1493,17 @@ export async function runDoctorCheck(
       `${mark(true)} ${palette.muted('Instructions:')}  ${instructionFiles.length > 0 ? palette.cyan(instructionFiles.join(', ')) : palette.subtle('(none in workspace)')}`,
       `${mark(true)} ${palette.muted('Plugins:')}       ${report.pluginsEnabled}/${report.pluginCount} enabled`,
       `${mark(true)} ${palette.muted('MCP:')}           ${report.mcpConnected}/${report.mcpCount} connected`,
+      `${mark(!hooksInfo.hasLocalHooks || workspaceTrusted)} ${palette.muted('Trust:')}         ${workspaceTrusted ? palette.green('trusted') : hooksInfo.hasLocalHooks ? palette.yellow(`untrusted (${hooksInfo.hookCount} local hook(s) blocked — run /trust)`) : palette.subtle('untrusted (no local hooks)')}`,
     )
+    if (contextBudget) {
+      const s = contextBudget.sections
+      cardLines.push(
+        `${mark(contextBudget.warnings.length === 0)} ${palette.muted('Prompt Budget:')} ~${formatCompactTokens(contextBudget.totalEstimatedTokens)} tok (base ${formatCompactTokens(s.basePrompt.estimatedTokens)} · notes ${formatCompactTokens(s.projectInstructions.estimatedTokens)} · skills ${formatCompactTokens(s.skills.estimatedTokens)} · mcp ${formatCompactTokens(s.mcpTools.estimatedTokens)}${s.mcpTools.lazySearchActive ? ' lazy' : ''})`,
+      )
+      for (const w of contextBudget.warnings.slice(0, 4)) {
+        cardLines.push(`  ${palette.yellow('!')} ${palette.yellow(w)}`)
+      }
+    }
     const card = renderFramedCard({
       title: 'Atrium CLI Doctor',
       badge: `v${version}`,
@@ -1505,6 +1535,72 @@ export async function runDoctorCheck(
   stdout.write(`  ✓ Instructions: ${instructionFiles.length > 0 ? instructionFiles.join(', ') : '(none in workspace)'}\n`)
   stdout.write(`  ✓ Plugins:      ${report.pluginsEnabled}/${report.pluginCount} enabled\n`)
   stdout.write(`  ✓ MCP:          ${report.mcpConnected}/${report.mcpCount} connected\n`)
+  stdout.write(
+    `  ${okMark(!hooksInfo.hasLocalHooks || workspaceTrusted)} Trust:        ${workspaceTrusted ? 'trusted' : hooksInfo.hasLocalHooks ? `untrusted (${hooksInfo.hookCount} local hook(s) blocked — run /trust)` : 'untrusted (no local hooks)'}\n`,
+  )
+  if (contextBudget) {
+    const s = contextBudget.sections
+    stdout.write(
+      `  ${okMark(contextBudget.warnings.length === 0)} Prompt Cost:  ~${formatCompactTokens(contextBudget.totalEstimatedTokens)} tokens (base ${formatCompactTokens(s.basePrompt.estimatedTokens)}, instructions ${formatCompactTokens(s.projectInstructions.estimatedTokens)}, skills ${formatCompactTokens(s.skills.estimatedTokens)}, mcp ${formatCompactTokens(s.mcpTools.estimatedTokens)})\n`,
+    )
+    for (const w of contextBudget.warnings.slice(0, 4)) {
+      stdout.write(`    ! ${w}\n`)
+    }
+  }
+}
+
+/** Handles `/trust [on|off|status]` to inspect or update per-workspace local hook trust. */
+export async function handleTrustCommand(runtime: CliRuntime, arg: string, io: CommandIo): Promise<void> {
+  const { stdout, palette } = io
+  const ws = runtime.workspace ?? runtime.settings.get().workspace
+  if (!ws) {
+    stdout.write(`${palette.yellow('No active workspace folder.')}\n`)
+    return
+  }
+  const sub = arg.trim().toLowerCase()
+  if (sub === 'on' || sub === 'yes' || sub === 'allow' || sub === 'trust') {
+    await runtime.settings.setWorkspaceTrusted(ws, true)
+    stdout.write(`${palette.green('✓')} Trusted workspace for project-local hooks: ${palette.cyan(ws)}\n`)
+    return
+  }
+  if (sub === 'off' || sub === 'no' || sub === 'revoke' || sub === 'untrust') {
+    await runtime.settings.setWorkspaceTrusted(ws, false)
+    stdout.write(`${palette.yellow('!')} Revoked local hook trust for workspace: ${palette.cyan(ws)}\n`)
+    return
+  }
+  const [trusted, hooks] = [runtime.settings.isWorkspaceTrusted(ws), await inspectWorkspaceHooks(ws)]
+  stdout.write(`\nWorkspace: ${palette.cyan(ws)}\n`)
+  stdout.write(`  Trust status: ${trusted ? palette.green('trusted') : palette.yellow('untrusted')}\n`)
+  stdout.write(
+    `  Local hooks:  ${hooks.hasLocalHooks ? `${hooks.hookCount} hook(s) in ${hooks.hookFiles.join(', ')}` : palette.subtle('none detected')}\n`,
+  )
+  stdout.write(`  Global hooks: ${runtime.settings.get().enablePluginHooks ? palette.green('enabled') : palette.subtle('disabled')}\n`)
+  stdout.write(palette.muted('  Usage: /trust on | /trust off\n\n'))
+}
+
+/** Builds a `/ship` workflow prompt for the active workspace branch and open PR state. */
+export async function prepareShipWorkflowPrompt(
+  runtime: CliRuntime,
+  workspace: string | undefined,
+  extraHint?: string,
+): Promise<string> {
+  const ws = workspace ?? runtime.workspace ?? runtime.settings.get().workspace
+  if (!ws) throw new Error('No workspace folder is set for /ship.')
+  const [status, aheadBehind, baseBranch, prStatus] = await Promise.all([
+    getGitRepoStatus(ws),
+    getGitAheadBehind(ws).catch(() => ({ ahead: 0, behind: 0 })),
+    detectDefaultBaseBranch(ws).catch(() => undefined),
+    getGitHubPrStatus(ws).catch(() => null),
+  ])
+  if (!status.isRepo) throw new Error('Current workspace is not a Git repository.')
+  return buildShipWorkflowPrompt({
+    branch: status.branch,
+    baseBranch,
+    pr: prStatus?.pr,
+    dirtyCount: status.dirtyCount,
+    ahead: aheadBehind.ahead,
+    extraHint,
+  })
 }
 
 /** Handles `/plugin` interactive plugin discovery, toggle, import, and removal. */

@@ -3,6 +3,7 @@
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { callRemoteWorkspace, isRemoteWorkspaceUri } from './remoteClient.ts'
+import { normalizeDomainPattern } from './sandboxProxy.ts'
 import type { SandboxMode } from '../shared/types.ts'
 import type {
   PolicyDecision,
@@ -218,6 +219,10 @@ function sanitizePolicyConfig(raw: unknown): ProjectPolicyConfig {
   const sandboxMode = normalizePolicySandboxMode(obj.sandboxMode)
   if (sandboxMode) out.sandboxMode = sandboxMode
   if (typeof obj.allowNetwork === 'boolean') out.allowNetwork = obj.allowNetwork
+  const allowedDomains = cleanStringList(obj.allowedDomains)
+    .map(normalizeDomainPattern)
+    .filter((d): d is string => Boolean(d))
+  if (allowedDomains.length) out.allowedDomains = [...new Set(allowedDomains)]
   return out
 }
 
@@ -291,6 +296,7 @@ function buildInspection(
   const allowWrite = dedupeLists(projectConfig.allowWrite, localConfig.allowWrite)
   const denyCommands = dedupeLists(projectConfig.denyCommands, localConfig.denyCommands)
   const allowCommands = dedupeLists(projectConfig.allowCommands, localConfig.allowCommands)
+  const allowedDomains = dedupeLists(projectConfig.allowedDomains, localConfig.allowedDomains)
 
   let sandboxMode: SandboxMode | undefined = projectConfig.sandboxMode
   if (localConfig.sandboxMode) {
@@ -311,7 +317,8 @@ function buildInspection(
     denyWrite.length +
     allowWrite.length +
     denyCommands.length +
-    allowCommands.length
+    allowCommands.length +
+    allowedDomains.length
 
   return {
     ...(workspace ? { workspace } : {}),
@@ -328,6 +335,7 @@ function buildInspection(
       allowWrite,
       denyCommands,
       allowCommands,
+      allowedDomains,
       ...(sandboxMode ? { sandboxMode } : {}),
       ...(allowNetwork !== undefined ? { allowNetwork } : {}),
     },
@@ -715,14 +723,15 @@ export function resolveEffectiveSandbox(
   settingsMode: SandboxMode | undefined,
   settingsAllowNetwork: boolean | undefined,
   inspection: PolicyInspection,
-): { sandboxMode: SandboxMode; allowNetwork: boolean } {
+): { sandboxMode: SandboxMode; allowNetwork: boolean; allowedDomains: string[] } {
   const baseMode: SandboxMode = settingsMode ?? 'off'
   const policyMode = inspection.effective.sandboxMode
   const effectiveMode: SandboxMode =
     policyMode && SANDBOX_RANK[policyMode] > SANDBOX_RANK[baseMode] ? policyMode : baseMode
 
   const allowNetwork = inspection.effective.allowNetwork === false ? false : settingsAllowNetwork !== false
-  return { sandboxMode: effectiveMode, allowNetwork }
+  const allowedDomains = [...(inspection.effective.allowedDomains ?? [])]
+  return { sandboxMode: effectiveMode, allowNetwork, allowedDomains }
 }
 
 export function formatPolicyPromptNote(inspection: PolicyInspection): string {
@@ -731,6 +740,7 @@ export function formatPolicyPromptNote(inspection: PolicyInspection): string {
     inspection.effective.denyRead.length > 0 ||
     inspection.effective.denyWrite.length > 0 ||
     inspection.effective.denyCommands.length > 0 ||
+    (inspection.effective.allowedDomains?.length ?? 0) > 0 ||
     Boolean(inspection.effective.sandboxMode) ||
     inspection.effective.allowNetwork === false
 
@@ -754,6 +764,8 @@ export function formatPolicyPromptNote(inspection: PolicyInspection): string {
   }
   if (inspection.effective.allowNetwork === false) {
     lines.push('- Sandbox network access is disabled by project policy.')
+  } else if (inspection.effective.allowedDomains?.length) {
+    lines.push(`- Sandbox network allowlist (only these domains are permitted): ${inspection.effective.allowedDomains.join(', ')}`)
   }
   return lines.join('\n')
 }

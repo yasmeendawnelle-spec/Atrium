@@ -371,7 +371,7 @@ test('P1-2A: AgentLoop executes SessionStart, UserPromptSubmit (context + block)
 
   const events: AgentEvent[] = []
   const loop = new AgentLoop({
-    settings: makeFakeSettings(mock.url, { enablePluginHooks: true }),
+    settings: makeFakeSettings(mock.url, { enablePluginHooks: true, trustedWorkspaces: [ws] }),
     mcp: { tools: () => [], resources: () => [], findTool: () => undefined } as unknown as McpManager,
     emit: (ev) => events.push(ev),
     save: async () => undefined,

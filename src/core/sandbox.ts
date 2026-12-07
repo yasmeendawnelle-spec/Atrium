@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { SandboxCapabilities, SandboxMode } from '../shared/types.ts'
+import { buildSandboxProxyEnv, startSandboxNetworkProxy, type RunningSandboxProxy } from './sandboxProxy.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -59,8 +60,8 @@ export function detectSandboxCapabilities(): SandboxCapabilities {
       supported: true,
       backend: 'Windows Restricted Token + Low Integrity (MIC) + Job Object',
       details: csc
-        ? 'Kernel-enforced Low Mandatory Integrity Control blocks writes outside allowed paths via native Win32 runner.'
-        : 'Uses PowerShell Win32 P/Invoke Restricted Token & Low Integrity isolation (KILL_ON_JOB_CLOSE).',
+        ? 'Kernel-enforced Low Mandatory Integrity Control blocks writes outside allowed paths; network policy enforced via local allowlist/deny proxy.'
+        : 'Uses PowerShell Win32 P/Invoke Restricted Token & Low Integrity isolation with local network policy proxy.',
     }
   }
   if (process.platform === 'darwin') {
@@ -390,7 +391,13 @@ function resolveRealPathSync(target: string): string {
   }
 }
 
-function buildSeatbeltProfile(workspace: string, sbTemp: string, mode: SandboxMode, allowNetwork: boolean): string {
+export function buildSeatbeltProfile(
+  workspace: string,
+  sbTemp: string,
+  mode: SandboxMode,
+  allowNetwork: boolean,
+  proxyPort?: number,
+): string {
   const rules = [
     '(version 1)',
     '(deny default)',
@@ -409,7 +416,12 @@ function buildSeatbeltProfile(workspace: string, sbTemp: string, mode: SandboxMo
     rules.push(`(allow file-write* (subpath "${escapeSeatbeltString(resolveRealPathSync(sbTemp))}"))`)
   }
   if (allowNetwork) {
-    rules.push('(allow network*)')
+    if (proxyPort && Number.isInteger(proxyPort) && proxyPort > 0) {
+      rules.push(`(allow network-outbound (remote ip "localhost:${proxyPort}"))`)
+      rules.push(`(allow network-outbound (remote ip "127.0.0.1:${proxyPort}"))`)
+    } else {
+      rules.push('(allow network*)')
+    }
   }
   return rules.join('\n')
 }
@@ -431,6 +443,7 @@ export async function runSandboxedCommand(opts: {
   command: string
   mode: Exclude<SandboxMode, 'off'>
   allowNetwork?: boolean
+  allowedDomains?: string[]
   dataDir?: string
   timeoutSeconds?: number
   signal: AbortSignal
@@ -438,6 +451,7 @@ export async function runSandboxedCommand(opts: {
 }): Promise<SandboxedCommandResult> {
   const timeout = Math.min(600, Math.max(5, opts.timeoutSeconds ?? 120)) * 1000
   const allowNetwork = opts.allowNetwork !== false
+  const allowedDomains = (opts.allowedDomains ?? []).filter(Boolean)
   const ws = resolve(opts.workspace)
   const realWs = resolveRealPathSync(ws)
 
@@ -446,68 +460,104 @@ export async function runSandboxedCommand(opts: {
   let spawnEnv: NodeJS.ProcessEnv = { ...process.env, ATRIUM_SANDBOX: '1', ATRIUM_SANDBOX_MODE: opts.mode }
   let spawnShell = false
   let spawnCwd = ws
+  let netProxy: RunningSandboxProxy | null = null
 
-  if (process.platform === 'win32') {
-    const exe = await ensureWinSandboxExe(opts.dataDir)
-    if (!exe) {
-      return {
-        output: 'Windows OS sandbox compiler (csc.exe) was unavailable to initialize restricted execution.',
-        isError: true,
-        exitCode: null,
-      }
-    }
-    const sbTemp = sandboxTempDir(ws)
-    await ensureLowIntegrityLabel(sbTemp)
-    if (opts.mode === 'workspace_write') {
-      await ensureLowIntegrityLabel(ws)
-    }
-    spawnCmd = exe
-    spawnArgs = []
+  const needsProxy =
+    (allowNetwork && allowedDomains.length > 0) ||
+    (!allowNetwork && process.platform === 'win32')
+  if (needsProxy) {
+    netProxy = await startSandboxNetworkProxy({
+      denyAll: !allowNetwork,
+      allowedDomains: allowNetwork ? allowedDomains : [],
+    })
     spawnEnv = {
       ...spawnEnv,
-      TEMP: sbTemp,
-      TMP: sbTemp,
-      ATRIUM_SB_CMD_B64: Buffer.from(opts.command, 'utf8').toString('base64'),
-      ATRIUM_SB_CWD: ws,
+      ...buildSandboxProxyEnv(netProxy.proxyUrl, !allowNetwork),
     }
-  } else if (process.platform === 'darwin') {
-    if (!existsSync('/usr/bin/sandbox-exec')) {
-      return { output: 'macOS sandbox-exec is unavailable on this machine.', isError: true, exitCode: null }
-    }
-    const sbTemp = sandboxTempDir(realWs)
-    mkdirSync(sbTemp, { recursive: true })
-    const realSbTemp = resolveRealPathSync(sbTemp)
-    const profile = buildSeatbeltProfile(realWs, realSbTemp, opts.mode, allowNetwork)
-    spawnCmd = '/usr/bin/sandbox-exec'
-    spawnArgs = ['-p', profile, '/bin/sh', '-c', opts.command]
-    spawnEnv = { ...spawnEnv, TMPDIR: realSbTemp }
-    spawnCwd = realWs
-  } else if (process.platform === 'linux') {
-    const bwrap = findBwrapSync()
-    if (!bwrap) {
-      return {
-        output: 'Linux bubblewrap (`bwrap`) is not installed. Disable OS sandbox or install `bubblewrap`.',
-        isError: true,
-        exitCode: null,
-      }
-    }
-    spawnCmd = bwrap
-    // Mount tmpfs /tmp BEFORE binding realWs so workspaces under /tmp are not hidden by the fresh tmpfs.
-    spawnArgs = ['--ro-bind', '/', '/', '--tmpfs', '/tmp', '--dev', '/dev', '--proc', '/proc']
-    if (opts.mode === 'workspace_write') {
-      spawnArgs.push('--bind', realWs, realWs)
-    } else {
-      spawnArgs.push('--ro-bind', realWs, realWs)
-    }
-    spawnArgs.push('--die-with-parent', '--chdir', realWs)
-    if (!allowNetwork) spawnArgs.push('--unshare-net')
-    spawnArgs.push('/bin/sh', '-c', opts.command)
-    spawnCwd = realWs
-  } else {
-    spawnCmd = opts.command
-    spawnArgs = []
-    spawnShell = true
   }
+
+  try {
+    if (process.platform === 'win32') {
+      const exe = await ensureWinSandboxExe(opts.dataDir)
+      if (!exe) {
+        await netProxy?.close()
+        return {
+          output: 'Windows OS sandbox compiler (csc.exe) was unavailable to initialize restricted execution.',
+          isError: true,
+          exitCode: null,
+        }
+      }
+      const sbTemp = sandboxTempDir(ws)
+      await ensureLowIntegrityLabel(sbTemp)
+      if (opts.mode === 'workspace_write') {
+        await ensureLowIntegrityLabel(ws)
+      }
+      spawnCmd = exe
+      spawnArgs = []
+      spawnEnv = {
+        ...spawnEnv,
+        TEMP: sbTemp,
+        TMP: sbTemp,
+        ATRIUM_SB_CMD_B64: Buffer.from(opts.command, 'utf8').toString('base64'),
+        ATRIUM_SB_CWD: ws,
+      }
+    } else if (process.platform === 'darwin') {
+      if (!existsSync('/usr/bin/sandbox-exec')) {
+        await netProxy?.close()
+        return { output: 'macOS sandbox-exec is unavailable on this machine.', isError: true, exitCode: null }
+      }
+      const sbTemp = sandboxTempDir(realWs)
+      mkdirSync(sbTemp, { recursive: true })
+      const realSbTemp = resolveRealPathSync(sbTemp)
+      const profile = buildSeatbeltProfile(realWs, realSbTemp, opts.mode, allowNetwork, netProxy?.port)
+      spawnCmd = '/usr/bin/sandbox-exec'
+      spawnArgs = ['-p', profile, '/bin/sh', '-c', opts.command]
+      spawnEnv = { ...spawnEnv, TMPDIR: realSbTemp }
+      spawnCwd = realWs
+    } else if (process.platform === 'linux') {
+      const bwrap = findBwrapSync()
+      if (!bwrap) {
+        await netProxy?.close()
+        return {
+          output: 'Linux bubblewrap (`bwrap`) is not installed. Disable OS sandbox or install `bubblewrap`.',
+          isError: true,
+          exitCode: null,
+        }
+      }
+      spawnCmd = bwrap
+      // Mount tmpfs /tmp BEFORE binding realWs so workspaces under /tmp are not hidden by the fresh tmpfs.
+      spawnArgs = ['--ro-bind', '/', '/', '--tmpfs', '/tmp', '--dev', '/dev', '--proc', '/proc']
+      if (opts.mode === 'workspace_write') {
+        spawnArgs.push('--bind', realWs, realWs)
+      } else {
+        spawnArgs.push('--ro-bind', realWs, realWs)
+      }
+      spawnArgs.push('--die-with-parent', '--chdir', realWs)
+      if (!allowNetwork) spawnArgs.push('--unshare-net')
+      spawnArgs.push('/bin/sh', '-c', opts.command)
+      spawnCwd = realWs
+    } else {
+      spawnCmd = opts.command
+      spawnArgs = []
+      spawnShell = true
+    }
+  } catch (err) {
+    await netProxy?.close()
+    return {
+      output: `Failed to initialize sandbox environment: ${err instanceof Error ? err.message : String(err)}`,
+      isError: true,
+      exitCode: null,
+    }
+  }
+
+  const netLabel = !allowNetwork
+    ? process.platform === 'win32'
+      ? 'net: proxy-deny'
+      : 'net: offline'
+    : allowedDomains.length > 0
+      ? `net: allowlist(${allowedDomains.length})`
+      : ''
+  const sandboxTag = netLabel ? `[sandbox: ${opts.mode}] [${netLabel}]` : `[sandbox: ${opts.mode}]`
 
   return new Promise((resolvePromise) => {
     const child = spawn(spawnCmd, spawnArgs, {
@@ -548,38 +598,52 @@ export async function runSandboxedCommand(opts: {
     const onAbort = () => killProcessTree(child)
     opts.signal.addEventListener('abort', onAbort, { once: true })
 
-    const cleanup = () => {
+    const cleanup = async (): Promise<string> => {
       clearTimeout(timer)
       if (flushTimer) {
         clearTimeout(flushTimer)
         flushTimer = null
       }
       opts.signal.removeEventListener('abort', onAbort)
+      const blocked = netProxy ? [...netProxy.blockedHosts] : []
+      if (netProxy) {
+        await netProxy.close().catch(() => undefined)
+        netProxy = null
+      }
+      return blocked.length > 0
+        ? `\n[Atrium Sandbox Network Policy] Blocked outbound host(s): ${blocked.join(', ')}`
+        : ''
     }
 
     child.on('error', (err) => {
-      cleanup()
-      resolvePromise({ output: `Sandboxed command failed to start: ${err.message}`, isError: true, exitCode: null })
+      void cleanup().then((blockedNote) => {
+        resolvePromise({
+          output: `Sandboxed command failed to start: ${err.message}${blockedNote}`,
+          isError: true,
+          exitCode: null,
+        })
+      })
     })
 
     child.on('close', (code) => {
-      cleanup()
-      const tail = truncated ? '\n… output truncated' : ''
-      if (opts.signal.aborted) {
-        resolvePromise({ output: `${output}${tail}\nStopped by the user.`, isError: true, exitCode: code })
-      } else if (timedOut) {
-        resolvePromise({
-          output: `${output}${tail}\nTimed out after ${timeout / 1000}s and was stopped.`,
-          isError: true,
-          exitCode: code,
-        })
-      } else {
-        resolvePromise({
-          output: `${output}${tail}\nExit code: ${code ?? 'unknown'} [sandbox: ${opts.mode}]`,
-          isError: code !== 0,
-          exitCode: code,
-        })
-      }
+      void cleanup().then((blockedNote) => {
+        const tail = (truncated ? '\n… output truncated' : '') + blockedNote
+        if (opts.signal.aborted) {
+          resolvePromise({ output: `${output}${tail}\nStopped by the user.`, isError: true, exitCode: code })
+        } else if (timedOut) {
+          resolvePromise({
+            output: `${output}${tail}\nTimed out after ${timeout / 1000}s and was stopped.`,
+            isError: true,
+            exitCode: code,
+          })
+        } else {
+          resolvePromise({
+            output: `${output}${tail}\nExit code: ${code ?? 'unknown'} ${sandboxTag}`,
+            isError: code !== 0,
+            exitCode: code,
+          })
+        }
+      })
     })
   })
 }

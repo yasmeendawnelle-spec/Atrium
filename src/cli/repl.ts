@@ -43,6 +43,8 @@ import {
   handleMemoryCommand,
   handlePermissionsCommand,
   handlePluginCommand,
+  handleTrustCommand,
+  prepareShipWorkflowPrompt,
   handlePolicyCommand,
   handlePreviewCommand,
   handleProviderCommand,
@@ -122,6 +124,8 @@ const SLASH_COMMANDS: readonly ComposerCommandItem[] = [
   { cmd: '/memory', hint: 'View, add, search, or remove memories' },
   { cmd: '/git', hint: 'Inspect Git status or switch/create branches' },
   { cmd: '/commit', hint: 'Stage and commit workspace changes' },
+  { cmd: '/ship', hint: 'Verify, commit, push, open/check PR, and fix failing CI end-to-end' },
+  { cmd: '/btw', hint: 'Ephemeral cache-aware side question without polluting main thread' },
   { cmd: '/diff', hint: 'Inspect uncommitted & checkpointed file diffs' },
   { cmd: '/review', hint: 'Run AI Code Review on uncommitted or branch changes' },
   { cmd: '/undo', hint: 'Revert last user turn and checkpointed file edits' },
@@ -136,6 +140,7 @@ const SLASH_COMMANDS: readonly ComposerCommandItem[] = [
   { cmd: '/cwd', hint: 'Change active workspace directory' },
   { cmd: '/permissions', hint: 'Inspect or clear workspace allow rules' },
   { cmd: '/policy', hint: 'Inspect, test, or update .atrium/policy.json security guardrails' },
+  { cmd: '/trust', hint: 'Inspect or toggle workspace trust for project-local hooks (/trust on|off)' },
   { cmd: '/fleet', hint: 'Launch, inspect, merge, or discard parallel Git worktree workers' },
   { cmd: '/preview', hint: 'Start, inspect logs, or stop a local dev preview server' },
   { cmd: '/import', hint: 'Import sessions from Claude Code, Codex, DSH, Antigravity, Cursor, or folder' },
@@ -798,6 +803,57 @@ export async function runInteractiveRepl(
         await runDoctorCheck(runtime, opts.version, stdout, false, palette)
         return 'continue'
 
+      case '/trust':
+        await handleTrustCommand(runtime, arg, {
+          stdin: input,
+          stdout,
+          stderr,
+          palette,
+          isTty,
+        })
+        return 'continue'
+
+      case '/btw': {
+        if (!arg.trim()) {
+          stdout.write(`${palette.muted('Usage: /btw <quick side question> (reuses prompt cache, does not modify chat history)')}\n`)
+          return 'continue'
+        }
+        try {
+          runtime.assertReady()
+        } catch (err) {
+          stdout.write(`${palette.red(sanitizeMessage(err))}\n`)
+          return 'continue'
+        }
+        stdout.write(`\n${palette.cyan('btw ▸')} `)
+        const unsubSide = runtime.onEvent((ev) => {
+          if (ev.type === 'side_delta' && ev.conversationId === conversation.id) {
+            stdout.write(ev.text)
+          }
+        })
+        try {
+          const res = await runtime.agent.sideQuery(conversation, arg)
+          if (!res.answer) stdout.write(palette.subtle('(empty reply)'))
+          const cacheRead = res.usage?.cacheReadTokens ?? 0
+          const cacheNote = cacheRead > 0 ? palette.muted(`  [cache hit: ${formatTokenCount(cacheRead)} tok]`) : ''
+          stdout.write(`\n${cacheNote}\n`)
+        } catch (err) {
+          stdout.write(`\n${palette.red(sanitizeMessage(err))}\n`)
+        } finally {
+          unsubSide()
+        }
+        return 'continue'
+      }
+
+      case '/ship': {
+        try {
+          const shipPrompt = await prepareShipWorkflowPrompt(runtime, conversation.workspace ?? runtime.workspace, arg)
+          await runPromptTurn(shipPrompt)
+        } catch (err) {
+          stdout.write(`${palette.red(sanitizeMessage(err))}\n`)
+        }
+        return 'continue'
+      }
+
       case '/init': {
         const initPrompt = await buildInitPrompt(conversation.workspace ?? runtime.workspace)
         await runPromptTurn(initPrompt)
@@ -815,6 +871,7 @@ export async function runInteractiveRepl(
           outputFormat: 'text',
           noPersistence: false,
           yes: false,
+          trustWorkspace: false,
           thinking: false,
           json: false,
           color: palette.enabled,
@@ -1429,6 +1486,7 @@ export async function runInteractiveRepl(
           outputFormat: 'text',
           noPersistence: false,
           yes: false,
+          trustWorkspace: false,
           thinking: false,
           json: false,
           color: palette.enabled,

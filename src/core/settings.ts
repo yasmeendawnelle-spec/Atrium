@@ -1,5 +1,5 @@
 // App settings and provider configs. API keys never touch these files.
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import {
   DEFAULT_MAX_AGENT_ROUNDS,
   normalizeAgentMode,
@@ -51,6 +51,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   maxAgentRounds: DEFAULT_MAX_AGENT_ROUNDS,
   autoExtractMemory: true,
   enablePluginHooks: false,
+  trustedWorkspaces: [],
+  keepAwakeWhileRunning: true,
   contextWindowTokens: 0,
   reasoningEffort: 'auto',
   ultracode: false,
@@ -126,6 +128,8 @@ export class SettingsStore {
           : undefined,
       orchestratorMaxHandoffs: normalizeOrchestratorMaxHandoffs(saved.orchestratorMaxHandoffs),
       orchestratorSubagentsUseExecutor: saved.orchestratorSubagentsUseExecutor !== false,
+      trustedWorkspaces: this.normalizeTrustedWorkspaces(saved.trustedWorkspaces),
+      keepAwakeWhileRunning: saved.keepAwakeWhileRunning !== false,
       ...(saved.browserMode === 'edge' || saved.browserMode === 'google' ? { browserMode: saved.browserMode } : { browserMode: undefined }),
     }
     const desktopControl =
@@ -301,6 +305,12 @@ export class SettingsStore {
     if (patch.copyEnvOnWorktree !== undefined) {
       next.copyEnvOnWorktree = Boolean(patch.copyEnvOnWorktree)
     }
+    if (patch.keepAwakeWhileRunning !== undefined) {
+      next.keepAwakeWhileRunning = Boolean(patch.keepAwakeWhileRunning)
+    }
+    if (patch.trustedWorkspaces !== undefined) {
+      next.trustedWorkspaces = this.normalizeTrustedWorkspaces(patch.trustedWorkspaces)
+    }
     if (patch.allowedToolRules !== undefined) {
       const cleaned: Record<string, string[]> = {}
       for (const [scope, rules] of Object.entries(patch.allowedToolRules)) {
@@ -314,6 +324,57 @@ export class SettingsStore {
     await writeJson(this.settingsPath(), this.settings)
     this.applyNetwork()
     return this.get()
+  }
+
+  private normalizeTrustedPath(raw: string): string {
+    const trimmed = raw.trim()
+    if (!trimmed) return ''
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+      return trimmed.replace(/\/+$/, '')
+    }
+    return resolve(trimmed).replace(/[\\/]+$/, '')
+  }
+
+  private trustedPathKey(raw: string): string {
+    const norm = this.normalizeTrustedPath(raw)
+    return process.platform === 'win32' ? norm.toLowerCase() : norm
+  }
+
+  private normalizeTrustedWorkspaces(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return []
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const item of raw) {
+      if (typeof item !== 'string') continue
+      const norm = this.normalizeTrustedPath(item)
+      if (!norm) continue
+      const key = process.platform === 'win32' ? norm.toLowerCase() : norm
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(norm)
+    }
+    return out.slice(0, 128)
+  }
+
+  isWorkspaceTrusted(workspace?: string): boolean {
+    if (process.env.ATRIUM_TRUST_WORKSPACE === '1' || process.env.ATRIUM_TRUST_WORKSPACE === 'true') {
+      return true
+    }
+    if (!workspace?.trim()) return false
+    const key = this.trustedPathKey(workspace)
+    if (!key) return false
+    const list = this.settings.trustedWorkspaces ?? []
+    return list.some((entry) => this.trustedPathKey(entry) === key)
+  }
+
+  async setWorkspaceTrusted(workspace: string, trusted: boolean): Promise<AppSettings> {
+    const norm = this.normalizeTrustedPath(workspace)
+    if (!norm) return this.get()
+    const key = process.platform === 'win32' ? norm.toLowerCase() : norm
+    const existing = this.settings.trustedWorkspaces ?? []
+    const filtered = existing.filter((entry) => this.trustedPathKey(entry) !== key)
+    const nextList = trusted ? [norm, ...filtered] : filtered
+    return this.update({ trustedWorkspaces: nextList })
   }
 
   private scopeRuleKey(workspace?: string): string {

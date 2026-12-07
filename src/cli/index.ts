@@ -191,6 +191,7 @@ can drive files, diffs, Git, and commands on this machine (e.g. over SSH port fo
     deferMcpConnect: args.command === 'chat' && !isOneShot,
     unattended: isOneShot && !args.yes,
     autoApprove: args.yes,
+    trustWorkspace: args.trustWorkspace,
   })
 
   const savedTheme = runtime.settings.get().cliTheme

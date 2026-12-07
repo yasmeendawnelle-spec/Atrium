@@ -46,6 +46,7 @@ export interface CliRuntimeOptions {
   requireAccount?: boolean
   unattended?: boolean
   autoApprove?: boolean
+  trustWorkspace?: boolean
   systemPromptOverride?: string
   appendSystemPrompt?: string
   maxRounds?: number
@@ -198,6 +199,7 @@ export class CliRuntime {
       knowledge: this.knowledge,
       preview: this.previews,
       unattended: Boolean(opts.unattended) && !this.autoApproveFlag,
+      ...(opts.trustWorkspace ? { trustAllWorkspaces: true } : {}),
       ...(opts.maxRounds !== undefined ? { maxRounds: opts.maxRounds } : {}),
       onBeforeModelCall: async (provider, model) => {
         if (provider.managedBy === 'relaypulse') {

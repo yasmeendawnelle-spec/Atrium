@@ -398,6 +398,7 @@ test('Track 1C: Plugin Hooks enforce PreToolUse block, PostToolUse context, Stop
     workspace: loopStopDir,
     agentMode: 'bypass',
     enablePluginHooks: true,
+    trustedWorkspaces: [loopStopDir],
   })
   const capLoop = new AgentLoop({
     settings: capSettings,

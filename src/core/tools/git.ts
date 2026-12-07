@@ -1,9 +1,22 @@
 // Git workspace inspection and isolated Git worktree management.
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { copyFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import type { FileChangeEntry, GitCommitResult, GitHubIssueSummary, GitPrUrlResult, GitPushResult, GitRepoStatus, WorktreeMergeResult } from '../../shared/types.ts'
+import type {
+  CodeReviewResult,
+  FileChangeEntry,
+  GitCommitResult,
+  GitHubIssueSummary,
+  GitHubPrCheck,
+  GitHubPrCreateResult,
+  GitHubPrPostReviewResult,
+  GitHubPrStatus,
+  GitPrUrlResult,
+  GitPushResult,
+  GitRepoStatus,
+  WorktreeMergeResult,
+} from '../../shared/types.ts'
 import { netFetch } from '../net.ts'
 import { callRemoteWorkspace, isRemoteWorkspaceUri } from '../remoteClient.ts'
 import { buildCompactDiff } from './patch.ts'
@@ -43,6 +56,48 @@ function runGit(
       child.kill()
       finish({ code: 1, stdout: '', stderr: 'Git command timed out.' })
     }, timeoutMs)
+  })
+}
+
+function runGitWithStdin(
+  cwd: string,
+  args: string[],
+  stdinText: string,
+  timeoutMs = 15_000,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((done) => {
+    let settled = false
+    let stdout = ''
+    let stderr = ''
+    const finish = (res: { code: number | null; stdout: string; stderr: string }) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      done(res)
+    }
+    const child = spawn('git', args, { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        /* ignore */
+      }
+      finish({ code: 1, stdout, stderr: stderr || 'Git command timed out.' })
+    }, timeoutMs)
+    child.stdout?.on('data', (d: Buffer) => {
+      if (stdout.length < 512 * 1024) stdout += d.toString('utf8')
+    })
+    child.stderr?.on('data', (d: Buffer) => {
+      if (stderr.length < 512 * 1024) stderr += d.toString('utf8')
+    })
+    child.on('error', (err) => finish({ code: 1, stdout, stderr: err.message }))
+    child.on('close', (code) => finish({ code, stdout, stderr }))
+    child.stdin?.on('error', () => undefined)
+    try {
+      child.stdin?.end(stdinText, 'utf8')
+    } catch {
+      /* ignore */
+    }
   })
 }
 
@@ -315,6 +370,108 @@ export async function stageGitFiles(dir: string, paths: string[], staged: boolea
       ? ['rm', '--cached', '-r', '--ignore-unmatch', '--', ...cleanPaths]
       : ['rm', '--cached', '-r', '--ignore-unmatch', '.']
   await runGit(dir, args, 15_000)
+}
+
+/** Extracts a standalone unified patch for a single 0-based hunk index inside a file diff. */
+export function buildSingleHunkPatch(fileDiff: string, hunkIndex: number, fallbackPath?: string): string | null {
+  if (!fileDiff.trim() || hunkIndex < 0) return null
+  const lines = fileDiff.replace(/\r\n/g, '\n').split('\n')
+  const headers: string[] = []
+  const hunks: string[][] = []
+  let currentHunk: string[] | null = null
+
+  for (const line of lines) {
+    if (line.startsWith('@@ ')) {
+      currentHunk = [line]
+      hunks.push(currentHunk)
+      continue
+    }
+    if (currentHunk) {
+      currentHunk.push(line)
+    } else if (
+      line.startsWith('diff --git ') ||
+      line.startsWith('index ') ||
+      line.startsWith('--- ') ||
+      line.startsWith('+++ ') ||
+      line.startsWith('new file mode') ||
+      line.startsWith('deleted file mode')
+    ) {
+      headers.push(line)
+    }
+  }
+
+  const target = hunks[hunkIndex]
+  if (!target || target.length === 0) return null
+
+  // Drop trailing empty lines that came from splitting a trailing newline.
+  while (target.length > 1 && target[target.length - 1] === '') {
+    target.pop()
+  }
+
+  const hasMinus = headers.some((h) => h.startsWith('--- '))
+  const hasPlus = headers.some((h) => h.startsWith('+++ '))
+  const finalHeaders = [...headers]
+  if (!hasMinus || !hasPlus) {
+    const cleanRel = (fallbackPath ?? '').replace(/\\/g, '/').replace(/^\/+/, '')
+    if (!cleanRel) return null
+    if (!hasMinus) finalHeaders.push(`--- a/${cleanRel}`)
+    if (!hasPlus) finalHeaders.push(`+++ b/${cleanRel}`)
+  }
+
+  return `${finalHeaders.join('\n')}\n${target.join('\n')}\n`
+}
+
+/** Stages or unstages a single unified diff hunk in the Git index. */
+export async function stageGitHunk(dir: string, hunkPatch: string, staged: boolean): Promise<void> {
+  if (isRemoteWorkspaceUri(dir)) {
+    await callRemoteWorkspace(dir, 'git.stageHunk', { hunkPatch, stage: staged })
+    return
+  }
+  const patch = hunkPatch.endsWith('\n') ? hunkPatch : `${hunkPatch}\n`
+  if (!patch.includes('\n@@ ') && !patch.startsWith('@@ ')) {
+    throw new Error('Invalid diff hunk patch.')
+  }
+  const baseArgs = staged
+    ? ['apply', '--cached', '--unidiff-zero', '--whitespace=nowarn', '-']
+    : ['apply', '--cached', '-R', '--unidiff-zero', '--whitespace=nowarn', '-']
+  let res = await runGitWithStdin(dir, baseArgs, patch)
+  if (res.code !== 0) {
+    const fallbackArgs = staged
+      ? ['apply', '--cached', '--recount', '--whitespace=nowarn', '-']
+      : ['apply', '--cached', '-R', '--recount', '--whitespace=nowarn', '-']
+    res = await runGitWithStdin(dir, fallbackArgs, patch)
+  }
+  if (res.code !== 0) {
+    throw new Error(
+      res.stderr.trim() ||
+        res.stdout.trim() ||
+        (staged ? 'Could not stage diff hunk.' : 'Could not unstage diff hunk (it may not be staged yet).'),
+    )
+  }
+}
+
+/** Reverts a single unified diff hunk from the working tree (and index if staged). */
+export async function revertGitHunk(dir: string, hunkPatch: string): Promise<void> {
+  if (isRemoteWorkspaceUri(dir)) {
+    await callRemoteWorkspace(dir, 'git.revertHunk', { hunkPatch })
+    return
+  }
+  const patch = hunkPatch.endsWith('\n') ? hunkPatch : `${hunkPatch}\n`
+  if (!patch.includes('\n@@ ') && !patch.startsWith('@@ ')) {
+    throw new Error('Invalid diff hunk patch.')
+  }
+  // Check whether the hunk is also staged in the index so reverting removes it cleanly everywhere.
+  const indexCheck = await runGitWithStdin(dir, ['apply', '--cached', '-R', '--check', '--unidiff-zero', '-'], patch)
+  if (indexCheck.code === 0) {
+    await runGitWithStdin(dir, ['apply', '--cached', '-R', '--unidiff-zero', '--whitespace=nowarn', '-'], patch)
+  }
+  let res = await runGitWithStdin(dir, ['apply', '-R', '--unidiff-zero', '--whitespace=nowarn', '-'], patch)
+  if (res.code !== 0) {
+    res = await runGitWithStdin(dir, ['apply', '-R', '--recount', '--whitespace=nowarn', '-'], patch)
+  }
+  if (res.code !== 0) {
+    throw new Error(res.stderr.trim() || res.stdout.trim() || 'Could not revert diff hunk.')
+  }
 }
 
 export async function listGitBranches(dir: string): Promise<string[]> {
@@ -854,16 +1011,47 @@ function normalizeGitHubIssue(item: Record<string, unknown>): GitHubIssueSummary
   }
 }
 
+let cachedGhToken: { token?: string; fetchedAt: number } | null = null
+
+/** Resolves an authenticated GitHub token from `GH_TOKEN`/`GITHUB_TOKEN` or `gh auth token`. */
+export async function resolveGitHubToken(cwd?: string): Promise<string | undefined> {
+  const envTok = process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim()
+  if (envTok) return envTok
+  if (cachedGhToken && Date.now() - cachedGhToken.fetchedAt < 60_000) {
+    return cachedGhToken.token
+  }
+  const token = await new Promise<string | undefined>((done) => {
+    const child = execFile('gh', ['auth', 'token'], { cwd, windowsHide: true, timeout: 4_000 }, (err, stdout) => {
+      if (err) {
+        done(undefined)
+        return
+      }
+      const val = (stdout ?? '').trim()
+      done(val || undefined)
+    })
+    child.on('error', () => done(undefined))
+  })
+  cachedGhToken = { token, fetchedAt: Date.now() }
+  return token
+}
+
+function githubHeaders(token?: string): Record<string, string> {
+  return {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'Atrium-Desktop',
+    'X-GitHub-Api-Version': '2022-11-28',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  }
+}
+
 /** Fetches open GitHub issues (or a specific `#number` / issue URL) for the workspace's GitHub remote. */
 export async function fetchGitHubIssues(dir: string | undefined, query?: string): Promise<GitHubIssueSummary[]> {
   const status = await getGitRepoStatus(dir)
   if (!status.githubRepo) {
     throw new Error('This folder does not have a GitHub remote.')
   }
-  const headers = {
-    Accept: 'application/vnd.github+json',
-    'User-Agent': 'Atrium-Desktop',
-  }
+  const token = await resolveGitHubToken(dir && !isRemoteWorkspaceUri(dir) ? dir : undefined)
+  const headers = githubHeaders(token)
   const issueNum = parseGitHubIssueQuery(query)
   if (issueNum) {
     const res = await netFetch(`https://api.github.com/repos/${status.githubRepo}/issues/${issueNum}`, {
@@ -884,7 +1072,7 @@ export async function fetchGitHubIssues(dir: string | undefined, query?: string)
   if (!res.ok) {
     throw new Error(
       res.status === 403 || res.status === 429
-        ? 'GitHub API rate limit reached. Try entering a specific #issue number or retrying shortly.'
+        ? 'GitHub API rate limit reached. Sign in via `gh auth login` or set GITHUB_TOKEN.'
         : `GitHub API returned HTTP ${res.status}.`,
     )
   }
@@ -894,4 +1082,352 @@ export async function fetchGitHubIssues(dir: string | undefined, query?: string)
     .filter((item) => !item.pull_request)
     .map(normalizeGitHubIssue)
     .filter((item) => !needle || item.title.toLowerCase().includes(needle) || String(item.number).includes(needle))
+}
+
+function classifyCheckConclusion(statusRaw: string, conclusionRaw: string): GitHubPrCheck['status'] {
+  const s = statusRaw.toLowerCase()
+  const c = conclusionRaw.toLowerCase()
+  if (s && s !== 'completed') return 'pending'
+  if (c === 'success') return 'pass'
+  if (c === 'failure' || c === 'timed_out' || c === 'action_required' || c === 'startup_failure' || c === 'error') {
+    return 'fail'
+  }
+  if (c === 'neutral' || c === 'skipped' || c === 'cancelled' || c === 'stale') return 'neutral'
+  return s === 'pending' || s === 'queued' || s === 'in_progress' ? 'pending' : 'neutral'
+}
+
+/** Fetches the active branch's open GitHub Pull Request, CI checks, and review status. */
+export async function getGitHubPrStatus(dir: string | undefined): Promise<GitHubPrStatus> {
+  const status = await getGitRepoStatus(dir)
+  if (!status.isRepo || !status.githubRepo) {
+    return { available: false, authenticated: false }
+  }
+  const token = await resolveGitHubToken(dir && !isRemoteWorkspaceUri(dir) ? dir : undefined)
+  const authenticated = Boolean(token)
+  if (!status.branch) {
+    return { available: true, authenticated, repo: status.githubRepo }
+  }
+  const owner = status.githubRepo.split('/')[0] ?? ''
+  const headers = githubHeaders(token)
+  try {
+    const listUrl = `https://api.github.com/repos/${status.githubRepo}/pulls?head=${encodeURIComponent(`${owner}:${status.branch}`)}&state=open&per_page=1`
+    const listRes = await netFetch(listUrl, { headers, signal: AbortSignal.timeout(12_000) })
+    if (!listRes.ok) {
+      return {
+        available: true,
+        authenticated,
+        repo: status.githubRepo,
+        branch: status.branch,
+        error:
+          listRes.status === 401 || listRes.status === 403
+            ? 'GitHub authentication required (run `gh auth login` or set GITHUB_TOKEN).'
+            : `GitHub API HTTP ${listRes.status}`,
+      }
+    }
+    const pulls = (await listRes.json()) as Array<Record<string, unknown>>
+    const first = pulls[0]
+    if (!first) {
+      return { available: true, authenticated, repo: status.githubRepo, branch: status.branch }
+    }
+    const prNum = Number(first.number ?? 0)
+    const headObj = first.head && typeof first.head === 'object' ? (first.head as Record<string, unknown>) : {}
+    const baseObj = first.base && typeof first.base === 'object' ? (first.base as Record<string, unknown>) : {}
+    const headSha = typeof headObj.sha === 'string' ? headObj.sha : ''
+
+    const [detailRes, checksRes, reviewsRes] = await Promise.all([
+      netFetch(`https://api.github.com/repos/${status.githubRepo}/pulls/${prNum}`, {
+        headers,
+        signal: AbortSignal.timeout(10_000),
+      }).catch(() => null),
+      headSha
+        ? netFetch(`https://api.github.com/repos/${status.githubRepo}/commits/${headSha}/check-runs?per_page=50`, {
+            headers,
+            signal: AbortSignal.timeout(10_000),
+          }).catch(() => null)
+        : Promise.resolve(null),
+      netFetch(`https://api.github.com/repos/${status.githubRepo}/pulls/${prNum}/reviews?per_page=20`, {
+        headers,
+        signal: AbortSignal.timeout(10_000),
+      }).catch(() => null),
+    ])
+
+    const detail = detailRes?.ok ? ((await detailRes.json()) as Record<string, unknown>) : first
+    const checks: GitHubPrCheck[] = []
+    if (checksRes?.ok) {
+      const payload = (await checksRes.json()) as { check_runs?: Array<Record<string, unknown>> }
+      for (const run of payload.check_runs ?? []) {
+        const name = String(run.name ?? 'check')
+        const st = String(run.status ?? '')
+        const conc = String(run.conclusion ?? '')
+        const out = run.output && typeof run.output === 'object' ? (run.output as Record<string, unknown>) : undefined
+        const summary =
+          (typeof out?.title === 'string' && out.title.trim()) ||
+          (typeof out?.summary === 'string' && out.summary.trim().slice(0, 240)) ||
+          undefined
+        checks.push({
+          name,
+          status: classifyCheckConclusion(st, conc),
+          ...(conc ? { conclusion: conc } : {}),
+          ...(typeof run.html_url === 'string' ? { url: run.html_url } : {}),
+          ...(summary ? { summary } : {}),
+        })
+      }
+    }
+
+    let reviewDecision: string | undefined
+    if (reviewsRes?.ok) {
+      const revList = (await reviewsRes.json()) as Array<Record<string, unknown>>
+      const latestByUser = new Map<string, string>()
+      for (const r of revList) {
+        const u = r.user && typeof r.user === 'object' ? String((r.user as { login?: unknown }).login ?? '') : ''
+        const state = String(r.state ?? '')
+        if (u && (state === 'APPROVED' || state === 'CHANGES_REQUESTED')) {
+          latestByUser.set(u, state)
+        }
+      }
+      const states = [...latestByUser.values()]
+      if (states.includes('CHANGES_REQUESTED')) reviewDecision = 'CHANGES_REQUESTED'
+      else if (states.includes('APPROVED')) reviewDecision = 'APPROVED'
+    }
+
+    const failingChecks = checks.filter((c) => c.status === 'fail').length
+    const pendingChecks = checks.filter((c) => c.status === 'pending').length
+    const passingChecks = checks.filter((c) => c.status === 'pass').length
+
+    return {
+      available: true,
+      authenticated,
+      repo: status.githubRepo,
+      branch: status.branch,
+      pr: {
+        number: prNum,
+        title: String(detail.title ?? first.title ?? `PR #${prNum}`),
+        url: String(detail.html_url ?? first.html_url ?? ''),
+        state: String(detail.state ?? 'open').toUpperCase(),
+        isDraft: Boolean(detail.draft),
+        baseBranch: typeof baseObj.ref === 'string' ? baseObj.ref : undefined,
+        headBranch: typeof headObj.ref === 'string' ? headObj.ref : status.branch,
+        mergeable:
+          typeof detail.mergeable_state === 'string'
+            ? detail.mergeable_state
+            : detail.mergeable === true
+              ? 'clean'
+              : detail.mergeable === false
+                ? 'dirty'
+                : undefined,
+        ...(reviewDecision ? { reviewDecision } : {}),
+        additions: typeof detail.additions === 'number' ? detail.additions : undefined,
+        deletions: typeof detail.deletions === 'number' ? detail.deletions : undefined,
+        changedFiles: typeof detail.changed_files === 'number' ? detail.changed_files : undefined,
+        checks,
+        failingChecks,
+        pendingChecks,
+        passingChecks,
+        reviewCommentsCount: typeof detail.review_comments === 'number' ? detail.review_comments : undefined,
+      },
+    }
+  } catch (err) {
+    return {
+      available: true,
+      authenticated,
+      repo: status.githubRepo,
+      branch: status.branch,
+      error: err instanceof Error ? err.message : String(err),
+    }
+  }
+}
+
+/** Creates a real GitHub Pull Request via REST API (when authenticated) or falls back to a prefilled compare URL. */
+export async function createGitHubPr(
+  dir: string,
+  opts?: { title?: string; body?: string; base?: string; draft?: boolean },
+): Promise<GitHubPrCreateResult> {
+  const status = await getGitRepoStatus(dir)
+  if (!status.isRepo) throw new Error('Workspace is not a Git repository.')
+  if (!status.githubRepo) throw new Error('This repository does not have a GitHub remote.')
+  if (!status.branch) throw new Error('Checkout a feature branch before creating a Pull Request.')
+
+  const baseBranch = (opts?.base?.trim() || (await detectDefaultBaseBranch(dir)) || 'main').replace(/^origin\//, '')
+  if (status.branch === baseBranch) {
+    throw new Error(`Current branch "${status.branch}" is the default base branch. Create a feature branch first.`)
+  }
+
+  let pushed = false
+  const aheadRes = await getGitAheadBehind(dir)
+  const upstreamCheck = isRemoteWorkspaceUri(dir)
+    ? { code: 1 }
+    : await runGit(dir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'])
+  if (upstreamCheck.code !== 0 || aheadRes.ahead > 0) {
+    await pushGitBranch(dir)
+    pushed = true
+  }
+
+  let prTitle = opts?.title?.trim() || ''
+  if (!prTitle && !isRemoteWorkspaceUri(dir)) {
+    const logRes = await runGit(dir, ['log', '-1', '--pretty=%s'])
+    prTitle = logRes.stdout.trim() || status.branch
+  }
+  if (!prTitle) prTitle = status.branch
+
+  const token = await resolveGitHubToken(isRemoteWorkspaceUri(dir) ? undefined : dir)
+  if (token) {
+    const res = await netFetch(`https://api.github.com/repos/${status.githubRepo}/pulls`, {
+      method: 'POST',
+      headers: { ...githubHeaders(token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: prTitle,
+        body: opts?.body?.trim() || '',
+        head: status.branch,
+        base: baseBranch,
+        draft: Boolean(opts?.draft),
+      }),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (res.ok) {
+      const created = (await res.json()) as { number?: number; html_url?: string; title?: string }
+      return {
+        number: created.number,
+        url: String(created.html_url ?? ''),
+        title: String(created.title ?? prTitle),
+        branch: status.branch,
+        baseBranch,
+        createdVia: 'api',
+        pushed,
+      }
+    }
+    const errText = await res.text().catch(() => '')
+    // If PR already exists (422), look up and return the existing PR cleanly.
+    if (res.status === 422 && /pull request already exists/i.test(errText)) {
+      const existing = await getGitHubPrStatus(dir)
+      if (existing.pr) {
+        return {
+          number: existing.pr.number,
+          url: existing.pr.url,
+          title: existing.pr.title,
+          branch: status.branch,
+          baseBranch,
+          createdVia: 'api',
+          pushed,
+        }
+      }
+    }
+  }
+
+  const fallback = await buildGitHubPrUrl(dir, prTitle)
+  return {
+    url: fallback.url,
+    title: prTitle,
+    branch: fallback.branch,
+    baseBranch: fallback.baseBranch ?? baseBranch,
+    createdVia: 'browser',
+    pushed: pushed || Boolean(fallback.pushed),
+  }
+}
+
+/** Posts structured AI Code Review findings to an open GitHub Pull Request as inline review comments. */
+export async function postGitHubPrReview(
+  dir: string,
+  prNumber: number,
+  review: CodeReviewResult,
+): Promise<GitHubPrPostReviewResult> {
+  const status = await getGitRepoStatus(dir)
+  if (!status.isRepo || !status.githubRepo) {
+    throw new Error('This workspace does not have a GitHub remote.')
+  }
+  const token = await resolveGitHubToken(isRemoteWorkspaceUri(dir) ? undefined : dir)
+  if (!token) {
+    throw new Error('GitHub authentication is required to post PR reviews. Run `gh auth login` or set GITHUB_TOKEN.')
+  }
+
+  const headers = { ...githubHeaders(token), 'Content-Type': 'application/json' }
+  const summaryLines = [
+    `### Atrium AI Code Review (${review.verdict.toUpperCase()})`,
+    '',
+    review.summary,
+  ]
+  if (review.findings.length > 0) {
+    summaryLines.push('', `**Findings (${review.findings.length}):**`)
+    for (const f of review.findings) {
+      const loc = f.line ? `\`${f.path}:L${f.line}\`` : `\`${f.path}\``
+      summaryLines.push(`- **[${f.severity.toUpperCase()}]** ${loc} — ${f.title}: ${f.body}`)
+    }
+  }
+
+  const inlineComments = review.findings
+    .filter((f) => typeof f.line === 'number' && f.line >= 1)
+    .slice(0, 25)
+    .map((f) => ({
+      path: f.path,
+      line: f.line!,
+      side: 'RIGHT',
+      body: `**[${f.severity.toUpperCase()}] ${f.title}**\n\n${f.body}${f.suggestion ? `\n\n**Suggestion:** ${f.suggestion}` : ''}`,
+    }))
+
+  const event = review.verdict === 'blocking' ? 'REQUEST_CHANGES' : 'COMMENT'
+  const res = await netFetch(`https://api.github.com/repos/${status.githubRepo}/pulls/${prNumber}/reviews`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      body: summaryLines.join('\n'),
+      event,
+      ...(inlineComments.length ? { comments: inlineComments } : {}),
+    }),
+    signal: AbortSignal.timeout(15_000),
+  })
+
+  if (res.ok) {
+    const data = (await res.json()) as { html_url?: string }
+    return {
+      posted: inlineComments.length || 1,
+      reviewUrl: data.html_url,
+      summary: `Posted review (${inlineComments.length} inline comment${inlineComments.length === 1 ? '' : 's'}) to PR #${prNumber}.`,
+    }
+  }
+
+  // Fallback: if any inline line wasn't part of the PR diff hunk (422), post as a consolidated PR comment.
+  const fallbackRes = await netFetch(`https://api.github.com/repos/${status.githubRepo}/issues/${prNumber}/comments`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ body: summaryLines.join('\n') }),
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!fallbackRes.ok) {
+    const errText = await fallbackRes.text().catch(() => '')
+    throw new Error(`GitHub PR review post failed (HTTP ${fallbackRes.status}): ${errText.slice(0, 200)}`)
+  }
+  const fbData = (await fallbackRes.json()) as { html_url?: string }
+  return {
+    posted: review.findings.length || 1,
+    reviewUrl: fbData.html_url,
+    summary: `Posted consolidated AI review comment to PR #${prNumber}.`,
+  }
+}
+
+/** Builds a structured `/ship` end-to-end delivery workflow prompt for the agent. */
+export function buildShipWorkflowPrompt(opts: {
+  branch?: string
+  baseBranch?: string
+  pr?: GitHubPrStatus['pr']
+  dirtyCount: number
+  ahead: number
+  extraHint?: string
+}): string {
+  const lines: string[] = [
+    'Execute the `/ship` delivery workflow end-to-end for the current branch:',
+    '',
+    `Current Git context: branch=\`${opts.branch ?? 'unknown'}\`, base=\`${opts.baseBranch ?? 'main'}\`, uncommitted=${opts.dirtyCount}, ahead=${opts.ahead}${opts.pr ? `, open PR=#${opts.pr.number} (${opts.pr.url})` : ', no open PR yet'}.`,
+    '',
+    'Steps:',
+    '1. Inspect `git status` and recent diff; run the project verification commands (typecheck / unit tests / build) and fix any failures before shipping.',
+    '2. If there are uncommitted changes, stage them carefully (excluding secrets/temporary artifacts) and create a clean Conventional Commit.',
+    '3. Push the branch to origin (`git push -u origin HEAD`).',
+    opts.pr
+      ? `4. Review PR #${opts.pr.number} status and CI checks (\`gh pr checks ${opts.pr.number}\`); if any check failed, inspect the failure logs, fix the root cause, re-verify, and push.`
+      : '4. Create a Pull Request against the base branch (`gh pr create`) with a concise summary and verification checklist, then check its CI status.',
+    '5. Report the final commit hash, PR URL, and CI/check readiness clearly.',
+  ]
+  if (opts.extraHint?.trim()) {
+    lines.push('', `Additional user instructions: ${opts.extraHint.trim()}`)
+  }
+  return lines.join('\n')
 }

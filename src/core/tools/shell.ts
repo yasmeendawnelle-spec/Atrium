@@ -5,6 +5,7 @@ import type { SandboxMode, ToolInfo } from '../../shared/types.ts'
 import { evaluateCommandPolicy, inspectWorkspacePolicy, resolveEffectiveSandbox } from '../policy.ts'
 import { callRemoteWorkspace, isRemoteWorkspaceUri } from '../remoteClient.ts'
 import { runSandboxedCommand } from '../sandbox.ts'
+import { buildSandboxProxyEnv, startSandboxNetworkProxy, type RunningSandboxProxy } from '../sandboxProxy.ts'
 
 export const SHELL_TOOL: ToolInfo = {
   name: 'run_command',
@@ -41,13 +42,13 @@ function killProcessTree(child: ChildProcess): void {
   child.kill()
 }
 
-export function runCommand(
+export async function runCommand(
   workspace: string,
   command: string,
   timeoutSeconds: number,
   signal: AbortSignal,
   onOutput?: (outputSoFar: string) => void,
-  opts?: { sandboxMode?: SandboxMode; allowNetwork?: boolean; dataDir?: string },
+  opts?: { sandboxMode?: SandboxMode; allowNetwork?: boolean; allowedDomains?: string[]; dataDir?: string },
 ): Promise<CommandResult> {
   if (isRemoteWorkspaceUri(workspace)) {
     const clampedSec = Math.min(600, Math.max(5, timeoutSeconds || 120))
@@ -70,6 +71,7 @@ export function runCommand(
           timeoutSeconds: clampedSec,
           sandboxMode: effSandbox.sandboxMode,
           allowNetwork: effSandbox.allowNetwork,
+          ...(effSandbox.allowedDomains.length ? { allowedDomains: effSandbox.allowedDomains } : {}),
         },
         { timeoutMs: (clampedSec + 10) * 1000, signal },
       )
@@ -85,6 +87,7 @@ export function runCommand(
       command,
       mode: opts.sandboxMode,
       allowNetwork: opts.allowNetwork,
+      allowedDomains: opts.allowedDomains,
       dataDir: opts.dataDir,
       timeoutSeconds,
       signal,
@@ -92,7 +95,21 @@ export function runCommand(
     })
   }
   if (signal.aborted) {
-    return Promise.resolve({ output: 'Stopped by the user.', isError: true, exitCode: null })
+    return { output: 'Stopped by the user.', isError: true, exitCode: null }
+  }
+  const allowedDomains = (opts?.allowedDomains ?? []).filter(Boolean)
+  const enforceDomainProxy = opts?.allowNetwork === false || allowedDomains.length > 0
+  let netProxy: RunningSandboxProxy | null = null
+  let childEnv: NodeJS.ProcessEnv = process.env
+  if (enforceDomainProxy) {
+    netProxy = await startSandboxNetworkProxy({
+      denyAll: opts?.allowNetwork === false,
+      allowedDomains: opts?.allowNetwork === false ? [] : allowedDomains,
+    })
+    childEnv = {
+      ...process.env,
+      ...buildSandboxProxyEnv(netProxy.proxyUrl, opts?.allowNetwork === false),
+    }
   }
   const timeout = Math.min(600, Math.max(5, timeoutSeconds || 120)) * 1000
   return new Promise((resolvePromise) => {
@@ -102,7 +119,7 @@ export function runCommand(
       cwd: workspace,
       shell: true,
       windowsHide: true,
-      env: process.env,
+      env: childEnv,
     })
     let output = ''
     let truncated = false
@@ -135,7 +152,19 @@ export function runCommand(
       if (settled) return
       settled = true
       cleanup()
-      resolvePromise(result)
+      const blocked = netProxy ? [...netProxy.blockedHosts] : []
+      const closing = netProxy ? netProxy.close().catch(() => undefined) : Promise.resolve()
+      netProxy = null
+      void closing.then(() => {
+        if (blocked.length > 0) {
+          resolvePromise({
+            ...result,
+            output: `${result.output}\n[Atrium Sandbox Network Policy] Blocked outbound host(s): ${blocked.join(', ')}`,
+          })
+          return
+        }
+        resolvePromise(result)
+      })
     }
     const timer = setTimeout(() => {
       timedOut = true

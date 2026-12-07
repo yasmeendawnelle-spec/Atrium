@@ -38,7 +38,9 @@ import {
   getGitRepoStatus,
   listGitBranches,
   pushGitBranch,
+  revertGitHunk,
   stageGitFiles,
+  stageGitHunk,
 } from './tools/git.ts'
 import { runCommand } from './tools/shell.ts'
 import { resolveInsideReal } from './tools/workspace.ts'
@@ -250,6 +252,7 @@ export async function startRemoteWorkspaceDaemon(opts: RemoteDaemonOptions): Pro
         return runCommand(ws, command, timeoutSeconds, signal, undefined, {
           sandboxMode: effSandbox.sandboxMode,
           allowNetwork: effSandbox.allowNetwork,
+          allowedDomains: effSandbox.allowedDomains,
         })
       }
 
@@ -274,6 +277,16 @@ export async function startRemoteWorkspaceDaemon(opts: RemoteDaemonOptions): Pro
       case 'git.stage': {
         const paths = Array.isArray(params.paths) ? params.paths.map(String) : []
         await stageGitFiles(ws, paths, Boolean(params.stage))
+        return { ok: true }
+      }
+
+      case 'git.stageHunk': {
+        await stageGitHunk(ws, String(params.hunkPatch ?? ''), Boolean(params.stage))
+        return { ok: true }
+      }
+
+      case 'git.revertHunk': {
+        await revertGitHunk(ws, String(params.hunkPatch ?? ''))
         return { ok: true }
       }
 

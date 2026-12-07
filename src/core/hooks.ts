@@ -391,6 +391,58 @@ export async function loadWorkspaceHookSource(workspace: string | undefined): Pr
   }
 }
 
+export interface WorkspaceHooksInspection {
+  hasLocalHooks: boolean
+  hookFiles: string[]
+  hookCount: number
+}
+
+/** Inspects whether a workspace declares project-local hook configs without executing anything. */
+export async function inspectWorkspaceHooks(workspace: string | undefined): Promise<WorkspaceHooksInspection> {
+  if (!workspace?.trim() || /^[a-z][a-z0-9+.-]*:\/\//i.test(workspace.trim())) {
+    return { hasLocalHooks: false, hookFiles: [], hookCount: 0 }
+  }
+  const relCandidates = [
+    join('.atrium', 'hooks.json'),
+    join('.claude', 'settings.json'),
+    join('.claude', 'settings.local.json'),
+  ]
+  try {
+    const realWs = await realpath(workspace)
+    const hookFiles: string[] = []
+    let hookCount = 0
+    for (const rel of relCandidates) {
+      const abs = await resolveInsideReal(realWs, rel).catch(() => null)
+      if (!abs) continue
+      const st = await stat(abs).catch(() => null)
+      if (!st || !st.isFile()) continue
+      try {
+        const raw = await readFile(abs, 'utf8')
+        const normalized = normalizeHooksConfig(JSON.parse(raw))
+        let fileHooks = 0
+        for (const ev of ALL_HOOK_EVENTS) {
+          for (const g of normalized[ev] ?? []) {
+            fileHooks += g.hooks.length
+          }
+        }
+        if (fileHooks > 0) {
+          hookFiles.push(rel.replace(/\\/g, '/'))
+          hookCount += fileHooks
+        }
+      } catch {
+        /* ignore malformed JSON */
+      }
+    }
+    return {
+      hasLocalHooks: hookCount > 0,
+      hookFiles,
+      hookCount,
+    }
+  } catch {
+    return { hasLocalHooks: false, hookFiles: [], hookCount: 0 }
+  }
+}
+
 export class HookEngine {
   async run(ctx: HookContext): Promise<HookExecutionResult> {
     const notices: HookRunEventNotice[] = []

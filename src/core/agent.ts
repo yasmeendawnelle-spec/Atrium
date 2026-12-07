@@ -22,6 +22,7 @@ import {
   type ProviderConfig,
   type QueuedMessage,
   type ReasoningEffort,
+  type SideQueryResult,
   type ToolCall,
   type WorkScene,
 } from '../shared/types.ts'
@@ -39,6 +40,7 @@ import {
   prepareMessagesForModel,
   REQUEST_PLAN_REVIEW_TOOL,
 } from './orchestrator.ts'
+import { CLEARED_PLAN_SYSTEM_NOTE } from './prompt.ts'
 import {
   derivePlanFromMessages,
   formatPlanToolOutput,
@@ -70,6 +72,7 @@ import {
 } from './tools/customAgents.ts'
 import { createGitWorktree, getGitChanges, getGitQuickStatus, removeGitWorktree } from './tools/git.ts'
 import {
+  buildForkSubagentTaskPrompt,
   buildSubagentProgressText,
   buildSubagentPrompt,
   formatSubagentReport,
@@ -88,6 +91,7 @@ import type { KnowledgeBaseManager } from './knowledge.ts'
 import type { McpManager } from './mcp/manager.ts'
 import type { MemoryStore } from './memory.ts'
 import type { PluginManager } from './plugins.ts'
+import { newId } from './store.ts'
 import type { SettingsStore } from './settings.ts'
 import type { TerminalManager } from './terminal.ts'
 import { HookEngine, loadWorkspaceHookSource, type HookRunEventNotice, type PluginHookSource } from './hooks.ts'
@@ -305,6 +309,8 @@ export interface LoopDeps {
   ideBridge?: IdeBridgeManager
   /** When true (e.g. background scheduled tasks), any action requiring interactive approval is safely declined instead of hanging. */
   unattended?: boolean
+  /** Explicitly trust all workspace-local hooks for this runtime (e.g. CLI `--trust` flag). */
+  trustAllWorkspaces?: boolean
   compactThresholdTokens?: number
   emit: (event: AgentEvent) => void
   save: (conversation: Conversation) => Promise<void>
@@ -314,6 +320,7 @@ export interface LoopDeps {
     opts?: {
       mode?: AgentMode
       workScene?: WorkScene
+      sessionDate?: string
       skillsSummary?: string
       agentsSummary?: string
       pluginRules?: string
@@ -348,10 +355,57 @@ export interface LoopDeps {
   onAutoTitle?: (conversationId: string, title: string) => Promise<void>
   sharedApprovals?: Map<string, PendingApproval>
   sharedSessionAllows?: Map<string, Set<string>>
+  /** Pre-seeded prompt snapshot (used by forked subagents to preserve byte-identical system prefix cache). */
+  inheritedPromptSnapshot?: SessionPromptSnapshot
+  /** Override prompt cache key (used by forked subagents to share parent KV cache). */
+  inheritedCacheKey?: string
+}
+
+/** Trims an in-flight trailing assistant tool-call block whose tool results have not all completed yet. */
+export function trimMessagesToCompleteBoundary(messages: readonly Message[]): Message[] {
+  let end = messages.length
+  while (end > 0) {
+    let lastAssistantIdx = -1
+    for (let i = end - 1; i >= 0; i--) {
+      if (messages[i]?.role === 'assistant') {
+        lastAssistantIdx = i
+        break
+      }
+      if (messages[i]?.role === 'user') break
+    }
+    if (lastAssistantIdx < 0) break
+    const assistant = messages[lastAssistantIdx]
+    if (!assistant || assistant.role !== 'assistant' || !assistant.toolCalls?.length) break
+    const answeredIds = new Set<string>()
+    for (let j = lastAssistantIdx + 1; j < end; j++) {
+      const m = messages[j]
+      if (m?.role === 'tool') answeredIds.add(m.toolCallId)
+    }
+    const allAnswered = assistant.toolCalls.every((tc) => answeredIds.has(tc.id))
+    if (allAnswered) break
+    // Incomplete tool turn at tail — trim before this assistant message for API validity & KV cache reuse.
+    end = lastAssistantIdx
+  }
+  return structuredClone(messages.slice(0, end))
+}
+
+interface SessionPromptSnapshot {
+  workspace: string | undefined
+  sessionDate: string
+  rawProjectNotes: string
+  policyNote: string
+  skillsSummary: string
+  agentsSummary: string
+  customAgents: CustomAgentInfo[]
+  pluginRules: string
+  memoryPrompt?: string
+  knowledgePrompt?: string
+  lastIdeContext: string
 }
 
 export class AgentLoop {
   private running = new Map<string, AbortController>()
+  private sideQueries = new Map<string, AbortController>()
   private queues = new Map<string, QueuedMessage[]>()
   private steerPending = new Set<string>()
   private approvals: Map<string, PendingApproval>
@@ -362,7 +416,10 @@ export class AgentLoop {
   private turnCustomAgents = new Map<string, CustomAgentInfo>()
   private activatedMcpTools = new Map<string, Set<string>>()
   private startedSessions = new Set<string>()
+  private untrustedHookWarned = new Set<string>()
   private sessionHookContexts = new Map<string, string>()
+  /** Per-conversation pinned prompt snapshot so background updates & UTC midnight never bust prompt cache mid-chat. */
+  private sessionPromptSnapshots = new Map<string, SessionPromptSnapshot>()
   private readonly hookEngine = new HookEngine()
   private readonly deps: LoopDeps
 
@@ -399,6 +456,208 @@ export class AgentLoop {
       if (entry.request.conversationId === conversationId) count++
     }
     return count
+  }
+
+  stopSideQuery(queryId: string): void {
+    this.sideQueries.get(queryId)?.abort()
+  }
+
+  /**
+   * Ephemeral, read-only Side Chat (`/btw`) that reuses the conversation's pinned prompt snapshot
+   * and completed message prefix for high KV prompt cache hit rate without mutating history.
+   * Safe to invoke even while the main agent turn is actively running.
+   */
+  async sideQuery(
+    conversation: Conversation,
+    rawQuestion: string,
+    opts?: { queryId?: string; signal?: AbortSignal },
+  ): Promise<SideQueryResult> {
+    const question = rawQuestion.trim()
+    if (!question) throw new Error('Side question cannot be empty.')
+    const target = this.resolveTargetForConversation(conversation)
+    if (!target) throw new Error('Add a model provider first, under Connections.')
+    const { provider, model } = target
+    if (!provider.hasKey) throw new Error(`"${provider.name}" has no API key yet.`)
+
+    const queryId = opts?.queryId?.trim() || newId('btw')
+    const controller = new AbortController()
+    this.sideQueries.set(queryId, controller)
+    const onExternalAbort = () => controller.abort()
+    opts?.signal?.addEventListener('abort', onExternalAbort, { once: true })
+
+    try {
+      const appSettings = this.deps.settings.get()
+      const workspace = conversation.workspace ?? appSettings.workspace
+      const snapshot = await this.getOrCreatePromptSnapshot(conversation.id, workspace)
+      const sessionHookNote = this.sessionHookContexts.get(conversation.id) ?? ''
+      const staticProjectNotes = [snapshot.rawProjectNotes, snapshot.policyNote, sessionHookNote]
+        .filter(Boolean)
+        .join('\n\n')
+      const baseMode: AgentMode = normalizeAgentMode(this.deps.forcedMode ?? appSettings.agentMode, 'manual')
+      const workScene: WorkScene = appSettings.workScene === 'work' ? 'work' : 'code'
+      const cuEnabled = appSettings.computerUseEnabled !== false && baseMode !== 'plan'
+      const browserComputerUse = Boolean(this.deps.browser && cuEnabled)
+      const desktopControl = Boolean(this.deps.computer && cuEnabled && this.isDesktopControlAllowed())
+      const computerUse = browserComputerUse || desktopControl
+
+      const system = this.deps.systemPrompt(workspace, staticProjectNotes || undefined, {
+        mode: baseMode,
+        workScene,
+        sessionDate: snapshot.sessionDate,
+        ultracode: this.isUltracodeActive(),
+        skillsSummary: snapshot.skillsSummary || undefined,
+        agentsSummary: snapshot.agentsSummary || undefined,
+        pluginRules: snapshot.pluginRules || undefined,
+        memoryPrompt: appSettings.memoryEnabled !== false ? snapshot.memoryPrompt : undefined,
+        knowledgePrompt: snapshot.knowledgePrompt,
+        computerUse,
+        browserComputerUse,
+        desktopControl,
+      })
+
+      const prefixMessages = trimMessagesToCompleteBoundary(conversation.messages)
+      const sideUserMsg: Message = {
+        role: 'user',
+        text: `[Side question (/btw) — answer concisely and directly using the existing conversation context. Do NOT call any tools or modify files.]\n\n${question}`,
+      }
+      const wireMessages = prepareMessagesForModel([...prefixMessages, sideUserMsg], provider.id, model)
+      // Keep tool schema list identical when there is existing context so Anthropic/OpenAI KV cache prefixes match.
+      const wireTools =
+        prefixMessages.length >= 2 ? this.toolDefs(workspace, baseMode, undefined, conversation.id) : []
+
+      if (this.deps.onBeforeModelCall) {
+        await raceWithSignal(this.deps.onBeforeModelCall(provider, model), controller.signal)
+      }
+      const apiKey = await this.deps.settings.providerKey(provider.id)
+      const endpoint = endpointFor(provider, apiKey)
+
+      let streamed = ''
+      let response = await chat(
+        provider.protocol,
+        endpoint,
+        {
+          model,
+          system,
+          messages: wireMessages,
+          tools: wireTools,
+          maxTokens: 2048,
+          signal: controller.signal,
+          effort: 'low',
+          cacheKey: conversation.id,
+        },
+        {
+          onText: (delta) => {
+            streamed += delta
+            this.deps.emit({ type: 'side_delta', conversationId: conversation.id, queryId, text: delta })
+          },
+        },
+      )
+
+      // If the model emitted only tool calls and zero text despite instructions, retry cleanly without tools.
+      if (!response.text.trim() && !streamed.trim() && wireTools.length > 0 && !controller.signal.aborted) {
+        response = await chat(
+          provider.protocol,
+          endpoint,
+          {
+            model,
+            system,
+            messages: wireMessages,
+            tools: [],
+            maxTokens: 2048,
+            signal: controller.signal,
+            effort: 'low',
+            cacheKey: conversation.id,
+          },
+          {
+            onText: (delta) => {
+              streamed += delta
+              this.deps.emit({ type: 'side_delta', conversationId: conversation.id, queryId, text: delta })
+            },
+          },
+        )
+      }
+
+      const answer = (response.text || streamed).trim()
+      const result: SideQueryResult = {
+        queryId,
+        question,
+        answer,
+        model,
+        ...(response.usage ? { usage: response.usage } : {}),
+      }
+      this.deps.emit({
+        type: 'side_done',
+        conversationId: conversation.id,
+        queryId,
+        answer,
+        model,
+        ...(response.usage ? { usage: response.usage } : {}),
+      })
+      return result
+    } catch (err) {
+      const msg = controller.signal.aborted ? 'Cancelled.' : err instanceof Error ? err.message : String(err)
+      this.deps.emit({
+        type: 'side_done',
+        conversationId: conversation.id,
+        queryId,
+        answer: '',
+        error: msg,
+      })
+      throw err
+    } finally {
+      this.sideQueries.delete(queryId)
+      opts?.signal?.removeEventListener('abort', onExternalAbort)
+    }
+  }
+
+  private async getOrCreatePromptSnapshot(
+    conversationId: string,
+    workspace: string | undefined,
+  ): Promise<SessionPromptSnapshot> {
+    let snapshot = this.sessionPromptSnapshots.get(conversationId)
+    if (snapshot && snapshot.workspace === workspace) return snapshot
+    if (this.deps.inheritedPromptSnapshot && this.deps.inheritedPromptSnapshot.workspace === workspace) {
+      snapshot = { ...this.deps.inheritedPromptSnapshot, customAgents: [...this.deps.inheritedPromptSnapshot.customAgents] }
+      this.sessionPromptSnapshots.set(conversationId, snapshot)
+      return snapshot
+    }
+    const [rawProjectNotes, policyInspection, skillsSummary, pluginRules, knowledgePrompt] = await Promise.all([
+      loadProjectInstructions(workspace),
+      inspectWorkspacePolicy(workspace),
+      this.deps.skills ? this.deps.skills.formatAvailableSkillsPrompt(workspace) : Promise.resolve(''),
+      this.deps.plugins ? this.deps.plugins.formatActiveRulesPrompt() : Promise.resolve(''),
+      this.deps.knowledge ? this.deps.knowledge.formatPromptHint(workspace) : Promise.resolve(undefined),
+    ])
+    let agentsSummary = ''
+    let customAgents: CustomAgentInfo[] = []
+    if (this.deps.customAgents && this.deps.allowSubagents !== false) {
+      const [discoveredAgents, formattedAgents] = await Promise.all([
+        this.deps.customAgents.list(workspace),
+        this.deps.customAgents.formatAvailableAgentsPrompt(workspace),
+      ])
+      agentsSummary = formattedAgents
+      customAgents = discoveredAgents
+    }
+    const memoryPrompt = this.deps.memory ? this.deps.memory.formatPromptBlock(workspace) : undefined
+    snapshot = {
+      workspace,
+      sessionDate: new Date().toISOString().slice(0, 10),
+      rawProjectNotes,
+      policyNote: formatPolicyPromptNote(policyInspection),
+      skillsSummary,
+      agentsSummary,
+      customAgents,
+      pluginRules,
+      memoryPrompt,
+      knowledgePrompt,
+      lastIdeContext: '',
+    }
+    if (this.sessionPromptSnapshots.size >= 100) {
+      const oldestKey = this.sessionPromptSnapshots.keys().next().value
+      if (oldestKey !== undefined) this.sessionPromptSnapshots.delete(oldestKey)
+    }
+    this.sessionPromptSnapshots.set(conversationId, snapshot)
+    return snapshot
   }
 
   stop(conversationId: string): void {
@@ -709,7 +968,7 @@ export class AgentLoop {
     const transcript = formatForSummary(toSummarize)
 
     const wsForHook = conversation.workspace ?? this.deps.settings.get().workspace
-    const compactHookSources = await this.activeHookSources(wsForHook)
+    const compactHookSources = await this.activeHookSources(wsForHook, conversation)
     let compactExtraContext = ''
     if (compactHookSources.length > 0) {
       const preCompact = await this.hookEngine.run({
@@ -759,6 +1018,8 @@ export class AgentLoop {
         isSummary: true,
       }
       conversation.messages = [summaryMsg, ...kept]
+      // Refresh pinned prompt snapshot after compaction since the prefix resets cleanly.
+      this.sessionPromptSnapshots.delete(conversation.id)
       if (conversation.planClearedMessageCount !== undefined) {
         if (conversation.planClearedMessageCount <= toSummarize.length) {
           delete conversation.planClearedMessageCount
@@ -792,13 +1053,10 @@ export class AgentLoop {
       conversation.providerId = provider.id
       conversation.model = plannerModel
     }
-    const [rawProjectNotes, policyInspection] = await Promise.all([
-      loadProjectInstructions(workspace),
-      inspectWorkspacePolicy(workspace),
-    ])
-    const policyNote = formatPolicyPromptNote(policyInspection)
     const isTopLevelSession = this.deps.allowSubagents !== false
-    const turnHookSources = isTopLevelSession ? await this.activeHookSources(workspace) : []
+    const turnHookSources = isTopLevelSession ? await this.activeHookSources(workspace, conversation) : []
+
+    const snapshot = await this.getOrCreatePromptSnapshot(conversation.id, workspace)
 
     if (isTopLevelSession && !this.startedSessions.has(conversation.id)) {
       this.startedSessions.add(conversation.id)
@@ -826,11 +1084,20 @@ export class AgentLoop {
     if (action.kind === 'send') {
       const retirePriorPlan =
         Boolean(conversation.plan) && !shouldCarryOverPlanToNextTurn(conversation.plan, conversation.messages)
+      const liveIdeNote =
+        appSettings.ideAutoIncludeContext === true && this.deps.ideBridge
+          ? this.deps.ideBridge.formatLiveContextPrompt(workspace)
+          : ''
+      // Attach live IDE context onto the new user message (deduplicated) instead of mutating
+      // the system prompt so cursor/diagnostic changes never invalidate the conversation prefix cache.
+      const attachIdeContext = Boolean(liveIdeNote && liveIdeNote !== snapshot.lastIdeContext)
+      if (attachIdeContext) snapshot.lastIdeContext = liveIdeNote
       const userMessage: Message = {
         role: 'user',
         text: action.text,
         ...(action.images?.length ? { images: action.images } : {}),
         ...(action.documents?.length ? { documents: action.documents } : {}),
+        ...(attachIdeContext ? { turnContext: liveIdeNote } : {}),
       }
       conversation.messages.push(userMessage)
       if (retirePriorPlan) {
@@ -868,35 +1135,28 @@ export class AgentLoop {
     }
 
     const sessionHookNote = this.sessionHookContexts.get(conversation.id) ?? ''
-    const liveIdeNote =
-      appSettings.ideAutoIncludeContext === true && this.deps.ideBridge
-        ? this.deps.ideBridge.formatLiveContextPrompt(workspace)
-        : ''
-    const projectNotes = [rawProjectNotes, policyNote, sessionHookNote, promptSubmitContext, liveIdeNote]
+    const staticProjectNotes = [snapshot.rawProjectNotes, snapshot.policyNote, sessionHookNote]
+      .filter(Boolean)
+      .join('\n\n')
+    // Freeze clearedPlanNote per turn and place volatile turn directives in `systemDynamic`
+    // (after the cached static system prefix) so round 0 -> round 1 never invalidates system cache.
+    const turnClearedPlanNote = !conversation.plan && conversation.planStopped === true
+    const turnDynamicSystem = [
+      promptSubmitContext,
+      turnClearedPlanNote ? `- ${CLEARED_PLAN_SYSTEM_NOTE}` : '',
+    ]
       .filter(Boolean)
       .join('\n\n')
     const initMode: AgentMode = normalizeAgentMode(this.deps.forcedMode ?? appSettings.agentMode, 'manual')
-    const skillsSummary = this.deps.skills ? await this.deps.skills.formatAvailableSkillsPrompt(workspace) : ''
-    let agentsSummary = ''
+    const skillsSummary = snapshot.skillsSummary
+    const agentsSummary = snapshot.agentsSummary
     this.turnCustomAgents.clear()
-    if (this.deps.customAgents && this.deps.allowSubagents !== false) {
-      const [discoveredAgents, formattedAgents] = await Promise.all([
-        this.deps.customAgents.list(workspace),
-        this.deps.customAgents.formatAvailableAgentsPrompt(workspace),
-      ])
-      agentsSummary = formattedAgents
-      for (const a of discoveredAgents) {
-        if (a.enabled) this.turnCustomAgents.set(a.name.toLowerCase(), a)
-      }
+    for (const a of snapshot.customAgents) {
+      if (a.enabled) this.turnCustomAgents.set(a.name.toLowerCase(), a)
     }
-    const pluginRules = this.deps.plugins ? await this.deps.plugins.formatActiveRulesPrompt() : ''
-    const memoryPrompt =
-      this.deps.memory && appSettings.memoryEnabled !== false
-        ? this.deps.memory.formatPromptBlock(workspace)
-        : undefined
-    const knowledgePrompt = this.deps.knowledge
-      ? await this.deps.knowledge.formatPromptHint(workspace)
-      : undefined
+    const pluginRules = snapshot.pluginRules
+    const memoryPrompt = appSettings.memoryEnabled !== false ? snapshot.memoryPrompt : undefined
+    const knowledgePrompt = snapshot.knowledgePrompt
     // Subagents run with allowSubagents=false, so Ultracode & Orchestrator only drive the top-level agent.
     const ultracode = this.isUltracodeActive()
     const orchestratorEligible = this.deps.allowSubagents !== false && !this.deps.forcedModel
@@ -922,9 +1182,10 @@ export class AgentLoop {
       const browserComputerUse = Boolean(this.deps.browser && cuEnabled)
       const desktopControl = Boolean(this.deps.computer && cuEnabled && this.isDesktopControlAllowed())
       const computerUse = browserComputerUse || desktopControl
-      return this.deps.systemPrompt(workspace, projectNotes || undefined, {
+      return this.deps.systemPrompt(workspace, staticProjectNotes || undefined, {
         mode: targetMode,
         workScene: targetScene,
+        sessionDate: snapshot.sessionDate,
         ultracode: isUltracode,
         skillsSummary: skillsSummary || undefined,
         agentsSummary: agentsSummary || undefined,
@@ -934,7 +1195,6 @@ export class AgentLoop {
         computerUse,
         browserComputerUse,
         desktopControl,
-        clearedPlanNote: !conversation.plan && conversation.planStopped === true,
         ...(orchPhase
           ? {
               orchestrator: {
@@ -1096,11 +1356,14 @@ export class AgentLoop {
             {
               model: roundTarget.model,
               system: roundSystem,
+              ...(turnDynamicSystem ? { systemDynamic: turnDynamicSystem } : {}),
               messages: wireMessages,
               tools: roundTools,
               signal,
               effort: roundEffort,
-              cacheKey: roundOrchestratorActive ? `${conversation.id}:${roundTarget.provider.id}:${roundTarget.model}` : conversation.id,
+              cacheKey:
+                this.deps.inheritedCacheKey ??
+                (roundOrchestratorActive ? `${conversation.id}:${roundTarget.provider.id}:${roundTarget.model}` : conversation.id),
             },
             {
               onText: (delta) => {
@@ -1195,7 +1458,7 @@ export class AgentLoop {
         }
         if (terminalNoTools) {
           if (stopHookContinuations < 2 && !signal.aborted) {
-            const hookSources = await this.activeHookSources(workspace)
+            const hookSources = await this.activeHookSources(workspace, conversation)
             if (hookSources.length > 0) {
               const stopRes = await this.hookEngine.run({
                 event: 'Stop',
@@ -1595,12 +1858,18 @@ export class AgentLoop {
       if (allMcp.length > 0 && this.shouldDeferMcpTools(allMcp.length)) {
         const byServer = new Map<string, number>()
         for (const m of allMcp) byServer.set(m.serverName, (byServer.get(m.serverName) ?? 0) + 1)
-        const summary = [...byServer.entries()].map(([name, cnt]) => `${name}: ${cnt}`).join(', ')
+        const summary = [...byServer.entries()]
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .map(([name, cnt]) => `${name}: ${cnt}`)
+          .join(', ')
         defs.push(buildMcpSearchToolsDef(summary))
         const activeSet = conversationId ? this.activatedMcpTools.get(conversationId) : undefined
         if (activeSet && activeSet.size > 0) {
-          for (const mcp of allMcp) {
-            if (activeSet.has(mcp.exposedName)) {
+          // Append lazily activated MCP tools strictly in insertion order so earlier tool definitions keep a stable cache prefix.
+          const byExposed = new Map(allMcp.map((mcp) => [mcp.exposedName, mcp]))
+          for (const exposedName of activeSet) {
+            const mcp = byExposed.get(exposedName)
+            if (mcp) {
               defs.push({
                 name: mcp.exposedName,
                 description: `${mcp.serverName}: ${mcp.tool.description}`,
@@ -1610,7 +1879,8 @@ export class AgentLoop {
           }
         }
       } else {
-        for (const mcp of allMcp) {
+        const sortedMcp = [...allMcp].sort((a, b) => a.exposedName.localeCompare(b.exposedName))
+        for (const mcp of sortedMcp) {
           defs.push({ name: mcp.exposedName, description: `${mcp.serverName}: ${mcp.tool.description}`, inputSchema: mcp.tool.inputSchema })
         }
       }
@@ -1771,13 +2041,55 @@ export class AgentLoop {
     return runReadTool(workspace, call.name, call.input)
   }
 
-  private async activeHookSources(workspace: string | undefined): Promise<PluginHookSource[]> {
+  private isWorkspaceTrustedForHooks(workspace: string | undefined, conversation?: Conversation): boolean {
+    if (this.deps.trustAllWorkspaces) return true
+    const check = (dir: string | undefined): boolean => {
+      if (!dir?.trim()) return false
+      if (typeof this.deps.settings.isWorkspaceTrusted === 'function') {
+        return this.deps.settings.isWorkspaceTrusted(dir)
+      }
+      if (process.env.ATRIUM_TRUST_WORKSPACE === '1' || process.env.ATRIUM_TRUST_WORKSPACE === 'true') {
+        return true
+      }
+      const list = this.deps.settings.get().trustedWorkspaces ?? []
+      const norm = (p: string) => {
+        const cleaned = p.trim().replace(/[\\/]+$/, '')
+        return process.platform === 'win32' ? cleaned.toLowerCase() : cleaned
+      }
+      const target = norm(dir)
+      return list.some((entry) => norm(entry) === target)
+    }
+    if (check(workspace)) return true
+    if (conversation?.worktreeBaseWorkspace && check(conversation.worktreeBaseWorkspace)) return true
+    return false
+  }
+
+  private async activeHookSources(
+    workspace: string | undefined,
+    conversation?: Conversation,
+  ): Promise<PluginHookSource[]> {
     if (this.deps.settings.get().enablePluginHooks !== true) return []
     const [pluginSources, wsSource] = await Promise.all([
       this.deps.plugins ? this.deps.plugins.activeHookSources() : Promise.resolve([]),
       loadWorkspaceHookSource(workspace),
     ])
-    return wsSource ? [...pluginSources, wsSource] : pluginSources
+    if (!wsSource) return pluginSources
+    if (this.isWorkspaceTrustedForHooks(workspace, conversation)) {
+      return [...pluginSources, wsSource]
+    }
+    if (conversation && !this.untrustedHookWarned.has(conversation.id)) {
+      this.untrustedHookWarned.add(conversation.id)
+      this.deps.emit({
+        type: 'hook_event',
+        conversationId: conversation.id,
+        event: 'SessionStart',
+        pluginName: 'Workspace Security',
+        decision: 'warn',
+        message:
+          'Skipped project-local hooks because this workspace is not trusted yet. Trust this folder in the banner or run /trust (or pass --trust in CLI).',
+      })
+    }
+    return pluginSources
   }
 
   private emitHookNotices(conversationId: string, notices: HookRunEventNotice[]): void {
@@ -1802,7 +2114,7 @@ export class AgentLoop {
     signal: AbortSignal,
     runner: () => Promise<{ output: string; isError: boolean; images?: ImageAttachment[] }>,
   ): Promise<{ output: string; isError: boolean; images?: ImageAttachment[] }> {
-    const hookSources = await this.activeHookSources(workspace)
+    const hookSources = await this.activeHookSources(workspace, conversation)
     if (hookSources.length === 0) return runner()
 
     const pre = await this.hookEngine.run({
@@ -2198,6 +2510,7 @@ export class AgentLoop {
           {
             sandboxMode: effSandbox.sandboxMode,
             allowNetwork: effSandbox.allowNetwork,
+            allowedDomains: effSandbox.allowedDomains,
             dataDir: this.deps.dataDir,
           },
         )
@@ -2383,16 +2696,19 @@ export class AgentLoop {
     const subParentTarget = this.resolveTargetForConversation(parentConversation)
     const subBaseProvider = subParentTarget?.provider ?? this.deps.settings.activeProvider()
     const subBaseModel = subParentTarget?.model ?? subBaseProvider?.model ?? ''
+    const isForked = Boolean(parsed.fork)
+    const parentSnapshot = isForked ? this.sessionPromptSnapshots.get(parentConversation.id) : undefined
+    const forkedMessages = isForked ? trimMessagesToCompleteBoundary(parentConversation.messages) : []
     const safeCallId = parentCall.id.replace(/[^a-zA-Z0-9._-]+/g, '_')
     const childConv: Conversation = {
       id: `${parentConversation.id}__sub__${safeCallId}`,
-      title: `Subagent (${agentLabel ?? role})`,
+      title: `Subagent (${agentLabel ?? role}${isForked ? ' · forked' : ''})`,
       workspace: subWorkspace,
       providerId: subBaseProvider?.id ?? parentConversation.providerId,
       ...(subBaseModel ? { model: subBaseModel } : {}),
       createdAt: Date.now(),
       updatedAt: Date.now(),
-      messages: [],
+      messages: forkedMessages,
     }
     const subAppSettings = this.deps.settings.get()
     const subBaseMode = normalizeAgentMode(this.deps.forcedMode ?? subAppSettings.agentMode, 'manual')
@@ -2450,6 +2766,8 @@ export class AgentLoop {
       maxRounds,
       sharedApprovals: this.approvals,
       sharedSessionAllows: this.sessionAllows,
+      ...(isForked && parentSnapshot ? { inheritedPromptSnapshot: parentSnapshot } : {}),
+      ...(isForked ? { inheritedCacheKey: parentConversation.id } : {}),
       emit: (ev) => {
         if (ev.type === 'tool_call') {
           activeSteps.set(ev.call.id, formatSubagentStep(ev.call.name, ev.call.input))
@@ -2470,20 +2788,30 @@ export class AgentLoop {
         }
       },
       save: async () => undefined,
-      systemPrompt: (ws, notes, opts) =>
-        buildSubagentPrompt(
-          this.deps.systemPrompt(ws, notes, opts),
-          role,
-          customDetail ? { name: customDetail.name, instructions: customDetail.instructions } : undefined,
-        ),
+      systemPrompt: isForked
+        ? (ws, notes, opts) => this.deps.systemPrompt(ws, notes, { ...opts, mode: parentMode })
+        : (ws, notes, opts) =>
+            buildSubagentPrompt(
+              this.deps.systemPrompt(ws, notes, opts),
+              role,
+              customDetail ? { name: customDetail.name, instructions: customDetail.instructions } : undefined,
+            ),
     })
+
+    const childTaskPrompt = isForked
+      ? buildForkSubagentTaskPrompt(
+          role,
+          task,
+          customDetail ? { name: customDetail.name, instructions: customDetail.instructions } : undefined,
+        )
+      : task
 
     let preservedWorktree: { path: string; branch: string; changedFiles: number } | undefined
     let worktreeCleaned = false
     const onAbort = () => childLoop.stop(childConv.id)
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      await childLoop.run(childConv, task)
+      await childLoop.run(childConv, childTaskPrompt)
     } finally {
       signal.removeEventListener('abort', onAbort)
       if (createdWt) {
@@ -2514,6 +2842,7 @@ export class AgentLoop {
     return {
       output: formatSubagentReport(role, steps, summary, stoppedEarly ?? childError, {
         ...(agentLabel ? { agentName: agentLabel } : {}),
+        ...(isForked ? { forked: true } : {}),
         ...(preservedWorktree ? { worktree: preservedWorktree } : {}),
         ...(worktreeCleaned ? { worktreeCleaned: true } : {}),
       }),
