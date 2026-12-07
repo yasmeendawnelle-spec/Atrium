@@ -545,7 +545,7 @@ export async function installIdeCompanionExtension(opts?: {
   }
   const publisher = pkg.publisher || 'atrium'
   const name = pkg.name || 'atrium-vscode'
-  const version = pkg.version || '1.1.0'
+  const version = pkg.version || '1.2.0'
   const folderName = `${publisher}.${name}-${version}`
 
   const home = homedir()

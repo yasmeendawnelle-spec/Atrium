@@ -123,7 +123,7 @@ export async function startRemoteWorkspaceDaemon(opts: RemoteDaemonOptions): Pro
   const host = opts.host?.trim() || '127.0.0.1'
   const requestedPort = opts.port ?? 4318
   const token = opts.token?.trim() || randomBytes(24).toString('hex')
-  const version = opts.version || '1.1.0'
+  const version = opts.version || '1.2.0'
 
   const resolveEffectiveWs = async (params: Record<string, unknown>): Promise<string> => {
     const sub = typeof params.__subpath === 'string' ? params.__subpath.trim() : ''
