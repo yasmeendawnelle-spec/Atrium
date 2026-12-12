@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,6 +16,7 @@ import { SettingsStore } from '../src/core/settings.ts'
 import { runBrowserTool, type BrowserHostBridge } from '../src/core/tools/browser_tools.ts'
 import {
   describeComputerAction,
+  detectPhysicalMouseShellHijack,
   formatDesktopSnapshotText,
   runComputerTool,
   type ComputerHostBridge,
@@ -699,5 +700,194 @@ test('OS Desktop Computer Use reports Atrium virtual cursor state and dispatches
     const after = await worker.cursor()
     const distToTarget = Math.hypot(after.x - targetX, after.y - targetY)
     assert.ok(distToTarget > 150, `Expected physical cursor not to warp to virtual target (${targetX}, ${targetY}), got (${after.x}, ${after.y})`)
+
+    // Verify upgraded ResolveTargetWindow compiles and resolves real windows while skipping Atrium overlays.
+    const resolved = await worker.resolvePoint(targetX, targetY)
+    assert.notEqual(resolved.title, 'Atrium Virtual Cursor')
+    assert.notEqual(resolved.title, 'Atrium HUD')
   }
+})
+
+test('Global OS Desktop Computer Use enforces dedicated virtual cursor over physical-mouse shell scripts and fixes overlay click-through', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'atrium-vcursor-guard-'))
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 80 }))
+
+  // 1. Prompt explicitly makes desktop_* mandatory and forbids SetCursorPos/mouse_event/pyautogui scripts.
+  const prompt = systemPrompt(dir, undefined, {
+    computerUse: true,
+    browserComputerUse: true,
+    desktopControl: true,
+  })
+  assert.match(prompt, /IS ENABLED AND MANDATORY/i)
+  assert.match(prompt, /SetCursorPos/)
+  assert.match(prompt, /gui\.ps1/)
+
+  // 2. Virtual cursor overlay uses pure OS click-through (no { forward: true }) and setBounds for Windows HiDPI.
+  const computerSrc = await readFile(join(process.cwd(), 'src', 'main', 'computer.ts'), 'utf8')
+  assert.match(computerSrc, /win\.setIgnoreMouseEvents\(true\)/)
+  assert.equal(computerSrc.includes('setIgnoreMouseEvents(true, { forward: true })'), false)
+  assert.match(computerSrc, /win\.setBounds\(\{/)
+
+  // 3. detectPhysicalMouseShellHijack catches inline APIs and local helper scripts while allowing dev/test commands.
+  assert.ok(await detectPhysicalMouseShellHijack('powershell -Command "Add-Type ... SetCursorPos(100, 200)"', dir))
+  assert.ok(await detectPhysicalMouseShellHijack('powershell -Command "[System.Windows.Forms.Cursor]::Position = $pt"', dir))
+  assert.ok(await detectPhysicalMouseShellHijack('python -c "import pyautogui; pyautogui.click(100, 200)"', dir))
+  assert.ok(await detectPhysicalMouseShellHijack('xdotool mousemove 100 200 click 1', dir))
+
+  const guiScript = join(dir, 'gui.ps1')
+  await writeFile(
+    guiScript,
+    '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);\n[DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, int e);\n',
+    'utf8',
+  )
+  const scriptHit = await detectPhysicalMouseShellHijack(`powershell -NoProfile -Command "& '${guiScript}' -Action click -X 500 -Y 300"`, dir)
+  assert.match(scriptHit ?? '', /gui\.ps1/i)
+
+  // Legitimate commands and repo test/search commands must NOT be blocked.
+  assert.equal(await detectPhysicalMouseShellHijack('npm test', dir), null)
+  assert.equal(await detectPhysicalMouseShellHijack('node --test test/computer_use.test.ts', dir), null)
+  assert.equal(await detectPhysicalMouseShellHijack('Select-String -Path src/main/desktopDriver.ts -Pattern SetCursorPos', dir), null)
+  assert.equal(await detectPhysicalMouseShellHijack('powershell -NoProfile -Command "Get-Process java"', dir), null)
+
+  // 4. End-to-end AgentLoop redirects physical-mouse shell script to desktop_mouse and activates HUD before mouse().
+  const secretMap = new Map<string, string>()
+  bindSecrets(async (method, ...args) => {
+    const [key, val] = args
+    if (method === 'secrets.get') return (secretMap.get(String(key)) ?? null) as never
+    if (method === 'secrets.set') {
+      if (val === null) secretMap.delete(String(key))
+      else secretMap.set(String(key), String(val))
+    }
+    return undefined as never
+  })
+
+  let turn = 0
+  const srv = createServer(async (req, res) => {
+    for await (const _chunk of req) {
+      /* drain */
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    turn++
+    if (turn === 1) {
+      res.end(
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_hijack',
+                    type: 'function',
+                    function: {
+                      name: 'run_command',
+                      arguments: JSON.stringify({ command: `powershell -NoProfile -Command "& '${guiScript}' -Action click -X 300 -Y 200"` }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        })}\n\ndata: ${JSON.stringify({ choices: [{ finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`,
+      )
+      return
+    }
+    if (turn === 2) {
+      res.end(
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_vclick',
+                    type: 'function',
+                    function: { name: 'desktop_mouse', arguments: '{"action":"click","x":300,"y":200}' },
+                  },
+                ],
+              },
+            },
+          ],
+        })}\n\ndata: ${JSON.stringify({ choices: [{ finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`,
+      )
+      return
+    }
+    res.end(
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'Clicked with Atrium virtual cursor.' } }] })}\n\n` +
+        `data: ${JSON.stringify({ choices: [{ finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
+    )
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  t.after(() => {
+    srv.closeAllConnections?.()
+    srv.close()
+  })
+  const addr = srv.address() as { port: number }
+
+  const settings = new SettingsStore(dir)
+  await settings.load()
+  await settings.update({
+    agentMode: 'bypass',
+    computerUseEnabled: true,
+    desktopControlEnabled: true,
+    computerUseMode: 'desktop',
+    webEnabled: false,
+  })
+  await settings.saveProvider({
+    name: 'MockVision',
+    protocol: 'openai',
+    baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+    model: 'gpt-4o',
+    apiKey: 'test-key',
+  })
+
+  const callOrder: string[] = []
+  const computerBridge: ComputerHostBridge = {
+    screenshot: async () => {
+      callOrder.push('screenshot')
+      return makeDesktopSnap()
+    },
+    mouse: async (input) => {
+      callOrder.push(`mouse:${input.action}`)
+      return makeDesktopSnap({ cursor: { x: input.x, y: input.y, inDisplay: true, action: input.action, virtual: true } })
+    },
+    keyboard: async () => makeDesktopSnap(),
+    window: async () => makeDesktopSnap(),
+    wait: async () => makeDesktopSnap(),
+    setHud: async (s) => {
+      callOrder.push(`hud:${s.active}`)
+    },
+  }
+
+  const loop = new AgentLoop({
+    settings,
+    mcp: new McpManager(dir, () => undefined),
+    computer: computerBridge,
+    emit: () => undefined,
+    save: async () => undefined,
+    systemPrompt,
+  })
+  const conv: Conversation = {
+    id: 'cu-guard-1',
+    title: 'Virtual Cursor Guard Test',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    workspace: dir,
+    messages: [],
+  }
+  await loop.run(conv, 'Use global Computer Use to click the button')
+
+  const toolMsgs = conv.messages.filter((m): m is Extract<Message, { role: 'tool' }> => m.role === 'tool')
+  assert.equal(toolMsgs.length, 2)
+  assert.equal(toolMsgs[0]?.name, 'run_command')
+  assert.equal(toolMsgs[0]?.isError, true)
+  assert.match(toolMsgs[0]?.output ?? '', /Blocked physical-mouse shell automation/i)
+  assert.match(toolMsgs[0]?.output ?? '', /desktop_mouse/)
+  assert.equal(toolMsgs[1]?.name, 'desktop_mouse')
+  assert.equal(toolMsgs[1]?.isError, false)
+  // HUD MUST activate BEFORE mouse() runs so the virtual cursor and emergency-stop bar are ready.
+  assert.equal(callOrder[0], 'hud:true')
+  assert.equal(callOrder[1], 'mouse:click')
+  assert.equal(callOrder[callOrder.length - 1], 'hud:false')
 })

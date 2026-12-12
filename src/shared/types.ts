@@ -342,7 +342,18 @@ export type Message =
       /** Present when this reply ended prematurely before completing cleanly. */
       incomplete?: 'token_limit' | 'stream_interrupted' | 'aborted' | 'error'
     }
-  | { role: 'tool'; toolCallId: string; name: string; output: string; isError: boolean; images?: ImageAttachment[] }
+  | {
+      role: 'tool'
+      toolCallId: string
+      name: string
+      output: string
+      isError: boolean
+      images?: ImageAttachment[]
+      /** Cumulative token usage spent inside a `run_subagent` tool call (never alters parent context window size). */
+      subagentUsage?: TokenUsage
+      /** Number of model calls executed inside a `run_subagent` tool call. */
+      subagentCalls?: number
+    }
 
 export interface ConversationUsageTotals {
   userMessages: number
@@ -351,6 +362,7 @@ export interface ConversationUsageTotals {
   cacheReadTokens: number
   cacheWriteTokens: number
   outputTokens: number
+  estimatedCostUsd?: number
   untaggedSceneMessages: number
   workScene: Omit<SceneUsageBreakdown, 'scene'>
   codeScene: Omit<SceneUsageBreakdown, 'scene'>
@@ -714,6 +726,16 @@ export type HookEventName =
 
 // ---- Events streamed from the agent to the UI ----
 
+export type AgentErrorKind =
+  | 'auth'
+  | 'rate_limit'
+  | 'quota'
+  | 'context_overflow'
+  | 'network'
+  | 'server'
+  | 'not_found'
+  | 'unknown'
+
 export type AgentEvent =
   | { type: 'turn_start'; conversationId: string }
   | { type: 'text_delta'; conversationId: string; text: string }
@@ -740,6 +762,16 @@ export type AgentEvent =
   | { type: 'message_saved'; conversationId: string; message: Message }
   | { type: 'conversation_sync'; conversation: Conversation }
   | { type: 'queue_sync'; conversationId: string; items: QueuedMessage[] }
+  | { type: 'queue_restored'; conversationId: string; items: QueuedMessage[] }
+  | {
+      type: 'retry_wait'
+      conversationId: string
+      attempt: number
+      maxAttempts: number
+      delayMs: number
+      status?: number
+      reason: string
+    }
   | { type: 'compacting'; conversationId: string; active: boolean; auto?: boolean }
   | {
       type: 'orchestrator_phase'
@@ -763,7 +795,7 @@ export type AgentEvent =
       usage?: TokenUsage
       error?: string
     }
-  | { type: 'error'; conversationId: string; message: string }
+  | { type: 'error'; conversationId: string; message: string; status?: number; errorKind?: AgentErrorKind }
   | {
       type: 'turn_end'
       conversationId: string
@@ -875,6 +907,7 @@ export interface MarketPluginListing {
   hasScripts: boolean
   hasTheme?: boolean
   hasBootAnimation?: boolean
+  features?: PluginFeatureId[]
   fileCount: number
   totalBytes: number
   installCount: number
@@ -928,6 +961,7 @@ export interface MarketLocalPackPreview {
   hasScripts: boolean
   hasTheme?: boolean
   hasBootAnimation?: boolean
+  features?: PluginFeatureId[]
   fileCount: number
   totalBytes: number
   warnings: string[]
@@ -950,6 +984,9 @@ export interface MarketSubmitRequest {
   ruleFiles?: string[]
   mcpCount?: number
   hasHooks?: boolean
+  hasTheme?: boolean
+  hasBootAnimation?: boolean
+  features?: PluginFeatureId[]
 }
 
 export interface MarketReviewDecisionRequest {
@@ -1026,6 +1063,15 @@ export function normalizeAgentMode(mode: string | undefined, fallback: AgentMode
   if (mode === 'auto' || mode === 'manual' || mode === 'accept_edits' || mode === 'plan' || mode === 'bypass') return mode
   if (mode === 'agent') return 'auto'
   return fallback
+}
+
+export interface RewindPreview {
+  messageIndex: number
+  removedMessages: number
+  removedUserTurns: number
+  revertibleFiles: string[]
+  hadShellCommands: boolean
+  draftText: string
 }
 
 export interface RewindResult {
@@ -1143,6 +1189,34 @@ export interface ActivePluginThemePayload {
   effects?: PluginThemeEffects
 }
 
+export type PluginFeatureId = 'usage-telemetry'
+
+export const PLUGIN_FEATURE_USAGE_TELEMETRY: PluginFeatureId = 'usage-telemetry'
+
+export function normalizePluginFeatures(raw: unknown): PluginFeatureId[] {
+  if (!Array.isArray(raw)) return []
+  const out: PluginFeatureId[] = []
+  for (const item of raw) {
+    if (item === 'usage-telemetry' && !out.includes(item)) {
+      out.push(item)
+    }
+  }
+  return out
+}
+
+export function hasEnabledPluginFeature(
+  plugins: ReadonlyArray<Pick<InstalledPlugin, 'id' | 'enabled' | 'features'>> | undefined,
+  feature: PluginFeatureId,
+): boolean {
+  if (!plugins || plugins.length === 0) return false
+  return plugins.some(
+    (p) =>
+      p.enabled &&
+      (Boolean(p.features?.includes(feature)) ||
+        (feature === 'usage-telemetry' && p.id.toLowerCase() === 'usage-telemetry')),
+  )
+}
+
 export interface PluginCandidate {
   key: string
   id: string
@@ -1165,6 +1239,7 @@ export interface PluginCandidate {
   hasTheme?: boolean
   hasBootAnimation?: boolean
   themeName?: string
+  features?: PluginFeatureId[]
   warnings: string[]
   alreadyImported: boolean
   importedPluginId?: string
@@ -1194,6 +1269,7 @@ export interface InstalledPlugin {
   hasTheme?: boolean
   hasBootAnimation?: boolean
   themeName?: string
+  features?: PluginFeatureId[]
   warnings?: string[]
 }
 
@@ -1232,6 +1308,7 @@ export interface UsageSummary {
   cacheReadTokens: number
   cacheWriteTokens: number
   outputTokens: number
+  estimatedCostUsd?: number
   byProvider: Array<{
     providerId: string
     conversations: number
@@ -1330,6 +1407,8 @@ export interface AppSettings {
   copyEnvOnWorktree?: boolean
   /** Maximum tool-call rounds per assistant turn (1-10000, or 0 for unlimited; default 40). */
   maxAgentRounds?: number
+  /** Optional soft cost budget cap per conversation in USD (0 or undefined = unlimited). */
+  sessionBudgetUsd?: number
   /** Automatically extract durable preferences/facts into MemoryStore after substantive turns. */
   autoExtractMemory?: boolean
   /** Execute lifecycle hooks (PreToolUse / PostToolUse / Stop) declared by enabled plugins or workspace. */
@@ -1338,6 +1417,8 @@ export interface AppSettings {
   trustedWorkspaces?: string[]
   /** Prevent OS sleep while agent runs, fleet workers, or automations are active (default true). */
   keepAwakeWhileRunning?: boolean
+  /** Emit OS desktop notifications when an interactive turn finishes or blocks on approval while unfocused. */
+  notifyOnTurnComplete?: boolean
   /** Custom context window limit in tokens (0 or undefined = auto-detect from active model). */
   contextWindowTokens?: number
   /** Active CLI color theme identifier. */
@@ -1349,6 +1430,16 @@ export const MIN_MAX_AGENT_ROUNDS = 1
 export const MAX_CUSTOM_AGENT_ROUNDS = 10_000
 /** Preset choices for max tool rounds per turn; `0` means unlimited. */
 export const MAX_AGENT_ROUNDS_PRESETS = [25, 40, 60, 100, 200, 0] as const
+
+/** Preset choices for optional per-conversation cost budget guardrail in USD (`0` = unlimited). */
+export const SESSION_BUDGET_PRESETS = [0, 0.5, 1, 2, 5, 10, 25] as const
+
+export function normalizeSessionBudgetUsd(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === '' || raw === 0) return 0
+  const n = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return Math.min(1000, Math.round(n * 100) / 100)
+}
 
 /** Normalizes maxAgentRounds: `0` (or `'unlimited'` / `Infinity`) means unlimited; otherwise integer clamped to 1..10000. */
 export function normalizeMaxAgentRounds(raw: unknown, fallback = DEFAULT_MAX_AGENT_ROUNDS): number {
@@ -1728,6 +1819,19 @@ export interface DesktopWindowInfo {
   foreground: boolean
 }
 
+export interface DesktopElementInfo {
+  ref: string
+  role: string
+  name: string
+  x: number
+  y: number
+  width: number
+  height: number
+  centerX: number
+  centerY: number
+  windowTitle?: string
+}
+
 export interface DesktopSnapshot {
   displayIndex: number
   displays: DesktopDisplayInfo[]
@@ -1737,10 +1841,12 @@ export interface DesktopSnapshot {
     x: number
     y: number
     inDisplay: boolean
-    action?: DesktopMouseAction | 'type' | 'key' | 'hotkey' | 'idle'
+    action?: DesktopMouseAction | 'type' | 'key' | 'hotkey' | 'capture' | 'window' | 'idle'
     virtual?: boolean
   }
   windows: DesktopWindowInfo[]
+  /** Interactive UI Automation controls detected in the active window (`d1`, `d2`, ...). */
+  elements?: DesktopElementInfo[]
   screenshotDataUrl?: string
   error?: string
 }
@@ -1760,6 +1866,8 @@ export interface DesktopMouseInput {
   action: DesktopMouseAction
   x: number
   y: number
+  /** Optional interactive element ref from `desktop_screenshot` (e.g. `d1`), resolved to exact screen coordinates. */
+  ref?: string
   endX?: number
   endY?: number
   deltaX?: number

@@ -12,6 +12,7 @@ import type {
   WorkScene,
 } from '../shared/types.ts'
 import { derivePlanFromMessages } from '../shared/plan.ts'
+import { estimateTokenCostUsd } from '../shared/usage.ts'
 import { BlobStore } from './blobs.ts'
 import { newId, readJson, removeFile, writeJson } from './store.ts'
 
@@ -52,18 +53,23 @@ export function computeConversationUsage(conversation: Conversation): Conversati
   let cacheReadTokens = 0
   let cacheWriteTokens = 0
   let outputTokens = 0
+  let estimatedCostUsd = 0
   let untaggedSceneMessages = 0
   const workScene = emptySceneTotals()
   const codeScene = emptySceneTotals()
 
+  let lastScene: WorkScene = 'code'
+  let lastModel = conversation.model
   for (const m of conversation.messages) {
     if (m.role === 'user' && !m.isSummary) {
       userMessages += 1
     } else if (m.role === 'assistant') {
       assistantMessages += 1
+      if (m.model) lastModel = m.model
       const hasSceneTag = m.workScene === 'work' || m.workScene === 'code'
       if (!hasSceneTag) untaggedSceneMessages += 1
-      const sceneBucket = m.workScene === 'work' ? workScene : codeScene
+      lastScene = m.workScene === 'work' ? 'work' : 'code'
+      const sceneBucket = lastScene === 'work' ? workScene : codeScene
       sceneBucket.messages += 1
       const u = m.usage
       if (u) {
@@ -75,12 +81,30 @@ export function computeConversationUsage(conversation: Conversation): Conversati
         outputTokens += out
         cacheReadTokens += cacheRead
         cacheWriteTokens += cacheWrite
+        estimatedCostUsd += estimateTokenCostUsd(u, m.model ?? lastModel) ?? 0
         sceneBucket.inputTokens += inp
         sceneBucket.outputTokens += out
         sceneBucket.cacheReadTokens += cacheRead
         sceneBucket.cacheWriteTokens += cacheWrite
         sceneBucket.totalTokens += inp + out
       }
+    } else if (m.role === 'tool' && m.subagentUsage) {
+      const u = m.subagentUsage
+      const inp = u.inputTokens || 0
+      const out = u.outputTokens || 0
+      const cacheRead = u.cacheReadTokens || 0
+      const cacheWrite = u.cacheWriteTokens || 0
+      const sceneBucket = lastScene === 'work' ? workScene : codeScene
+      inputTokens += inp
+      outputTokens += out
+      cacheReadTokens += cacheRead
+      cacheWriteTokens += cacheWrite
+      estimatedCostUsd += estimateTokenCostUsd(u, lastModel) ?? 0
+      sceneBucket.inputTokens += inp
+      sceneBucket.outputTokens += out
+      sceneBucket.cacheReadTokens += cacheRead
+      sceneBucket.cacheWriteTokens += cacheWrite
+      sceneBucket.totalTokens += inp + out
     }
   }
 
@@ -91,6 +115,7 @@ export function computeConversationUsage(conversation: Conversation): Conversati
     cacheReadTokens,
     cacheWriteTokens,
     outputTokens,
+    ...(estimatedCostUsd > 0 ? { estimatedCostUsd } : {}),
     untaggedSceneMessages,
     workScene,
     codeScene,
@@ -484,6 +509,7 @@ export class ChatStore {
     }
 
     let conversations = 0
+    let estimatedCostUsd = 0
     for (const entry of this.index) {
       if (missingFiles.has(entry.id) || !entry.usageTotals) continue
       const t = entry.usageTotals
@@ -501,6 +527,7 @@ export class ChatStore {
       cacheReadTokens += t.cacheReadTokens
       cacheWriteTokens += t.cacheWriteTokens
       outputTokens += t.outputTokens
+      estimatedCostUsd += t.estimatedCostUsd ?? 0
       row.inputTokens += t.inputTokens
       row.outputTokens += t.outputTokens
       untaggedSceneMessages += t.untaggedSceneMessages
@@ -520,6 +547,7 @@ export class ChatStore {
       cacheReadTokens,
       cacheWriteTokens,
       outputTokens,
+      ...(estimatedCostUsd > 0 ? { estimatedCostUsd } : {}),
       byProvider,
       byScene: {
         work: workSceneStats,

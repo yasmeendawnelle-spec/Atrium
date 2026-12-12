@@ -1,7 +1,11 @@
 import { useMemo, useRef, useState } from 'react'
 import { ChevronRight, Minimize2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { CONTEXT_WINDOW_PRESETS, normalizeContextWindowTokens } from '@shared/types.ts'
+import {
+  CONTEXT_WINDOW_PRESETS,
+  hasEnabledPluginFeature,
+  normalizeContextWindowTokens,
+} from '@shared/types.ts'
 import { call, errorMessage } from '../lib/api.ts'
 import { formatCompactTokens, type ContextBreakdown } from '../lib/contextUsage.ts'
 import { useAnchoredPopover, useDismissPopover } from '../lib/popover.ts'
@@ -25,6 +29,7 @@ export function ContextWindowPicker({
   const skills = useStore((s) => s.skills)
   const memories = useStore((s) => s.memories)
   const memoryEnabled = useStore((s) => s.settings?.memoryEnabled !== false)
+  const showUsageTelemetry = useStore((s) => hasEnabledPluginFeature(s.plugins, 'usage-telemetry'))
   const workspace = useStore((s) => s.settings?.workspace)
   const contextWindowTokens = useStore((s) => normalizeContextWindowTokens(s.settings?.contextWindowTokens))
   const [savingLimit, setSavingLimit] = useState(false)
@@ -221,7 +226,7 @@ export function ContextWindowPicker({
                   )
                 })
               )}
-              {context.cacheReadTokens > 0 && (
+              {showUsageTelemetry && context.cacheReadTokens > 0 && (
                 <div className="context-breakdown-row meta">
                   <span className="context-dot meta" aria-hidden="true" />
                   <span className="context-row-label">{t('chat.ctxCacheRead')}</span>

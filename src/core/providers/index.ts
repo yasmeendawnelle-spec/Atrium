@@ -21,7 +21,8 @@ export function endpointFor(draft: { protocol: Protocol; baseUrl: string; preset
 }
 
 const RETRY_STATUS = new Set([429, 502, 503, 504])
-const RETRY_DELAYS_MS = [350, 900]
+const RETRY_DELAYS_MS = [350, 900, 2200]
+const RATE_LIMIT_DELAYS_MS = [1500, 4000, 9000]
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
@@ -91,9 +92,29 @@ export async function chat(
       if ((err as { name?: string }).name === 'AbortError' || req.signal?.aborted) throw err
       const retryableStatus = err instanceof ProviderError && err.status !== undefined && RETRY_STATUS.has(err.status)
       const transientNet = !(err instanceof ProviderError)
-      if (!streamed && attempt < RETRY_DELAYS_MS.length && (retryableStatus || transientNet)) {
-        const jitter = Math.floor(Math.random() * 120)
-        await sleepAbortable(RETRY_DELAYS_MS[attempt]! + jitter, req.signal)
+      const isRateLimit = err instanceof ProviderError && err.status === 429
+      const delays = isRateLimit ? RATE_LIMIT_DELAYS_MS : RETRY_DELAYS_MS
+      if (!streamed && attempt < delays.length && (retryableStatus || transientNet)) {
+        const jitter = Math.floor(Math.random() * 150)
+        const baseDelay =
+          err instanceof ProviderError && err.retryAfterMs !== undefined
+            ? err.retryAfterMs
+            : delays[attempt]!
+        const delayMs = baseDelay + jitter
+        const status = err instanceof ProviderError ? err.status : undefined
+        const reason = isRateLimit
+          ? 'Rate limited by provider (HTTP 429)'
+          : status
+            ? `Transient provider error (HTTP ${status})`
+            : 'Transient network error'
+        handlers.onRetryWait?.({
+          attempt: attempt + 1,
+          maxAttempts: delays.length,
+          delayMs,
+          ...(status !== undefined ? { status } : {}),
+          reason,
+        })
+        await sleepAbortable(delayMs, req.signal)
         continue
       }
       if (err instanceof ProviderError) throw err

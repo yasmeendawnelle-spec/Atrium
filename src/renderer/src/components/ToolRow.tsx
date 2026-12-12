@@ -404,6 +404,7 @@ export function ToolRow({
       )}
       <div className={`tool-expand${open ? ' open' : ''}`} aria-hidden={!open}>
         <div className="tool-expand-inner">
+          {open && (
           <div className="tool-body">
             {isHandoffTool && (handoffPlanText || reviewReason || reviewReport) ? (
               <div className="tool-handoff-content">
@@ -504,6 +505,7 @@ export function ToolRow({
               </div>
             )}
           </div>
+          )}
         </div>
       </div>
     </div>

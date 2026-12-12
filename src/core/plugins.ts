@@ -5,21 +5,24 @@
 import { access, cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import type {
-  ActivePluginThemePayload,
-  InstalledPlugin,
-  InstallOption,
-  MarketBundleFile,
-  MarketLocalPackPreview,
-  McpServerConfig,
-  PluginBootConfig,
-  PluginBootPalette,
-  PluginCandidate,
-  PluginDetail,
-  PluginImportResult,
-  PluginMcpProposal,
-  PluginOrigin,
-  PluginThemeManifest,
+import {
+  hasEnabledPluginFeature,
+  normalizePluginFeatures,
+  type ActivePluginThemePayload,
+  type InstalledPlugin,
+  type InstallOption,
+  type MarketBundleFile,
+  type MarketLocalPackPreview,
+  type McpServerConfig,
+  type PluginBootConfig,
+  type PluginBootPalette,
+  type PluginCandidate,
+  type PluginDetail,
+  type PluginFeatureId,
+  type PluginImportResult,
+  type PluginMcpProposal,
+  type PluginOrigin,
+  type PluginThemeManifest,
 } from '../shared/types.ts'
 import { configsFromMarkdown, parseConfigText } from './mcp/parse.ts'
 import { normalizeHooksConfig, type PluginHookSource } from './hooks.ts'
@@ -198,6 +201,7 @@ interface ManifestShape {
   hooks?: unknown
   apps?: unknown
   theme?: PluginThemeManifest
+  features?: unknown
   interface?: {
     displayName?: string
     shortDescription?: string
@@ -224,6 +228,7 @@ interface InspectedPlugin {
   hasTheme: boolean
   hasBootAnimation: boolean
   themeName?: string
+  features: PluginFeatureId[]
   warnings: string[]
   recommended: boolean
   isBareSingleSkill: boolean
@@ -489,6 +494,7 @@ export async function inspectPluginDirectory(dir: string, fallbackName?: string)
       hasAppConnector: false,
       hasTheme: false,
       hasBootAnimation: false,
+      features: [],
       warnings: [],
       recommended: true,
       isBareSingleSkill: true,
@@ -569,6 +575,7 @@ export async function inspectPluginDirectory(dir: string, fallbackName?: string)
   const hasThemeCss = Boolean(resolvedThemeCss)
   const hasBootAnimation = Boolean(resolvedThemeBoot)
   const hasTheme = Boolean(hasThemeCss || hasBootAnimation)
+  const features = normalizePluginFeatures(manifest?.features)
 
   // Not a recognizable plugin bundle if it has neither manifest nor components
   if (
@@ -577,7 +584,8 @@ export async function inspectPluginDirectory(dir: string, fallbackName?: string)
     commandNames.length === 0 &&
     ruleFiles.length === 0 &&
     rawOptions.length === 0 &&
-    !hasTheme
+    !hasTheme &&
+    features.length === 0
   ) {
     return null
   }
@@ -620,7 +628,12 @@ export async function inspectPluginDirectory(dir: string, fallbackName?: string)
 
   const hasUsableMcp = mcpProposals.some((m) => !m.unsupportedRuntime)
   const recommended =
-    skillNames.length > 0 || commandNames.length > 0 || ruleFiles.length > 0 || hasUsableMcp || hasTheme
+    skillNames.length > 0 ||
+    commandNames.length > 0 ||
+    ruleFiles.length > 0 ||
+    hasUsableMcp ||
+    hasTheme ||
+    features.length > 0
 
   return {
     id,
@@ -640,6 +653,7 @@ export async function inspectPluginDirectory(dir: string, fallbackName?: string)
     hasTheme,
     hasBootAnimation,
     ...(themeName ? { themeName } : {}),
+    features,
     warnings,
     recommended,
     isBareSingleSkill: false,
@@ -710,6 +724,10 @@ export class PluginManager {
 
   list(): InstalledPlugin[] {
     return this.plugins.map((p) => ({ ...p }))
+  }
+
+  hasFeature(feature: PluginFeatureId): boolean {
+    return hasEnabledPluginFeature(this.plugins, feature)
   }
 
   async get(id: string): Promise<PluginDetail | null> {
@@ -1060,6 +1078,7 @@ export class PluginManager {
         ...(inspected.hasTheme ? { hasTheme: true } : {}),
         ...(inspected.hasBootAnimation ? { hasBootAnimation: true } : {}),
         ...(inspected.themeName ? { themeName: inspected.themeName } : {}),
+        ...(inspected.features.length > 0 ? { features: inspected.features } : {}),
         warnings: inspected.warnings,
         alreadyImported: Boolean(existing),
         ...(existing ? { importedPluginId: existing.id } : {}),
@@ -1321,6 +1340,7 @@ export class PluginManager {
       hasScripts,
       ...(inspected.hasTheme ? { hasTheme: true } : {}),
       ...(inspected.hasBootAnimation ? { hasBootAnimation: true } : {}),
+      ...(inspected.features.length > 0 ? { features: inspected.features } : {}),
       fileCount: files.length,
       totalBytes,
       warnings: inspected.warnings,
@@ -1592,6 +1612,7 @@ export class PluginManager {
       ...(inspected.hasTheme ? { hasTheme: true } : {}),
       ...(inspected.hasBootAnimation ? { hasBootAnimation: true } : {}),
       ...(inspected.themeName ? { themeName: inspected.themeName } : {}),
+      ...(inspected.features.length > 0 ? { features: inspected.features } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
     }
 

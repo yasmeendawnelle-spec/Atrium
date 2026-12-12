@@ -25,6 +25,7 @@ import {
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import {
+  hasEnabledPluginFeature,
   normalizeAgentMode,
   type AgentMode,
   type CodeReviewResult,
@@ -35,6 +36,7 @@ import {
   type ImageAttachment,
   type QueuedMessage,
   type ReviewScope,
+  type RewindPreview,
   type WorkspaceChanges,
   type WorkspaceFilePreview,
   type WorkspaceTrustStatus,
@@ -74,6 +76,7 @@ import {
   getState,
   liveFor,
   navigate,
+  openAccountModal,
   openSessionImportModal,
   openSettings,
   refreshSkills,
@@ -261,6 +264,7 @@ function ModelPicker({ direction = 'up' }: { direction?: 'up' | 'down' }) {
                   onChange={(e) => setModelQuery(e.target.value)}
                   placeholder={t('chat.searchModels')}
                   aria-label={t('chat.searchModels')}
+                  autoFocus
                 />
               </div>
             )}
@@ -470,6 +474,7 @@ export function ChatView() {
   const conversation = useStore((s) => (chatId ? s.conversations[chatId] : undefined))
   const live = useStore((s) => liveFor(s, chatId))
   const sideChat = useStore((s) => (chatId ? s.sideChats[chatId] : undefined))
+  const showUsageTelemetry = useStore((s) => hasEnabledPluginFeature(s.plugins, 'usage-telemetry'))
   const queued = useStore((s) => (chatId ? s.queued[chatId] ?? EMPTY_QUEUE : EMPTY_QUEUE))
   const draft = useStore((s) => s.drafts[draftKey(chatId)] ?? EMPTY_DRAFT)
   const providers = useStore((s) => s.providers)
@@ -544,6 +549,7 @@ export function ChatView() {
   const [searchCursor, setSearchCursor] = useState(0)
   const [rewindTarget, setRewindTarget] = useState<number | null>(null)
   const [rewindRevertFiles, setRewindRevertFiles] = useState(true)
+  const [rewindPreview, setRewindPreview] = useState<RewindPreview | null>(null)
   const [compacting, setCompacting] = useState(false)
   const [showScrollBottom, setShowScrollBottom] = useState(false)
   const [streamingArtifacts, setStreamingArtifacts] = useState<ParsedArtifact[]>([])
@@ -915,6 +921,7 @@ export function ChatView() {
   const confirmRewind = async () => {
     const idx = rewindTarget
     setRewindTarget(null)
+    setRewindPreview(null)
     if (!chatId || idx === null) return
     const ok = await rewindChatTurn(chatId, idx, rewindRevertFiles)
     if (ok) {
@@ -970,7 +977,8 @@ export function ChatView() {
   const stickToBottomRef = useRef(true)
   const lastScrollTopRef = useRef(0)
   const showScrollBottomRef = useRef(false)
-  const programmaticScrollRef = useRef(false)
+  const programmaticTargetRef = useRef<number | null>(null)
+  const userDraggingScrollRef = useRef(false)
   const scrollRafRef = useRef(0)
   const prevChatIdRef = useRef<string | null>(null)
   const prevMsgLenRef = useRef(0)
@@ -995,22 +1003,19 @@ export function ChatView() {
   useEffect(() => {
     let rafId = 0
     const scrollNow = () => {
-      if (!stickToBottomRef.current) return
+      if (!stickToBottomRef.current || userDraggingScrollRef.current) return
       const el = scroller.current
       if (!el) return
-      programmaticScrollRef.current = true
       el.scrollTop = el.scrollHeight
+      programmaticTargetRef.current = el.scrollTop
       lastScrollTopRef.current = el.scrollTop
-      requestAnimationFrame(() => {
-        programmaticScrollRef.current = false
-      })
       if (showScrollBottomRef.current) {
         showScrollBottomRef.current = false
         setShowScrollBottom(false)
       }
     }
     const scheduleScroll = () => {
-      if (!stickToBottomRef.current || rafId) return
+      if (!stickToBottomRef.current || userDraggingScrollRef.current || rafId) return
       rafId = requestAnimationFrame(() => {
         rafId = 0
         scrollNow()
@@ -1022,10 +1027,15 @@ export function ChatView() {
       if (rafId) cancelAnimationFrame(rafId)
       unsub?.()
     }
-  }, [chatId, conversation?.messages.length, live.approvals.length])
+  }, [chatId, conversation?.messages.length, live.approvals.length, live.error, live.retryWait?.attempt])
 
   useEffect(() => {
+    const onPointerUp = () => {
+      userDraggingScrollRef.current = false
+    }
+    window.addEventListener('pointerup', onPointerUp)
     return () => {
+      window.removeEventListener('pointerup', onPointerUp)
       if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current)
     }
   }, [])
@@ -1038,7 +1048,9 @@ export function ChatView() {
       if (!el) return
       const top = el.scrollTop
       const dist = el.scrollHeight - top - el.clientHeight
-      if (!programmaticScrollRef.current) {
+      const isProgrammatic =
+        programmaticTargetRef.current !== null && Math.abs(top - programmaticTargetRef.current) <= 4
+      if (!isProgrammatic) {
         if (top < lastScrollTopRef.current - 2) {
           stickToBottomRef.current = false
         } else if (dist <= 48) {
@@ -1046,7 +1058,7 @@ export function ChatView() {
         }
       }
       lastScrollTopRef.current = top
-      programmaticScrollRef.current = false
+      programmaticTargetRef.current = null
       const nextShow = dist > 200
       if (nextShow !== showScrollBottomRef.current) {
         showScrollBottomRef.current = nextShow
@@ -1063,7 +1075,7 @@ export function ChatView() {
     }
     const el = scroller.current
     if (!el) return
-    programmaticScrollRef.current = true
+    programmaticTargetRef.current = Math.max(0, el.scrollHeight - el.clientHeight)
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
   }
 
@@ -1097,10 +1109,22 @@ export function ChatView() {
   const searchMatches = useMemo(() => {
     const q = chatSearch.trim().toLowerCase()
     if (!q || !conversation) return []
+    const toolByCallId = new Map<string, string>()
+    for (const m of conversation.messages) {
+      if (m.role === 'tool') toolByCallId.set(m.toolCallId, m.output)
+    }
     const hits: number[] = []
     conversation.messages.forEach((m, i) => {
-      if ((m.role === 'user' && !m.isSummary) || m.role === 'assistant') {
+      if (m.role === 'user' && !m.isSummary) {
         if (m.text.toLowerCase().includes(q)) hits.push(i)
+      } else if (m.role === 'assistant') {
+        if (
+          m.text.toLowerCase().includes(q) ||
+          (m.reasoning ?? '').toLowerCase().includes(q) ||
+          m.toolCalls.some((tc) => tc.name.toLowerCase().includes(q) || (toolByCallId.get(tc.id) ?? '').toLowerCase().includes(q))
+        ) {
+          hits.push(i)
+        }
       }
     })
     return hits
@@ -1119,6 +1143,10 @@ export function ChatView() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && conversation && conversation.messages.length > 0) {
+        const s = getState()
+        if (s.settingsOpen || s.paletteOpen || s.shortcutsOpen) return
+        const target = e.target as HTMLElement | null
+        if (target?.closest('[role="dialog"], .studio-drawer')) return
         e.preventDefault()
         setSearchOpen(true)
         requestAnimationFrame(() => searchInputRef.current?.focus())
@@ -1559,7 +1587,7 @@ export function ChatView() {
             }}
           >
             <Plus size={14} />
-            <span>{draft.files.includes(preview.path) ? t('common.copied') : t('chat.attachFile')}</span>
+            <span>{draft.files.includes(preview.path) ? t('common.done') : t('chat.attachFile')}</span>
           </button>
         </div>
       </div>
@@ -1632,9 +1660,45 @@ export function ChatView() {
   )
 
   const rewindModal = rewindTarget !== null && (
-    <Dialog title={t('chat.rewindTitle')} onClose={() => setRewindTarget(null)}>
+    <Dialog
+      title={t('chat.rewindTitle')}
+      onClose={() => {
+        setRewindTarget(null)
+        setRewindPreview(null)
+      }}
+    >
       <p className="confirm-msg">{t('chat.rewindConfirm')}</p>
-      {workspace && (
+      {rewindPreview && (
+        <div className="rewind-preview-box">
+          <div className="rewind-preview-summary">
+            {ft('rewind.previewTurns', {
+              turns: Math.max(1, rewindPreview.removedUserTurns),
+              messages: rewindPreview.removedMessages,
+            })}
+          </div>
+          {rewindPreview.revertibleFiles.length > 0 ? (
+            <div className="rewind-preview-files">
+              <div className="rewind-preview-files-head">
+                {ft('rewind.previewFiles', { count: rewindPreview.revertibleFiles.length })}
+              </div>
+              <ul>
+                {rewindPreview.revertibleFiles.slice(0, 12).map((f) => (
+                  <li key={f} className="mono">{f}</li>
+                ))}
+                {rewindPreview.revertibleFiles.length > 12 && (
+                  <li className="muted">+{rewindPreview.revertibleFiles.length - 12} more…</li>
+                )}
+              </ul>
+            </div>
+          ) : (
+            <div className="rewind-preview-empty">{ft('rewind.previewNoFiles')}</div>
+          )}
+          {rewindPreview.hadShellCommands && (
+            <div className="rewind-preview-warn">{ft('rewind.shellWarn')}</div>
+          )}
+        </div>
+      )}
+      {workspace && (!rewindPreview || rewindPreview.revertibleFiles.length > 0) && (
         <label className="rewind-check">
           <input
             type="checkbox"
@@ -1645,7 +1709,14 @@ export function ChatView() {
         </label>
       )}
       <div className="dialog-actions">
-        <button type="button" className="btn" onClick={() => setRewindTarget(null)}>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => {
+            setRewindTarget(null)
+            setRewindPreview(null)
+          }}
+        >
           {t('common.cancel')}
         </button>
         <button type="button" className="btn btn-primary" onClick={() => void confirmRewind()}>
@@ -1707,6 +1778,20 @@ export function ChatView() {
   const handleListRewind = useCallback((idx: number) => {
     setRewindRevertFiles(true)
     setRewindTarget(idx)
+    setRewindPreview(null)
+    const cid = listActionsRef.current.chatId
+    if (cid) {
+      void call('chats.previewRewind', cid, idx)
+        .then((p) => setRewindPreview(p))
+        .catch(() => undefined)
+    }
+  }, [])
+  const handleCompactAndRetry = useCallback(() => {
+    const cid = listActionsRef.current.chatId
+    if (!cid) return
+    void compactChat(cid)
+      .then(() => regenerateChat(cid))
+      .catch((err) => toast(errorMessage(err), 'error'))
   }, [])
 
   const trustBanner =
@@ -1761,7 +1846,7 @@ export function ChatView() {
             </span>
           </div>
           <div className="side-chat-meta">
-            {(sideChat.usage?.cacheReadTokens ?? 0) > 0 && (
+            {showUsageTelemetry && (sideChat.usage?.cacheReadTokens ?? 0) > 0 && (
               <span className="side-chat-cache-pill">
                 {ft('btw.cacheHit', {
                   tokens: `${Math.max(1, Math.round((sideChat.usage?.cacheReadTokens ?? 0) / 1000))}k`,
@@ -2070,8 +2155,20 @@ export function ChatView() {
             className="chat-scroll"
             ref={scroller}
             onScroll={onScroll}
+            onPointerDown={(e) => {
+              const el = scroller.current
+              if (el && e.clientX >= el.getBoundingClientRect().right - 18) {
+                userDraggingScrollRef.current = true
+                stickToBottomRef.current = false
+              }
+            }}
             onWheel={(e) => {
               if (e.deltaY < 0) stickToBottomRef.current = false
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'PageUp' || e.key === 'ArrowUp' || e.key === 'Home') {
+                stickToBottomRef.current = false
+              }
             }}
           >
             <MessageList
@@ -2090,9 +2187,12 @@ export function ChatView() {
               onApprovePlan={!live.busy ? handleListApprovePlan : undefined}
               onFork={chatId ? handleListFork : undefined}
               onRewind={chatId && !live.busy ? handleListRewind : undefined}
+              onOpenModelSettings={() => openSettings('models')}
+              onOpenAccount={() => openAccountModal()}
+              onCompactAndRetry={chatId && !live.busy ? handleCompactAndRetry : undefined}
             />
-            {live.approvals.map((a) => (
-              <ApprovalCard key={a.approvalId} request={a} />
+            {live.approvals.map((a, idx) => (
+              <ApprovalCard key={a.approvalId} request={a} enableHotkeys={idx === 0} />
             ))}
             {(live.busy || compacting) && live.approvals.length === 0 && (
               <ThinkingBar

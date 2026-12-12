@@ -5,7 +5,9 @@ import {
   DEFAULT_MAX_AGENT_ROUNDS,
   normalizeAgentMode,
   normalizeMaxAgentRounds,
+  normalizeSessionBudgetUsd,
   resolveEffectiveContextLimit,
+  type AgentErrorKind,
   type AgentEvent,
   type AgentMode,
   type AppSettings,
@@ -23,9 +25,11 @@ import {
   type QueuedMessage,
   type ReasoningEffort,
   type SideQueryResult,
+  type TokenUsage,
   type ToolCall,
   type WorkScene,
 } from '../shared/types.ts'
+import { aggregateUsageRange, estimateConversationCostUsd, formatCostUsd } from '../shared/usage.ts'
 import {
   displayProviderName,
   executorEffortFor,
@@ -61,10 +65,12 @@ import {
   type ToolDef,
 } from './providers/types.ts'
 import { CheckpointStore, snapshotExistingFile } from './tools/changes.ts'
+import { DoomLoopGuard } from './tools/doomLoop.ts'
 import { FILE_TOOLS, loadProjectInstructions, prepareEdit, prepareWriteDiff, runReadTool, writeApproved } from './tools/files.ts'
 import { applyPreparedPatch, preparePatch } from './tools/patch.ts'
 import { executePtcScript, RUN_TOOL_SCRIPT_TOOL } from './tools/ptc.ts'
 import { SHELL_TOOL, runCommand } from './tools/shell.ts'
+import { DEFAULT_OUTPUT_LIMIT, toolSpillDir, truncateOrSpillOutput } from './tools/spill.ts'
 import { LOAD_SKILL_TOOL, type SkillsManager } from './tools/skills.ts'
 import {
   CustomAgentsManager,
@@ -86,7 +92,13 @@ import { BG_TOOLS, runReadBackground, runStartBackground, runStopBackground } fr
 import { MEMORY_TOOLS, runMemoryTool } from './tools/memory_tools.ts'
 import { KNOWLEDGE_TOOLS, runKnowledgeTool } from './tools/knowledge_tools.ts'
 import { BROWSER_TOOLS, runBrowserTool, type BrowserHostBridge } from './tools/browser_tools.ts'
-import { COMPUTER_TOOLS, describeComputerAction, runComputerTool, type ComputerHostBridge } from './tools/computer_tools.ts'
+import {
+  COMPUTER_TOOLS,
+  describeComputerAction,
+  detectPhysicalMouseShellHijack,
+  runComputerTool,
+  type ComputerHostBridge,
+} from './tools/computer_tools.ts'
 import type { KnowledgeBaseManager } from './knowledge.ts'
 import type { McpManager } from './mcp/manager.ts'
 import type { MemoryStore } from './memory.ts'
@@ -283,8 +295,35 @@ export function isContextOverflowError(err: unknown): boolean {
   )
 }
 
+export function classifyAgentError(err: unknown): { status?: number; errorKind: AgentErrorKind } {
+  const status = err instanceof ProviderError ? err.status : undefined
+  const msg = err instanceof Error ? err.message : String(err)
+  if (isContextOverflowError(err)) return { ...(status !== undefined ? { status } : {}), errorKind: 'context_overflow' }
+  if (status === 401 || status === 403 || /\b(?:401|403|invalid[_ ]api[_ ]key|unauthorized|authentication)\b/i.test(msg)) {
+    return { ...(status !== undefined ? { status } : {}), errorKind: 'auth' }
+  }
+  if (status === 402 || /insufficient[_ ]?(?:quota|balance|credit)|quota.*exceeded|billing|余额不足/i.test(msg)) {
+    return { ...(status !== undefined ? { status } : {}), errorKind: 'quota' }
+  }
+  if (status === 429 || /rate[_ ]?limit|too many requests/i.test(msg)) {
+    return { ...(status !== undefined ? { status } : {}), errorKind: 'rate_limit' }
+  }
+  if (status === 404) return { status, errorKind: 'not_found' }
+  if (status !== undefined && status >= 500) return { status, errorKind: 'server' }
+  if (/ECONN|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|socket|network|fetch failed|timed out|premature close/i.test(msg)) {
+    return { ...(status !== undefined ? { status } : {}), errorKind: 'network' }
+  }
+  return { ...(status !== undefined ? { status } : {}), errorKind: 'unknown' }
+}
+
 export interface ApprovalAnswer {
   decision: ApprovalDecision
+  feedback?: string
+}
+
+function formatDeniedOutput(feedback?: string, fallback = 'The user denied this action.'): string {
+  const clean = feedback?.trim()
+  return clean ? `${fallback} User feedback: ${clean}` : fallback
 }
 
 interface PendingApproval {
@@ -407,6 +446,8 @@ export class AgentLoop {
   private running = new Map<string, AbortController>()
   private sideQueries = new Map<string, AbortController>()
   private queues = new Map<string, QueuedMessage[]>()
+  private midTurnSteers = new Map<string, QueuedMessage[]>()
+  private inToolExecution = new Set<string>()
   private steerPending = new Set<string>()
   private approvals: Map<string, PendingApproval>
   /** Session-scoped approvals, isolated per workspace folder. */
@@ -662,9 +703,18 @@ export class AgentLoop {
 
   stop(conversationId: string): void {
     this.running.get(conversationId)?.abort()
-    // Clear queued follow-ups on explicit Stop (preserve queue during steerQueued interruption).
-    if (!this.steerPending.has(conversationId) && this.queues.delete(conversationId)) {
-      this.deps.emit({ type: 'queue_sync', conversationId, items: [] })
+    // Clear queued follow-ups on explicit Stop and return them so the UI can restore draft text.
+    if (!this.steerPending.has(conversationId)) {
+      const q = this.queues.get(conversationId) ?? []
+      const s = this.midTurnSteers.get(conversationId) ?? []
+      const restored = [...s, ...q]
+      const hadAny = this.queues.delete(conversationId) || this.midTurnSteers.delete(conversationId)
+      if (hadAny) {
+        if (restored.length > 0) {
+          this.deps.emit({ type: 'queue_restored', conversationId, items: restored })
+        }
+        this.deps.emit({ type: 'queue_sync', conversationId, items: [] })
+      }
     }
     if (this.running.size <= 1) {
       void this.deps.computer?.abort?.().catch(() => undefined)
@@ -674,8 +724,17 @@ export class AgentLoop {
   stopAll(): void {
     for (const [conversationId, controller] of this.running.entries()) {
       controller.abort()
-      if (!this.steerPending.has(conversationId) && this.queues.delete(conversationId)) {
-        this.deps.emit({ type: 'queue_sync', conversationId, items: [] })
+      if (!this.steerPending.has(conversationId)) {
+        const q = this.queues.get(conversationId) ?? []
+        const s = this.midTurnSteers.get(conversationId) ?? []
+        const restored = [...s, ...q]
+        const hadAny = this.queues.delete(conversationId) || this.midTurnSteers.delete(conversationId)
+        if (hadAny) {
+          if (restored.length > 0) {
+            this.deps.emit({ type: 'queue_restored', conversationId, items: restored })
+          }
+          this.deps.emit({ type: 'queue_sync', conversationId, items: [] })
+        }
       }
     }
     void this.deps.computer?.abort?.().catch(() => undefined)
@@ -688,6 +747,7 @@ export class AgentLoop {
 
   clearQueue(conversationId: string): void {
     this.steerPending.delete(conversationId)
+    this.midTurnSteers.delete(conversationId)
     if (this.queues.delete(conversationId)) {
       this.deps.emit({ type: 'queue_sync', conversationId, items: [] })
     }
@@ -735,6 +795,15 @@ export class AgentLoop {
     if (idx < 0) return
     const [picked] = cur.splice(idx, 1)
     if (!picked) return
+    // When tools are executing, inject non-destructively between tool steps so in-flight tools & plan stay intact.
+    if (this.inToolExecution.has(conversation.id)) {
+      if (cur.length === 0) this.queues.delete(conversation.id)
+      else this.queues.set(conversation.id, cur)
+      this.deps.emit({ type: 'queue_sync', conversationId: conversation.id, items: [...cur] })
+      const pendingSteers = [...(this.midTurnSteers.get(conversation.id) ?? []), picked]
+      this.midTurnSteers.set(conversation.id, pendingSteers)
+      return
+    }
     cur.unshift(picked)
     this.queues.set(conversation.id, cur)
     this.deps.emit({ type: 'queue_sync', conversationId: conversation.id, items: [...cur] })
@@ -744,6 +813,24 @@ export class AgentLoop {
     } else {
       this.drainNextQueued(conversation)
     }
+  }
+
+  private async flushMidTurnSteers(conversation: Conversation): Promise<boolean> {
+    const pending = this.midTurnSteers.get(conversation.id)
+    if (!pending || pending.length === 0) return false
+    this.midTurnSteers.delete(conversation.id)
+    for (const item of pending) {
+      const msg: Message = {
+        role: 'user',
+        text: item.text,
+        ...(item.images?.length ? { images: item.images } : {}),
+        ...(item.documents?.length ? { documents: item.documents } : {}),
+      }
+      conversation.messages.push(msg)
+      this.deps.emit({ type: 'message_saved', conversationId: conversation.id, message: msg })
+    }
+    await this.deps.save(conversation)
+    return true
   }
 
   private drainNextQueued(conversation: Conversation): void {
@@ -758,27 +845,32 @@ export class AgentLoop {
     })
   }
 
-  approve(approvalId: string, decision: ApprovalDecision): void {
+  approve(approvalId: string, decision: ApprovalDecision, feedback?: string): void {
     const pending = this.approvals.get(approvalId)
     if (!pending) return
     this.approvals.delete(approvalId)
-    pending.resolve({ decision })
+    const cleanFeedback = feedback?.trim()
+    pending.resolve({ decision, ...(cleanFeedback ? { feedback: cleanFeedback } : {}) })
   }
 
-  private async finalizeAbortedTurn(conversation: Conversation): Promise<void> {
-    const hadPlan = conversation.plan !== undefined
-    const hasPriorPlan =
-      hadPlan ||
-      conversation.planClearedMessageCount !== undefined ||
-      derivePlanFromMessages(conversation.messages) !== undefined
-    if (hadPlan) delete conversation.plan
-    if (hasPriorPlan) {
-      conversation.planClearedMessageCount = conversation.messages.length
-      conversation.planStopped = true
-    }
-    await this.deps.save(conversation).catch(() => undefined)
-    if (hadPlan) {
-      this.deps.emit({ type: 'plan_update', conversationId: conversation.id, plan: null })
+  private async finalizeAbortedTurn(conversation: Conversation, preservePlan = false): Promise<void> {
+    if (!preservePlan) {
+      const hadPlan = conversation.plan !== undefined
+      const hasPriorPlan =
+        hadPlan ||
+        conversation.planClearedMessageCount !== undefined ||
+        derivePlanFromMessages(conversation.messages) !== undefined
+      if (hadPlan) delete conversation.plan
+      if (hasPriorPlan) {
+        conversation.planClearedMessageCount = conversation.messages.length
+        conversation.planStopped = true
+      }
+      await this.deps.save(conversation).catch(() => undefined)
+      if (hadPlan) {
+        this.deps.emit({ type: 'plan_update', conversationId: conversation.id, plan: null })
+      }
+    } else {
+      await this.deps.save(conversation).catch(() => undefined)
     }
     this.deps.emit({ type: 'turn_end', conversationId: conversation.id, reason: 'aborted' })
   }
@@ -796,22 +888,30 @@ export class AgentLoop {
       reason = await this.turn(conversation, action, signal)
       if (reason === 'aborted' || signal.aborted) {
         reason = 'aborted'
-        await this.finalizeAbortedTurn(conversation)
+        await this.finalizeAbortedTurn(conversation, this.steerPending.has(conversation.id))
         return
       }
     } catch (err) {
       if (signal.aborted) {
         reason = 'aborted'
-        await this.finalizeAbortedTurn(conversation)
+        await this.finalizeAbortedTurn(conversation, this.steerPending.has(conversation.id))
         return
       }
       reason = 'error'
       await this.deps.save(conversation).catch(() => undefined)
       const message = err instanceof Error ? err.message : String(err)
-      this.deps.emit({ type: 'error', conversationId: conversation.id, message })
+      const classified = classifyAgentError(err)
+      this.deps.emit({
+        type: 'error',
+        conversationId: conversation.id,
+        message,
+        ...(classified.status !== undefined ? { status: classified.status } : {}),
+        errorKind: classified.errorKind,
+      })
       this.deps.emit({ type: 'turn_end', conversationId: conversation.id, reason: 'error' })
     } finally {
       this.running.delete(conversation.id)
+      this.inToolExecution.delete(conversation.id)
       if (this.running.size === 0) {
         void this.deps.computer?.setHud({ active: false }).catch(() => undefined)
       }
@@ -965,7 +1065,12 @@ export class AgentLoop {
 
     const toSummarize = conversation.messages.slice(0, splitAt)
     const kept = conversation.messages.slice(splitAt)
-    const transcript = formatForSummary(toSummarize)
+    const rawTranscript = formatForSummary(toSummarize)
+    const MAX_COMPACT_CHARS = 120_000
+    const transcript =
+      rawTranscript.length > MAX_COMPACT_CHARS
+        ? `${rawTranscript.slice(0, 40_000)}\n\n...[earlier middle omitted for compaction budget]...\n\n${rawTranscript.slice(-76_000)}`
+        : rawTranscript
 
     const wsForHook = conversation.workspace ?? this.deps.settings.get().workspace
     const compactHookSources = await this.activeHookSources(wsForHook, conversation)
@@ -1178,7 +1283,7 @@ export class AgentLoop {
       orchPhase?: OrchestratorPhase,
     ): string => {
       const s = this.deps.settings.get()
-      const cuEnabled = s.computerUseEnabled !== false && targetMode !== 'plan'
+      const cuEnabled = s.computerUseEnabled !== false && (targetMode !== 'plan' || Boolean(orchPhase))
       const browserComputerUse = Boolean(this.deps.browser && cuEnabled)
       const desktopControl = Boolean(this.deps.computer && cuEnabled && this.isDesktopControlAllowed())
       const computerUse = browserComputerUse || desktopControl
@@ -1239,6 +1344,8 @@ export class AgentLoop {
     let wasOrchestratorActive = false
     let executorConfigKey = ''
     let titleLaunchPendingCrossModel = false
+    const doomLoop = new DoomLoopGuard()
+    const turnStartSpentUsd = estimateConversationCostUsd(conversation.messages, plannerTarget.model)
     const plannerKey = `${plannerTarget.provider.id}::${plannerTarget.model}`
 
     const prepareModel = async (targetProv: ProviderConfig, targetModel: string) => {
@@ -1264,6 +1371,30 @@ export class AgentLoop {
           orchestratorEligible && roundSettings.orchestratorEnabled === true && roundBaseMode !== 'plan'
         if (round >= resolveTurnMaxRounds(roundSettings, roundUltracode, roundOrchestratorActive)) {
           break
+        }
+        const configuredBudgetUsd = normalizeSessionBudgetUsd(roundSettings.sessionBudgetUsd)
+        if (round > 0 && configuredBudgetUsd > 0 && this.deps.allowSubagents !== false) {
+          const effectiveCapUsd =
+            turnStartSpentUsd >= configuredBudgetUsd ? turnStartSpentUsd + configuredBudgetUsd : configuredBudgetUsd
+          const spentNowUsd = estimateConversationCostUsd(conversation.messages, plannerTarget.model)
+          if (spentNowUsd >= effectiveCapUsd) {
+            const spentLabel = formatCostUsd(spentNowUsd) ?? `~$${spentNowUsd.toFixed(2)}`
+            const budgetMsg: Message = {
+              role: 'assistant',
+              text:
+                `Paused at session cost guardrail (${spentLabel} reached the $${effectiveCapUsd.toFixed(2)} budget limit). ` +
+                'Raise or disable Session Cost Budget in Settings -> Agent, or send "continue" to authorize another budget window.',
+              toolCalls: [],
+              workScene: roundWorkScene,
+              model: plannerTarget.model,
+              providerId: plannerTarget.provider.id,
+            }
+            conversation.messages.push(budgetMsg)
+            this.deps.emit({ type: 'message_saved', conversationId: conversation.id, message: budgetMsg })
+            await this.deps.save(conversation)
+            this.deps.emit({ type: 'turn_end', conversationId: conversation.id, reason: 'done' })
+            return 'done'
+          }
         }
         const roundMaxHandoffs = normalizeOrchestratorMaxHandoffs(roundSettings.orchestratorMaxHandoffs)
         const roundExecMode: ExecMode = roundBaseMode === 'plan' ? 'auto' : roundBaseMode
@@ -1374,6 +1505,17 @@ export class AgentLoop {
                 partialReasoning += delta
                 this.deps.emit({ type: 'reasoning_delta', conversationId: conversation.id, text: delta })
               },
+              onRetryWait: (info) => {
+                this.deps.emit({
+                  type: 'retry_wait',
+                  conversationId: conversation.id,
+                  attempt: info.attempt,
+                  maxAttempts: info.maxAttempts,
+                  delayMs: info.delayMs,
+                  ...(info.status !== undefined ? { status: info.status } : {}),
+                  reason: info.reason,
+                })
+              },
             },
           )
         }
@@ -1382,7 +1524,7 @@ export class AgentLoop {
         try {
           result = await callModel()
         } catch (err) {
-          if (!autoCompacted && this.deps.settings.get().autoCompact !== false && isContextOverflowError(err) && conversation.messages.length >= 4) {
+          if (!autoCompacted && this.deps.settings.get().autoCompact !== false && isContextOverflowError(err) && conversation.messages.length >= 2) {
             await this.performCompact(
               conversation,
               roundTarget.provider,
@@ -1482,6 +1624,9 @@ export class AgentLoop {
             }
           }
           if (signal.aborted) return 'aborted'
+          if (trunc !== 'token_limit' && (await this.flushMidTurnSteers(conversation))) {
+            continue
+          }
           if (conversation.plan && trunc !== 'token_limit' && roundMode !== 'plan') {
             const stats = getPlanStats(conversation.plan)
             if (stats.inProgress > 0 && stats.pending === 0 && !stats.hasFailure) {
@@ -1536,8 +1681,33 @@ export class AgentLoop {
               maxHandoffs: roundMaxHandoffs,
             }
           : undefined
-        const nextPhase = await this.runTools(conversation, result, workspace, signal, roundMode, turnIndex, orchCtx)
+        this.inToolExecution.add(conversation.id)
+        let nextPhase: OrchestratorPhase | undefined
+        let doomBreakNotice: string | undefined
+        try {
+          const toolRes = await this.runTools(conversation, result, workspace, signal, roundMode, turnIndex, orchCtx, doomLoop)
+          nextPhase = toolRes.nextPhase
+          doomBreakNotice = toolRes.doomBreakNotice
+        } finally {
+          this.inToolExecution.delete(conversation.id)
+        }
         if (signal.aborted) return 'aborted'
+        if (doomBreakNotice) {
+          const pauseMsg: Message = {
+            role: 'assistant',
+            text: doomBreakNotice,
+            toolCalls: [],
+            workScene: roundWorkScene,
+            model: roundTarget.model,
+            providerId: roundTarget.provider.id,
+          }
+          conversation.messages.push(pauseMsg)
+          this.deps.emit({ type: 'message_saved', conversationId: conversation.id, message: pauseMsg })
+          await this.deps.save(conversation)
+          this.deps.emit({ type: 'turn_end', conversationId: conversation.id, reason: 'done' })
+          return 'done'
+        }
+        await this.flushMidTurnSteers(conversation)
         const postToolsSettings = this.deps.settings.get()
         const postToolsMode = normalizeAgentMode(this.deps.forcedMode ?? postToolsSettings.agentMode, 'manual')
         const stillOrchestrating =
@@ -1839,8 +2009,12 @@ export class AgentLoop {
         defs.push(...BROWSER_TOOLS)
       }
     }
-    if (this.deps.computer && cuEnabled && this.isDesktopControlAllowed() && mode !== 'plan') {
-      defs.push(...COMPUTER_TOOLS)
+    if (this.deps.computer && cuEnabled && this.isDesktopControlAllowed()) {
+      if (mode === 'plan') {
+        defs.push(...COMPUTER_TOOLS.filter((t) => t.name === 'desktop_screenshot'))
+      } else {
+        defs.push(...COMPUTER_TOOLS)
+      }
     }
     if (this.deps.settings.get().webEnabled !== false) defs.push(...WEB_TOOLS)
     if (workspace || this.deps.mcp.tools().length > 0) defs.push(RUN_TOOL_SCRIPT_TOOL)
@@ -1917,7 +2091,8 @@ export class AgentLoop {
       name === 'mcp_list_resources' ||
       name === 'mcp_read_resource' ||
       name === 'browser_open' ||
-      name === 'browser_screenshot'
+      name === 'browser_screenshot' ||
+      name === 'desktop_screenshot'
     )
   }
 
@@ -1962,7 +2137,7 @@ export class AgentLoop {
     signal: AbortSignal,
     mode: AgentMode,
     turnIndex: number,
-  ): Promise<{ output: string; isError: boolean; images?: ImageAttachment[] }> {
+  ): Promise<{ output: string; isError: boolean; images?: ImageAttachment[]; subagentUsage?: TokenUsage; subagentCalls?: number }> {
     if (
       this.deps.toolFilter &&
       call.name !== UPDATE_PLAN_TOOL_NAME &&
@@ -2038,7 +2213,8 @@ export class AgentLoop {
     if (!workspace) {
       return { output: 'No workspace folder is set. Ask the user to pick one in Settings.', isError: true }
     }
-    return runReadTool(workspace, call.name, call.input)
+    const extraReadDirs = this.deps.dataDir ? [toolSpillDir(this.deps.dataDir)] : undefined
+    return runReadTool(workspace, call.name, call.input, extraReadDirs ? { extraReadDirs } : undefined)
   }
 
   private isWorkspaceTrustedForHooks(workspace: string | undefined, conversation?: Conversation): boolean {
@@ -2112,8 +2288,8 @@ export class AgentLoop {
     call: ToolCall,
     workspace: string | undefined,
     signal: AbortSignal,
-    runner: () => Promise<{ output: string; isError: boolean; images?: ImageAttachment[] }>,
-  ): Promise<{ output: string; isError: boolean; images?: ImageAttachment[] }> {
+    runner: () => Promise<{ output: string; isError: boolean; images?: ImageAttachment[]; subagentUsage?: TokenUsage; subagentCalls?: number }>,
+  ): Promise<{ output: string; isError: boolean; images?: ImageAttachment[]; subagentUsage?: TokenUsage; subagentCalls?: number }> {
     const hookSources = await this.activeHookSources(workspace, conversation)
     if (hookSources.length === 0) return runner()
 
@@ -2184,9 +2360,11 @@ export class AgentLoop {
       maxHandoffs: number
       pendingTransition?: { nextPhase: OrchestratorPhase }
     },
-  ): Promise<OrchestratorPhase | undefined> {
+    doomLoop?: DoomLoopGuard,
+  ): Promise<{ nextPhase?: OrchestratorPhase; doomBreakNotice?: string }> {
     const hitTokenLimit = truncationReason(result) === 'token_limit'
     const nameById = new Map(result.toolCalls.map((c) => [c.id, c.name]))
+    let doomBreakNotice: string | undefined
     for (const [id, raw] of Object.entries(result.badArguments)) {
       const name = nameById.get(id) ?? 'unknown'
       const msg = hitTokenLimit
@@ -2196,7 +2374,7 @@ export class AgentLoop {
     }
     const calls = result.toolCalls.filter((c) => !(c.id in result.badArguments))
     for (let i = 0; i < calls.length; ) {
-      if (signal.aborted) return orchCtx?.pendingTransition?.nextPhase
+      if (signal.aborted) return { nextPhase: orchCtx?.pendingTransition?.nextPhase, doomBreakNotice }
       if (this.isConcurrentReadOnly(calls[i]!, mode)) {
         const batch: ToolCall[] = []
         while (i < calls.length && this.isConcurrentReadOnly(calls[i]!, mode)) {
@@ -2217,7 +2395,30 @@ export class AgentLoop {
         for (let k = 0; k < batch.length; k++) {
           const call = batch[k]!
           const outcome = outcomes[k]!
-          await this.recordTool(conversation, call.id, call.name, outcome.output, outcome.isError, outcome.images)
+          let outText = outcome.output
+          if (doomLoop) {
+            const dec = doomLoop.record(call.name, call.input, outcome.isError)
+            if (dec.action === 'nudge') outText = `${outText}${dec.notice}`
+            else if (dec.action === 'break') doomBreakNotice = dec.notice
+          }
+          await this.recordTool(
+            conversation,
+            call.id,
+            call.name,
+            outText,
+            outcome.isError,
+            outcome.images,
+            outcome.subagentUsage,
+            outcome.subagentCalls,
+          )
+        }
+        if (doomBreakNotice) {
+          // Record synthetic tool_result for any remaining unexecuted calls so wire history stays valid.
+          while (i < calls.length) {
+            const skipped = calls[i++]!
+            await this.recordTool(conversation, skipped.id, skipped.name, 'Skipped: doom-loop breaker paused this turn.', true)
+          }
+          return { nextPhase: orchCtx?.pendingTransition?.nextPhase, doomBreakNotice }
         }
         continue
       }
@@ -2227,9 +2428,31 @@ export class AgentLoop {
       const outcome = await this.runWithToolHooks(conversation, call, workspace, signal, () =>
         this.execute(conversation, call, workspace, mcp?.serverId, signal, mode, turnIndex, orchCtx),
       )
-      await this.recordTool(conversation, call.id, call.name, outcome.output, outcome.isError, outcome.images)
+      let outText = outcome.output
+      if (doomLoop) {
+        const dec = doomLoop.record(call.name, call.input, outcome.isError)
+        if (dec.action === 'nudge') outText = `${outText}${dec.notice}`
+        else if (dec.action === 'break') doomBreakNotice = dec.notice
+      }
+      await this.recordTool(
+        conversation,
+        call.id,
+        call.name,
+        outText,
+        outcome.isError,
+        outcome.images,
+        outcome.subagentUsage,
+        outcome.subagentCalls,
+      )
+      if (doomBreakNotice) {
+        while (i < calls.length) {
+          const skipped = calls[i++]!
+          await this.recordTool(conversation, skipped.id, skipped.name, 'Skipped: doom-loop breaker paused this turn.', true)
+        }
+        return { nextPhase: orchCtx?.pendingTransition?.nextPhase, doomBreakNotice }
+      }
     }
-    return orchCtx?.pendingTransition?.nextPhase
+    return { nextPhase: orchCtx?.pendingTransition?.nextPhase, doomBreakNotice }
   }
 
   private async execute(
@@ -2248,7 +2471,7 @@ export class AgentLoop {
       maxHandoffs: number
       pendingTransition?: { nextPhase: OrchestratorPhase }
     },
-  ): Promise<{ output: string; isError: boolean; images?: ImageAttachment[] }> {
+  ): Promise<{ output: string; isError: boolean; images?: ImageAttachment[]; subagentUsage?: TokenUsage; subagentCalls?: number }> {
     try {
       if (signal.aborted) return { output: 'Stopped.', isError: true }
       if (
@@ -2377,8 +2600,8 @@ export class AgentLoop {
       }
       if (call.name === 'stop_background') {
         if (!this.deps.terminal) return { output: 'Terminal manager is unavailable.', isError: true }
-        const allowed = await this.ask(conversation, call, serverId, signal, mode, undefined, workspace)
-        if (!allowed) return { output: 'The user denied this action.', isError: true }
+        const approval = await this.ask(conversation, call, serverId, signal, mode, undefined, workspace)
+        if (!approval.allowed) return { output: formatDeniedOutput(approval.feedback), isError: true }
         this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'running' })
         return runStopBackground(this.deps.terminal, call.input)
       }
@@ -2397,8 +2620,8 @@ export class AgentLoop {
       }
       if (call.name === 'preview_stop') {
         if (!this.deps.preview) return { output: 'Preview server manager is unavailable.', isError: true }
-        const allowed = await this.ask(conversation, call, serverId, signal, mode, undefined, workspace)
-        if (!allowed) return { output: 'The user denied this action.', isError: true }
+        const approval = await this.ask(conversation, call, serverId, signal, mode, undefined, workspace)
+        if (!approval.allowed) return { output: formatDeniedOutput(approval.feedback), isError: true }
         this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'running' })
         const browserConvId = this.deps.checkpointConversationId ?? conversation.id
         return runPreviewTool(this.deps.preview, this.deps.browser, call.name, call.input, {
@@ -2413,8 +2636,8 @@ export class AgentLoop {
         if (!cmdDecision.allowed) {
           return { output: cmdDecision.reason ?? 'Blocked by project command security policy.', isError: true }
         }
-        const allowed = await this.ask(conversation, call, serverId, signal, mode, undefined, workspace)
-        if (!allowed) return { output: 'The user denied this action.', isError: true }
+        const approval = await this.ask(conversation, call, serverId, signal, mode, undefined, workspace)
+        if (!approval.allowed) return { output: formatDeniedOutput(approval.feedback), isError: true }
         this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'running' })
         const browserConvId = this.deps.checkpointConversationId ?? conversation.id
         return runPreviewTool(this.deps.preview, this.deps.browser, call.name, call.input, {
@@ -2425,15 +2648,21 @@ export class AgentLoop {
       }
       if (call.name === 'edit_file') {
         const prepared = await prepareEdit(workspace!, call.input)
-        const allowed = await this.ask(conversation, call, serverId, signal, mode, prepared.diff, workspace)
-        if (!allowed) return { output: 'The user denied this action.', isError: true }
+        const approval = await this.ask(conversation, call, serverId, signal, mode, prepared.diff, workspace)
+        if (!approval.allowed) return { output: formatDeniedOutput(approval.feedback), isError: true }
         this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'running' })
         const before = await snapshotExistingFile(workspace!, prepared.path)
         await writeApproved(workspace!, prepared.path, prepared.nextContent)
         await this.deps.checkpoints?.record(checkpointConvId, [before])
         await this.deps.checkpoints?.recordTurn(checkpointConvId, turnIndex, [before])
+        const matchNote =
+          prepared.matchMode === 'indent_tolerant'
+            ? ', indent-tolerant match'
+            : prepared.matchMode === 'trailing_ws'
+              ? ', whitespace-tolerant match'
+              : ''
         return {
-          output: `Edited ${prepared.path} (${prepared.replacements} replacement${prepared.replacements === 1 ? '' : 's'}).`,
+          output: `Edited ${prepared.path} (${prepared.replacements} replacement${prepared.replacements === 1 ? '' : 's'}${matchNote}).`,
           isError: false,
         }
       }
@@ -2441,8 +2670,8 @@ export class AgentLoop {
         const path = String(call.input.path ?? '')
         const content = String(call.input.content ?? '')
         const diffOrContent = await prepareWriteDiff(workspace!, path, content)
-        const allowed = await this.ask(conversation, call, serverId, signal, mode, diffOrContent, workspace)
-        if (!allowed) return { output: 'The user denied this action.', isError: true }
+        const approval = await this.ask(conversation, call, serverId, signal, mode, diffOrContent, workspace)
+        if (!approval.allowed) return { output: formatDeniedOutput(approval.feedback), isError: true }
         this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'running' })
         const before = await snapshotExistingFile(workspace!, path)
         await writeApproved(workspace!, path, content)
@@ -2452,8 +2681,8 @@ export class AgentLoop {
       }
       if (call.name === 'apply_patch') {
         const prepared = await preparePatch(workspace!, call.input)
-        const allowed = await this.ask(conversation, call, serverId, signal, mode, prepared.diff, workspace, prepared.summary)
-        if (!allowed) return { output: 'The user denied this action.', isError: true }
+        const approval = await this.ask(conversation, call, serverId, signal, mode, prepared.diff, workspace, prepared.summary)
+        if (!approval.allowed) return { output: formatDeniedOutput(approval.feedback), isError: true }
         this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'running' })
         await applyPreparedPatch(prepared)
         const snaps = prepared.files.map((f) => ({
@@ -2475,14 +2704,27 @@ export class AgentLoop {
         return runWebTool(call.name, call.input, { signal })
       }
       if (call.name === 'run_command' || call.name === 'start_background') {
-        const cmdDecision = await evaluateCommandPolicy(workspace!, String(call.input.command ?? ''))
+        const rawCmd = String(call.input.command ?? '')
+        const cmdDecision = await evaluateCommandPolicy(workspace!, rawCmd)
         if (!cmdDecision.allowed) {
           return { output: cmdDecision.reason ?? 'Blocked by project command security policy.', isError: true }
         }
+        const s = this.deps.settings.get()
+        if (this.deps.computer && s.computerUseEnabled !== false && this.isDesktopControlAllowed()) {
+          const hijackReason = await detectPhysicalMouseShellHijack(rawCmd, workspace)
+          if (hijackReason) {
+            return {
+              output:
+                `Blocked physical-mouse shell automation (${hijackReason}) because Global OS Desktop Computer Use is active. ` +
+                'Do NOT hijack the user’s physical mouse via shell/PowerShell/Python scripts — use Atrium’s built-in `desktop_screenshot`, `desktop_mouse`, `desktop_keyboard`, `desktop_window`, and `desktop_wait` tools so Atrium’s dedicated virtual desktop cursor is used.',
+              isError: true,
+            }
+          }
+        }
       }
       if (call.name === 'run_command' || call.name === 'start_background' || serverId) {
-        const allowed = await this.ask(conversation, call, serverId, signal, mode, undefined, workspace)
-        if (!allowed) return { output: 'The user denied this action.', isError: true }
+        const approval = await this.ask(conversation, call, serverId, signal, mode, undefined, workspace)
+        if (!approval.allowed) return { output: formatDeniedOutput(approval.feedback), isError: true }
       }
       this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'running' })
       if (call.name === 'start_background') {
@@ -2530,8 +2772,8 @@ export class AgentLoop {
           call.name === 'browser_scroll' ||
           call.name === 'browser_eval'
         ) {
-          const allowed = await this.ask(conversation, call, undefined, signal, mode, undefined, workspace)
-          if (!allowed) return { output: 'The user denied this action.', isError: true }
+          const approval = await this.ask(conversation, call, undefined, signal, mode, undefined, workspace)
+          if (!approval.allowed) return { output: formatDeniedOutput(approval.feedback), isError: true }
         }
         this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'running' })
         const browserConvId = this.deps.checkpointConversationId ?? conversation.id
@@ -2552,18 +2794,22 @@ export class AgentLoop {
             isError: true,
           }
         }
-        const allowed = await this.ask(conversation, call, undefined, signal, mode, undefined, workspace)
-        if (!allowed) return { output: 'The user denied this desktop action.', isError: true }
+        const approval = await this.ask(conversation, call, undefined, signal, mode, undefined, workspace)
+        if (!approval.allowed) return { output: formatDeniedOutput(approval.feedback, 'The user denied this desktop action.'), isError: true }
         if (signal.aborted) return { output: 'Stopped.', isError: true }
         this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'running' })
-        void this.deps.computer
-          .setHud({ active: true, label: describeComputerAction(call.name, call.input) })
-          .catch(() => undefined)
+        await raceWithSignal(
+          this.deps.computer
+            .setHud({ active: true, label: describeComputerAction(call.name, call.input) })
+            .catch(() => undefined),
+          signal,
+        )
         const res = await raceWithSignal(runComputerTool(this.deps.computer, call.name, call.input), signal)
         return { output: res.output, isError: res.isError, images: res.images }
       }
       if (FILE_TOOLS.some((t) => t.name === call.name)) {
-        return runReadTool(workspace!, call.name, call.input)
+        const extraReadDirs = this.deps.dataDir ? [toolSpillDir(this.deps.dataDir)] : undefined
+        return runReadTool(workspace!, call.name, call.input, extraReadDirs ? { extraReadDirs } : undefined)
       }
       if (serverId) {
         this.activateMcpToolForConversation(conversation.id, call.name)
@@ -2622,7 +2868,7 @@ export class AgentLoop {
     signal: AbortSignal,
     parentMode: AgentMode,
     turnIndex: number,
-  ): Promise<{ output: string; isError: boolean }> {
+  ): Promise<{ output: string; isError: boolean; subagentUsage?: TokenUsage; subagentCalls?: number }> {
     if (this.deps.allowSubagents === false) {
       return { output: 'Nested subagent calls are disabled.', isError: true }
     }
@@ -2808,6 +3054,8 @@ export class AgentLoop {
 
     let preservedWorktree: { path: string; branch: string; changedFiles: number } | undefined
     let worktreeCleaned = false
+    // Track index before childLoop.run so forked parent history is never double-counted in subagent usage.
+    const childStartIndex = childConv.messages.length
     const onAbort = () => childLoop.stop(childConv.id)
     signal.addEventListener('abort', onAbort, { once: true })
     try {
@@ -2829,16 +3077,30 @@ export class AgentLoop {
       }
     }
 
-    if (signal.aborted) return { output: 'Stopped.', isError: true }
+    const subAgg = aggregateUsageRange(childConv.messages, childStartIndex, childConv.messages.length - 1)
+    const subMeta =
+      subAgg && (subAgg.inputTokens > 0 || subAgg.outputTokens > 0)
+        ? {
+            subagentUsage: {
+              inputTokens: subAgg.inputTokens,
+              outputTokens: subAgg.outputTokens,
+              ...(subAgg.cacheReadTokens > 0 ? { cacheReadTokens: subAgg.cacheReadTokens } : {}),
+              ...(subAgg.cacheWriteTokens > 0 ? { cacheWriteTokens: subAgg.cacheWriteTokens } : {}),
+            },
+            subagentCalls: Math.max(1, subAgg.modelCalls + subAgg.subagentCalls),
+          }
+        : {}
+
+    if (signal.aborted) return { output: 'Stopped.', isError: true, ...subMeta }
     let summary = ''
-    for (let i = childConv.messages.length - 1; i >= 0; i--) {
+    for (let i = childConv.messages.length - 1; i >= childStartIndex; i--) {
       const m = childConv.messages[i]
       if (m?.role === 'assistant' && m.text.trim()) {
         summary = m.text
         break
       }
     }
-    if (childError && !summary) return { output: childError, isError: true }
+    if (childError && !summary) return { output: childError, isError: true, ...subMeta }
     return {
       output: formatSubagentReport(role, steps, summary, stoppedEarly ?? childError, {
         ...(agentLabel ? { agentName: agentLabel } : {}),
@@ -2847,6 +3109,7 @@ export class AgentLoop {
         ...(worktreeCleaned ? { worktreeCleaned: true } : {}),
       }),
       isError: false,
+      ...subMeta,
     }
   }
 
@@ -2871,7 +3134,7 @@ export class AgentLoop {
     return false
   }
 
-  /** Returns true when the user (or active permission mode) allows the action. */
+  /** Returns approval result (allowed + optional denial feedback) when prompting the user. */
   private async ask(
     conversation: Conversation,
     call: ToolCall,
@@ -2881,7 +3144,7 @@ export class AgentLoop {
     detailOverride?: string,
     workspace?: string,
     summaryOverride?: string,
-  ): Promise<boolean> {
+  ): Promise<{ allowed: boolean; feedback?: string }> {
     const kind: ApprovalKind =
       call.name === 'edit_file' || call.name === 'apply_patch'
         ? 'edit'
@@ -2896,17 +3159,17 @@ export class AgentLoop {
             : call.name.startsWith('desktop_')
               ? 'computer'
               : 'mcp'
-    if (this.isAutoApprovedByMode(mode, kind, call)) return true
+    if (this.isAutoApprovedByMode(mode, kind, call)) return { allowed: true }
     const isBrowser = call.name.startsWith('browser_')
     const isComputer = kind === 'computer'
     const allowKey = isBrowser ? 'browser' : isComputer ? 'computer' : kind === 'mcp' ? `mcp:${serverId}` : kind
     const wsScope = workspace ?? conversation.workspace
     const scope = this.scopeKey(wsScope)
     const allowedSet = this.sessionAllows.get(scope)
-    if (allowedSet?.has(allowKey)) return true
+    if (allowedSet?.has(allowKey)) return { allowed: true }
     const persistentRules = this.deps.settings.allowedRulesFor?.(wsScope) ?? []
-    if (matchesAllowedRules(call, kind, serverId, persistentRules)) return true
-    if (this.deps.unattended) return false
+    if (matchesAllowedRules(call, kind, serverId, persistentRules)) return { allowed: true }
+    if (this.deps.unattended) return { allowed: false }
     const builtRule = buildAlwaysAllowRule(call, kind, serverId)
     const request: ApprovalRequest = {
       approvalId: `apr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2945,7 +3208,7 @@ export class AgentLoop {
     if (answer.decision === 'deny') {
       this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'denied' })
     }
-    return answer.decision !== 'deny'
+    return { allowed: answer.decision !== 'deny', ...(answer.feedback ? { feedback: answer.feedback } : {}) }
   }
 
   private async recordTool(
@@ -2955,8 +3218,16 @@ export class AgentLoop {
     output: string,
     isError: boolean,
     images?: ImageAttachment[],
+    subagentUsage?: TokenUsage,
+    subagentCalls?: number,
   ): Promise<void> {
-    const trimmed = output.length > OUTPUT_LIMIT ? `${output.slice(0, OUTPUT_LIMIT)}\n…(truncated)` : output
+    const spilled = await truncateOrSpillOutput(output, {
+      dataDir: this.deps.dataDir,
+      callId: toolCallId,
+      toolName: name,
+      limit: OUTPUT_LIMIT || DEFAULT_OUTPUT_LIMIT,
+    })
+    const trimmed = spilled.text
     const message: Message = {
       role: 'tool',
       toolCallId,
@@ -2964,6 +3235,8 @@ export class AgentLoop {
       output: trimmed,
       isError,
       ...(images?.length ? { images } : {}),
+      ...(subagentUsage ? { subagentUsage } : {}),
+      ...(subagentCalls && subagentCalls > 0 ? { subagentCalls } : {}),
     }
     conversation.messages.push(message)
     this.deps.emit({

@@ -48,6 +48,7 @@ import { chat, endpointFor, fetchProviderModels, testConnection } from './provid
 import { CheckpointStore } from './tools/changes.ts'
 import { CustomAgentsManager } from './tools/customAgents.ts'
 import { invalidateWorkspaceFilesCache, listWorkspaceFiles, readWorkspacePreview, saveArtifactFile } from './tools/files.ts'
+import { runWebTool } from './tools/web.ts'
 import { closeAllRemoteConnections, connectRemoteWorkspace } from './remoteClient.ts'
 import { ArtifactAppManager } from './artifactApps.ts'
 import { IdeBridgeManager, installIdeCompanionExtension } from './ideBridge.ts'
@@ -214,7 +215,15 @@ async function main(): Promise<void> {
     window: (input) => callHost('computer.window', input),
     wait: (opts) => callHost('computer.wait', opts),
     setHud: (state) => callHost('computer.setHud', state),
+    prewarm: () => callHost('computer.prewarm'),
     abort: () => callHost('computer.abort'),
+  }
+  const initSettings = settings.get()
+  if (
+    initSettings.computerUseEnabled !== false &&
+    (initSettings.desktopControlEnabled === true || initSettings.computerUseMode === 'desktop')
+  ) {
+    void computerBridge.prewarm?.().catch(() => undefined)
   }
   const plugins = new PluginManager({
     dir,
@@ -263,18 +272,121 @@ async function main(): Promise<void> {
   })
 
   const activeKeepAwakeRuns = new Set<string>()
+  const pendingApprovalsByChat = new Map<string, Set<string>>()
+  const turnStartAt = new Map<string, number>()
+  let errorTaskbarTimer: ReturnType<typeof setTimeout> | null = null
+
   const syncKeepAwake = () => {
     const active = activeKeepAwakeRuns.size > 0 && settings.get().keepAwakeWhileRunning !== false
     void callHost('app.setKeepAwake', active).catch(() => undefined)
   }
-  const trackAgentKeepAwake = (payload: Parameters<typeof emit>[0]['payload']) => {
-    if (!payload || typeof payload !== 'object' || !('type' in payload) || !('conversationId' in payload)) return
-    const ev = payload as { type: string; conversationId: string }
+
+  const totalPendingApprovals = () => {
+    let total = 0
+    for (const set of pendingApprovalsByChat.values()) total += set.size
+    return total
+  }
+
+  const syncTaskbarState = (errorPulse = false) => {
+    if (errorTaskbarTimer) {
+      clearTimeout(errorTaskbarTimer)
+      errorTaskbarTimer = null
+    }
+    const pendingCount = totalPendingApprovals()
+    if (pendingCount > 0) {
+      void callHost('app.setTaskbarState', { mode: 'approval', badgeCount: pendingCount }).catch(() => undefined)
+      return
+    }
+    if (errorPulse) {
+      void callHost('app.setTaskbarState', { mode: 'error', badgeCount: 0 }).catch(() => undefined)
+      errorTaskbarTimer = setTimeout(() => {
+        errorTaskbarTimer = null
+        syncTaskbarState(false)
+      }, 6000)
+      return
+    }
+    if (activeKeepAwakeRuns.size > 0) {
+      void callHost('app.setTaskbarState', { mode: 'busy', badgeCount: 0 }).catch(() => undefined)
+      return
+    }
+    void callHost('app.setTaskbarState', { mode: 'none', badgeCount: 0 }).catch(() => undefined)
+  }
+
+  const trackAgentLifecycle = (payload: Parameters<typeof emit>[0]['payload']) => {
+    if (!payload || typeof payload !== 'object' || !('type' in payload)) return
+    if (payload.type === 'approval') {
+      const req = payload.request
+      let set = pendingApprovalsByChat.get(req.conversationId)
+      if (!set) {
+        set = new Set()
+        pendingApprovalsByChat.set(req.conversationId, set)
+      }
+      set.add(req.toolCallId)
+      syncTaskbarState()
+      if (settings.get().notifyOnTurnComplete !== false) {
+        const meta = chats.list().find((c) => c.id === req.conversationId)
+        const chatLabel = meta?.title?.trim() || 'Atrium'
+        void callHost('app.notify', {
+          title: `${chatLabel} · Approval needed`,
+          body: req.summary.slice(0, 140),
+          conversationId: req.conversationId,
+          onlyWhenUnfocused: true,
+          attention: 'approval',
+        }).catch(() => undefined)
+      }
+      return
+    }
+    if (!('conversationId' in payload)) return
+    const ev = payload as { type: string; conversationId: string; toolCallId?: string; status?: string; reason?: string }
+    if (ev.type === 'tool_status' && ev.toolCallId && ev.status !== 'awaiting_approval') {
+      const set = pendingApprovalsByChat.get(ev.conversationId)
+      if (set?.delete(ev.toolCallId)) {
+        if (set.size === 0) pendingApprovalsByChat.delete(ev.conversationId)
+        syncTaskbarState()
+      }
+      return
+    }
     if (ev.type === 'turn_start') {
+      turnStartAt.set(ev.conversationId, Date.now())
       activeKeepAwakeRuns.add(ev.conversationId)
       syncKeepAwake()
+      syncTaskbarState()
     } else if (ev.type === 'turn_end') {
+      const started = turnStartAt.get(ev.conversationId)
+      turnStartAt.delete(ev.conversationId)
+      const elapsedMs = started ? Date.now() - started : 0
+      pendingApprovalsByChat.delete(ev.conversationId)
       if (activeKeepAwakeRuns.delete(ev.conversationId)) syncKeepAwake()
+      syncTaskbarState(ev.reason === 'error')
+      if (settings.get().notifyOnTurnComplete !== false) {
+        const meta = chats.list().find((c) => c.id === ev.conversationId)
+        const chatLabel = meta?.title?.trim() || 'Atrium'
+        if (ev.reason === 'error') {
+          void callHost('app.notify', {
+            title: `${chatLabel} · Turn failed`,
+            body: 'The active response encountered an error. Click to inspect and retry.',
+            conversationId: ev.conversationId,
+            onlyWhenUnfocused: true,
+            attention: 'error',
+          }).catch(() => undefined)
+        } else if (ev.reason === 'truncated' || ev.reason === 'max_rounds') {
+          void callHost('app.notify', {
+            title: `${chatLabel} · Needs attention`,
+            body: ev.reason === 'max_rounds' ? 'Reached the maximum tool rounds limit.' : 'Response was truncated and can be continued.',
+            conversationId: ev.conversationId,
+            onlyWhenUnfocused: true,
+            attention: 'info',
+          }).catch(() => undefined)
+        } else if (ev.reason === 'done' && elapsedMs >= 5_000) {
+          void callHost('app.notify', {
+            title: `${chatLabel} · Done`,
+            body: `Finished in ${Math.max(1, Math.round(elapsedMs / 1000))}s.`,
+            conversationId: ev.conversationId,
+            onlyWhenUnfocused: true,
+            attention: 'info',
+          }).catch(() => undefined)
+        }
+      }
     }
   }
 
@@ -294,7 +406,7 @@ async function main(): Promise<void> {
     preview: previews,
     ideBridge,
     emit: (payload) => {
-      trackAgentKeepAwake(payload)
+      trackAgentLifecycle(payload)
       emit({ channel: 'agent', payload })
       if (payload.type === 'message_saved' && payload.message.role === 'assistant' && payload.message.usage) {
         const provider = payload.message.providerId
@@ -372,7 +484,7 @@ async function main(): Promise<void> {
     memory,
     knowledge,
     emitAgent: (payload) => {
-      trackAgentKeepAwake(payload)
+      trackAgentLifecycle(payload)
       emit({ channel: 'agent', payload })
     },
     onChange: (rules) => emit({ channel: 'automations', payload: rules }),
@@ -455,9 +567,18 @@ async function main(): Promise<void> {
     'settings.update': async (patch) => {
       const prevShortcut = settings.get().quickEntryShortcut ?? 'Alt+Space'
       const prevMode = resolveConfiguredBrowserMode(settings.get())
+      const prevDesktopOn =
+        settings.get().computerUseEnabled !== false &&
+        (settings.get().desktopControlEnabled === true || settings.get().computerUseMode === 'desktop')
       const updated = await settings.update(patch)
       automations.syncBackgroundState()
       if (patch.keepAwakeWhileRunning !== undefined) syncKeepAwake()
+      const nextDesktopOn =
+        updated.computerUseEnabled !== false &&
+        (updated.desktopControlEnabled === true || updated.computerUseMode === 'desktop')
+      if (nextDesktopOn && !prevDesktopOn) {
+        void computerBridge.prewarm?.().catch(() => undefined)
+      }
       if (patch.quickEntryShortcut !== undefined && (updated.quickEntryShortcut ?? '') !== prevShortcut) {
         await callHost('app.updateQuickShortcut', updated.quickEntryShortcut ?? '').catch(() => undefined)
       }
@@ -664,6 +785,37 @@ async function main(): Promise<void> {
       emit({ channel: 'agent', payload: { type: 'conversation_sync', conversation } })
       return conversation
     },
+    'chats.previewRewind': async (conversationId, messageIndex) => {
+      const conversation = await chats.get(conversationId)
+      if (!conversation) throw new Error(`No chat with id "${conversationId}".`)
+      if (messageIndex < 0 || messageIndex >= conversation.messages.length) {
+        throw new Error('Selected rewind point is out of range.')
+      }
+      const target = conversation.messages[messageIndex]
+      const draftText = target?.role === 'user' && !target.isSummary ? target.text : ''
+      const slice = conversation.messages.slice(messageIndex)
+      let removedUserTurns = 0
+      let hadShellCommands = false
+      for (const m of slice) {
+        if (m.role === 'user' && !m.isSummary) removedUserTurns++
+        if (m.role === 'assistant') {
+          for (const tc of m.toolCalls) {
+            if (tc.name === 'run_command' || tc.name === 'start_background') {
+              hadShellCommands = true
+            }
+          }
+        }
+      }
+      const revertibleFiles = await checkpoints.previewRewind(conversationId, messageIndex)
+      return {
+        messageIndex,
+        removedMessages: slice.length,
+        removedUserTurns,
+        revertibleFiles,
+        hadShellCommands,
+        draftText,
+      }
+    },
     'chats.rewind': async (conversationId, messageIndex, revertFiles = true) => {
       if (agent.busy(conversationId)) throw new Error('Stop the active turn before rewinding.')
       const conversation = await chats.get(conversationId)
@@ -758,7 +910,7 @@ async function main(): Promise<void> {
       return agent.sideQuery(conversation, question, queryId ? { queryId } : undefined)
     },
     'agent.stopSideQuery': (queryId) => agent.stopSideQuery(queryId),
-    'agent.approve': (approvalId, decision) => agent.approve(approvalId, decision),
+    'agent.approve': (approvalId, decision, feedback) => agent.approve(approvalId, decision, feedback),
     'agent.allows': (workspace) => agent.sessionAllowsFor(workspace ?? settings.get().workspace),
     'agent.revokeAllows': (workspace) => agent.clearSessionAllows(workspace ?? settings.get().workspace),
     'agent.allowedRules': (workspace) => settings.allowedRulesFor(workspace ?? settings.get().workspace),
@@ -902,6 +1054,13 @@ async function main(): Promise<void> {
     'workspace.saveArtifact': async (path, content, workspace) => {
       const savedPath = await saveArtifactFile(workspace ?? settings.get().workspace, path, content)
       return { path: savedPath }
+    },
+    'workspace.fetchUrl': async (url) => {
+      const clean = String(url ?? '').trim()
+      if (!/^https?:\/\//i.test(clean)) throw new Error('URL must start with http:// or https://')
+      const res = await runWebTool('web_fetch', { url: clean, max_chars: 24_000 })
+      if (res.isError) throw new Error(res.output || 'Failed to fetch URL.')
+      return { url: clean, content: res.output }
     },
     'remote.connect': async (urlOrSsh, token) => {
       const { canonicalUri, health } = await connectRemoteWorkspace(urlOrSsh, token)

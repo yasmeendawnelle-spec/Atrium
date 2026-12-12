@@ -6,6 +6,7 @@ import {
   normalizeContextWindowTokens,
   normalizeMaxAgentRounds,
   normalizeReasoningEffort,
+  normalizeSessionBudgetUsd,
   type AppSettings,
   type ProviderConfig,
   type ProviderDraft,
@@ -53,6 +54,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   enablePluginHooks: false,
   trustedWorkspaces: [],
   keepAwakeWhileRunning: true,
+  notifyOnTurnComplete: true,
   contextWindowTokens: 0,
   reasoningEffort: 'auto',
   ultracode: false,
@@ -115,6 +117,7 @@ export class SettingsStore {
       lastExecMode: safeLastExec,
       workScene: saved.workScene === 'work' ? 'work' : 'code',
       maxAgentRounds: rawRounds,
+      sessionBudgetUsd: normalizeSessionBudgetUsd(saved.sessionBudgetUsd),
       reasoningEffort: normalizeReasoningEffort(saved.reasoningEffort),
       ultracode: saved.ultracode === true,
       orchestratorEnabled: saved.orchestratorEnabled === true,
@@ -215,6 +218,9 @@ export class SettingsStore {
     }
     if (patch.maxAgentRounds !== undefined) {
       next.maxAgentRounds = normalizeMaxAgentRounds(patch.maxAgentRounds, DEFAULT_MAX_AGENT_ROUNDS)
+    }
+    if (patch.sessionBudgetUsd !== undefined) {
+      next.sessionBudgetUsd = normalizeSessionBudgetUsd(patch.sessionBudgetUsd)
     }
     if (patch.contextWindowTokens !== undefined) {
       next.contextWindowTokens = normalizeContextWindowTokens(patch.contextWindowTokens)

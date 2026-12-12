@@ -9,7 +9,9 @@ import { Sidebar } from './components/Sidebar.tsx'
 import { TopBar } from './components/TopBar.tsx'
 import { UpdatePrompt } from './components/UpdatePrompt.tsx'
 import { AccountGateView, AccountModal } from './components/AccountPanel.tsx'
+import { Dialog } from './components/Dialog.tsx'
 import { Oculus } from './components/Oculus.tsx'
+import { useFeatureText } from './locales/features.ts'
 import { PluginBootOverlay } from './components/PluginBootOverlay.tsx'
 import { PluginThemeEffects } from './components/PluginThemeEffects.tsx'
 import { newChat, stopChat } from './lib/chats.ts'
@@ -77,12 +79,14 @@ function useTheme(theme: 'system' | 'light' | 'dark' | undefined) {
 
 export function App() {
   const { t } = useTranslation()
+  const ft = useFeatureText()
   const ready = useStore((s) => s.ready)
   const settings = useStore((s) => s.settings)
   const account = useStore((s) => s.account)
   const view = useStore((s) => s.view)
   const settingsOpen = useStore((s) => s.settingsOpen)
   const paletteOpen = useStore((s) => s.paletteOpen)
+  const shortcutsOpen = useStore((s) => s.shortcutsOpen)
   const fleetOpen = useStore((s) => s.fleetOpen)
   const policyOpen = useStore((s) => s.policyOpen)
   const sessionImportOpen = useStore((s) => s.sessionImportOpen)
@@ -211,7 +215,11 @@ export function App() {
           settingsOpen: !s.settingsOpen,
           settingsSection: s.settingsOpen ? s.settingsSection : 'general',
           paletteOpen: false,
+          shortcutsOpen: false,
         }))
+      } else if (mod && (e.key === '/' || e.key === '?')) {
+        e.preventDefault()
+        setState((s) => ({ shortcutsOpen: !s.shortcutsOpen, paletteOpen: false }))
       } else if (e.altKey && e.key === 'ArrowLeft') {
         e.preventDefault()
         void goBack()
@@ -220,7 +228,11 @@ export function App() {
         void goForward()
       } else if (e.key === 'Escape') {
         const s = getState()
-        if (s.paletteOpen || document.querySelector('[role="dialog"], .ctx-menu, .mention-popover, .open > .model-popover, .open > .tools-popover, .open > .workspace-popover, .open > .perm-popover, .open > .context-popover, .open > .plus-popover')) return
+        if (s.shortcutsOpen) {
+          setState({ shortcutsOpen: false })
+          return
+        }
+        if (s.paletteOpen || document.querySelector('[role="dialog"], .approval, .ctx-menu, .mention-popover, .open > .model-popover, .open > .tools-popover, .open > .workspace-popover, .open > .perm-popover, .open > .context-popover, .open > .plus-popover')) return
         const id = s.activeChatId
         if (id && s.live[id]?.busy) void stopChat(id)
       }
@@ -391,6 +403,40 @@ export function App() {
         <Suspense fallback={null}>
           <CommandPalette />
         </Suspense>
+      )}
+      {shortcutsOpen && (
+        <Dialog title={ft('shortcuts.title')} onClose={() => setState({ shortcutsOpen: false })}>
+          {(() => {
+            const isMac = document.documentElement.dataset.platform === 'mac'
+            const mod = isMac ? '⌘' : 'Ctrl'
+            const rows: Array<[string, string]> = [
+              [`${mod}+K`, ft('shortcuts.palette')],
+              [`${mod}+N`, ft('shortcuts.newChat')],
+              [`${mod}+Shift+N`, ft('shortcuts.newWindow')],
+              [`${mod}+B`, ft('shortcuts.sidebar')],
+              [`${mod}+\``, ft('shortcuts.terminal')],
+              [`${mod}+F`, ft('shortcuts.searchChat')],
+              [`${mod}+U`, ft('shortcuts.attachFile')],
+              ['Shift+Tab', ft('shortcuts.planToggle')],
+              [`${mod}+,`, ft('shortcuts.settings')],
+              ['Alt+← / →', ft('shortcuts.backForward')],
+              ['Alt+Space', ft('shortcuts.quickEntry')],
+              ['Y / S / A / N / F', ft('shortcuts.approvalKeys')],
+              ['Esc', ft('shortcuts.stopTurn')],
+              [`${mod}+/`, ft('shortcuts.cheatSheet')],
+            ]
+            return (
+              <div className="shortcuts-grid">
+                {rows.map(([keys, desc]) => (
+                  <div key={keys} className="shortcut-row">
+                    <span>{desc}</span>
+                    <kbd className="shortcut-kbd">{keys}</kbd>
+                  </div>
+                ))}
+              </div>
+            )
+          })()}
+        </Dialog>
       )}
       {fleetOpen && (
         <Suspense fallback={null}>

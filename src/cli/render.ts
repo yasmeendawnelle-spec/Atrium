@@ -1,5 +1,6 @@
 // Terminal ANSI, live Markdown streaming, star spinner, Claude-Code tool tree, line-numbered diffs, and NDJSON renderer.
 import type { AgentEvent, ResponseTelemetry, TokenUsage, ToolCall } from '../shared/types.ts'
+import { addTokenUsage, computeCacheHitRate, estimateTokenCostUsd, formatCostUsd } from '../shared/usage.ts'
 import { getPlanStats } from '../shared/plan.ts'
 import { createMarkdownStream } from './markdown.ts'
 import {
@@ -24,6 +25,8 @@ export interface CliRendererOptions {
   stderr?: NodeJS.WritableStream
   /** Read on every spinner frame, so toggling `/ultracode` mid-session restyles the next turn. */
   ultracode?: () => boolean
+  /** Read on turn_end: controls whether the turn token/cache/telemetry footer is displayed (official `usage-telemetry` plugin). */
+  showUsageTelemetry?: boolean | (() => boolean)
 }
 
 function isStreamTty(stream: NodeJS.WritableStream): boolean {
@@ -177,6 +180,8 @@ export function formatUsageLine(
   durationMs?: number,
   toolCallCount?: number,
   telemetry?: ResponseTelemetry,
+  modelCallCount?: number,
+  estimatedCostUsd?: number,
 ): string {
   const parts: string[] = []
   const effDuration = durationMs ?? telemetry?.durationMs
@@ -193,14 +198,23 @@ export function formatUsageLine(
   if (telemetry?.tokensPerSec !== undefined && telemetry.tokensPerSec > 0) {
     parts.push(`${telemetry.tokensPerSec.toFixed(1)} tok/s`)
   }
+  if (modelCallCount && modelCallCount > 1) {
+    parts.push(`${modelCallCount} calls`)
+  }
   if (toolCallCount && toolCallCount > 0) {
     parts.push(`${toolCallCount} tool${toolCallCount === 1 ? '' : 's'}`)
   }
   parts.push(`in ${formatCompactTokens(usage.inputTokens)}`, `out ${formatCompactTokens(usage.outputTokens)}`)
   if (usage.cacheReadTokens) {
-    const denom = Math.max(usage.inputTokens, usage.cacheReadTokens)
-    const pct = denom > 0 ? Math.min(100, Math.round((usage.cacheReadTokens / denom) * 100)) : 0
+    const pct = computeCacheHitRate(usage.inputTokens, usage.cacheReadTokens)
     parts.push(`cache ${formatCompactTokens(usage.cacheReadTokens)}${pct > 0 ? ` (${pct}%)` : ''}`)
+  }
+  if (usage.cacheWriteTokens) {
+    parts.push(`write ${formatCompactTokens(usage.cacheWriteTokens)}`)
+  }
+  const costLabel = formatCostUsd(estimatedCostUsd)
+  if (costLabel) {
+    parts.push(costLabel)
   }
   return `  ${palette.accent('✦')} ${palette.subtle(parts.join(' · '))}`
 }
@@ -299,6 +313,10 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
   let palette = createPalette(useColor, opts.theme)
   let showThinking = Boolean(opts.showThinking)
   const jsonMode = Boolean(opts.json)
+  const isUsageTelemetryEnabled = () =>
+    typeof opts.showUsageTelemetry === 'function'
+      ? Boolean(opts.showUsageTelemetry())
+      : Boolean(opts.showUsageTelemetry)
 
   const buildSpinner = () =>
     createSpinner({
@@ -328,8 +346,13 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
   let trailingNewline = true
   let turnStartedAt = 0
   let toolCallCount = 0
-  let lastUsage: TokenUsage | undefined
-  let lastTelemetry: ResponseTelemetry | undefined
+  let turnUsage: TokenUsage | undefined
+  let turnCallCount = 0
+  let turnCostUsd = 0
+  let turnLastModel: string | undefined
+  let turnTelemetry: ResponseTelemetry | undefined
+  let turnWeightedOut = 0
+  let turnWeightedGenMs = 0
   const activeCalls = new Map<string, { call: ToolCall; serverName?: string }>()
   const callStartedAt = new Map<string, number>()
 
@@ -408,8 +431,13 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
           trailingNewline = true
           turnStartedAt = Date.now()
           toolCallCount = 0
-          lastUsage = undefined
-          lastTelemetry = undefined
+          turnUsage = undefined
+          turnCallCount = 0
+          turnCostUsd = 0
+          turnLastModel = undefined
+          turnTelemetry = undefined
+          turnWeightedOut = 0
+          turnWeightedGenMs = 0
           activeCalls.clear()
           callStartedAt.clear()
           markdownStream.reset()
@@ -469,7 +497,22 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
         }
 
         case 'tool_status': {
-          if (event.status === 'running' || event.status === 'awaiting_approval') break
+          if (event.status === 'awaiting_approval') break
+          if (event.status === 'running') {
+            if (stderrTty && event.output) {
+              const cleaned = event.output
+                .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+                .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter(Boolean)
+              const tail = cleaned[cleaned.length - 1]
+              if (tail) {
+                spinner.setMeta(tail.length > 64 ? `${tail.slice(0, 61)}...` : tail)
+              }
+            }
+            break
+          }
           spinner.stop()
           const entry = activeCalls.get(event.toolCallId)
           const name = entry?.call.name ?? 'tool'
@@ -565,6 +608,15 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
           break
         }
 
+        case 'retry_wait': {
+          const secs = Math.max(1, Math.ceil(event.delayMs / 1000))
+          spinner.start(
+            `${event.reason} · retrying in ${secs}s...`,
+            `attempt ${event.attempt}/${event.maxAttempts}`,
+          )
+          break
+        }
+
         case 'compacting':
           if (event.active) {
             spinner.stop()
@@ -578,8 +630,36 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
 
         case 'message_saved':
           if (event.message.role === 'assistant') {
-            if (event.message.usage) lastUsage = event.message.usage
-            if (event.message.telemetry) lastTelemetry = event.message.telemetry
+            if (event.message.model) turnLastModel = event.message.model
+            if (event.message.usage) {
+              turnUsage = turnUsage ? addTokenUsage(turnUsage, event.message.usage) : { ...event.message.usage }
+              turnCallCount += 1
+              turnCostUsd += estimateTokenCostUsd(event.message.usage, event.message.model ?? turnLastModel) ?? 0
+            }
+            if (event.message.telemetry) {
+              const tel = event.message.telemetry
+              const prevDur = turnTelemetry?.durationMs ?? 0
+              const ttftMs = turnTelemetry?.ttftMs ?? (tel.ttftMs && tel.ttftMs > 0 ? tel.ttftMs : undefined)
+              let tps = tel.tokensPerSec ?? turnTelemetry?.tokensPerSec
+              if (tel.tokensPerSec && tel.tokensPerSec > 0 && event.message.usage?.outputTokens) {
+                turnWeightedOut += event.message.usage.outputTokens
+                turnWeightedGenMs += (event.message.usage.outputTokens / tel.tokensPerSec) * 1000
+                if (turnWeightedGenMs > 0) {
+                  tps = Math.round((turnWeightedOut / (turnWeightedGenMs / 1000)) * 10) / 10
+                }
+              }
+              turnTelemetry = {
+                durationMs: prevDur + Math.max(0, tel.durationMs || 0),
+                ...(ttftMs !== undefined ? { ttftMs } : {}),
+                ...(tps !== undefined && tps > 0 ? { tokensPerSec: tps } : {}),
+              }
+            }
+          } else if (event.message.role === 'tool' && event.message.subagentUsage) {
+            turnUsage = turnUsage
+              ? addTokenUsage(turnUsage, event.message.subagentUsage)
+              : { ...event.message.subagentUsage }
+            turnCallCount += Math.max(1, event.message.subagentCalls ?? 1)
+            turnCostUsd += estimateTokenCostUsd(event.message.subagentUsage, turnLastModel) ?? 0
           }
           break
 
@@ -595,13 +675,26 @@ export function createRenderer(opts: CliRendererOptions = {}): CliRenderer {
           closeThinking()
           closeTextLine()
           if (event.reason === 'max_rounds') {
-            stderr.write(`${palette.yellow('! Reached maximum tool call rounds for this turn.')}\n`)
+            stderr.write(`${palette.yellow('! Reached maximum tool call rounds for this turn. Type /continue to keep going.')}\n`)
           } else if (event.reason === 'truncated') {
-            stderr.write(`${palette.yellow(`! Response truncated (${event.truncation ?? 'limit'}).`)}\n`)
+            stderr.write(`${palette.yellow(`! Response truncated (${event.truncation ?? 'limit'}). Type /continue to resume.`)}\n`)
           }
           const durationMs = turnStartedAt > 0 ? Date.now() - turnStartedAt : undefined
-          if (lastUsage && stderrTty) {
-            stderr.write(`${formatUsageLine(lastUsage, palette, durationMs, toolCallCount, lastTelemetry)}\n`)
+          if (turnUsage && stderrTty && isUsageTelemetryEnabled()) {
+            stderr.write(
+              `${formatUsageLine(
+                turnUsage,
+                palette,
+                durationMs,
+                toolCallCount,
+                turnTelemetry,
+                turnCallCount,
+                turnCostUsd > 0 ? turnCostUsd : undefined,
+              )}\n`,
+            )
+          }
+          if (stderrTty && (event.reason === 'error' || (durationMs !== undefined && durationMs >= 10_000))) {
+            stderr.write('\x07')
           }
           break
         }

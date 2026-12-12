@@ -22,6 +22,7 @@ import { invalidateWorkspaceFilesCache } from '../core/tools/files.ts'
 import { createGitWorktree, getGitChanges, getGitRepoStatus } from '../core/tools/git.ts'
 import { SkillsManager } from '../core/tools/skills.ts'
 import { newId } from '../core/store.ts'
+import { derivePlanFromMessages } from '../shared/plan.ts'
 import { isLocalProviderUrl, resolveConversationTarget } from '../shared/orchestrator.ts'
 import type {
   AgentEvent,
@@ -39,6 +40,8 @@ import type {
 } from '../shared/types.ts'
 import { normalizeAgentMode } from '../shared/types.ts'
 import { CliSecretStore, createCliHostCall, openExternalUrl, resolveCliHome } from './secrets.ts'
+
+export type CliApprovalOutcome = ApprovalDecision | { decision: ApprovalDecision; feedback?: string }
 
 export interface CliRuntimeOptions {
   homeDir?: string
@@ -100,7 +103,7 @@ export class CliRuntime {
   private connectMcpFlag: boolean
   private deferMcpFlag: boolean
   private eventListeners = new Set<(ev: AgentEvent) => void>()
-  private approvalHandler: ((req: ApprovalRequest) => Promise<ApprovalDecision>) | undefined
+  private approvalHandler: ((req: ApprovalRequest) => Promise<CliApprovalOutcome>) | undefined
   private initialized = false
   private disposed = false
 
@@ -256,7 +259,13 @@ export class CliRuntime {
         this.agent.approve(ev.request.approvalId, 'allow')
       } else if (this.approvalHandler) {
         void this.approvalHandler(ev.request)
-          .then((decision) => this.agent.approve(ev.request.approvalId, decision))
+          .then((outcome) => {
+            if (typeof outcome === 'string') {
+              this.agent.approve(ev.request.approvalId, outcome)
+            } else {
+              this.agent.approve(ev.request.approvalId, outcome.decision, outcome.feedback)
+            }
+          })
           .catch(() => this.agent.approve(ev.request.approvalId, 'deny'))
       } else {
         this.agent.approve(ev.request.approvalId, 'deny')
@@ -274,7 +283,7 @@ export class CliRuntime {
     return () => this.eventListeners.delete(listener)
   }
 
-  setApprovalHandler(handler: ((req: ApprovalRequest) => Promise<ApprovalDecision>) | undefined): void {
+  setApprovalHandler(handler: ((req: ApprovalRequest) => Promise<CliApprovalOutcome>) | undefined): void {
     this.approvalHandler = handler
   }
 
@@ -601,7 +610,46 @@ export class CliRuntime {
     }
   }
 
-  async undoLastTurn(conversationId: string): Promise<{ conversation: Conversation; revertedFiles: string[] }> {
+  async previewUndoLastTurn(conversationId: string): Promise<{
+    messageIndex: number
+    draftText: string
+    removedMessages: number
+    revertibleFiles: string[]
+    hadShellCommands: boolean
+  }> {
+    const conversation = await this.chats.get(conversationId)
+    if (!conversation) throw new Error(`No conversation found with id "${conversationId}".`)
+    let lastUserIdx = -1
+    for (let i = conversation.messages.length - 1; i >= 0; i--) {
+      const m = conversation.messages[i]
+      if (m?.role === 'user' && !m.isSummary) {
+        lastUserIdx = i
+        break
+      }
+    }
+    if (lastUserIdx < 0) throw new Error('Nothing to undo in this conversation yet.')
+    const target = conversation.messages[lastUserIdx]
+    const draftText = target?.role === 'user' ? target.text : ''
+    const slice = conversation.messages.slice(lastUserIdx)
+    const hadShellCommands = slice.some(
+      (m) =>
+        m.role === 'assistant' &&
+        m.toolCalls.some((tc) => tc.name === 'run_command' || tc.name === 'start_background'),
+    )
+    const revertibleFiles = await this.checkpoints.previewRewind(conversationId, lastUserIdx)
+    return {
+      messageIndex: lastUserIdx,
+      draftText,
+      removedMessages: slice.length,
+      revertibleFiles,
+      hadShellCommands,
+    }
+  }
+
+  async undoLastTurn(
+    conversationId: string,
+    revertFiles = true,
+  ): Promise<{ conversation: Conversation; revertedFiles: string[]; draftText: string }> {
     if (this.agent.busy(conversationId)) {
       throw new Error('Stop the active response before undoing.')
     }
@@ -618,12 +666,27 @@ export class CliRuntime {
     }
     if (lastUserIdx < 0) throw new Error('Nothing to undo in this conversation yet.')
 
+    const target = conversation.messages[lastUserIdx]
+    const draftText = target?.role === 'user' ? target.text : ''
     const ws = conversation.workspace ?? this.workspace
-    const revertedFiles = ws ? await this.checkpoints.rewindToTurn(conversationId, ws, lastUserIdx) : []
+    const revertedFiles = revertFiles && ws ? await this.checkpoints.rewindToTurn(conversationId, ws, lastUserIdx) : []
     if (ws && revertedFiles.length > 0) invalidateWorkspaceFilesCache(ws)
     conversation.messages = conversation.messages.slice(0, lastUserIdx)
+    if (
+      conversation.planClearedMessageCount !== undefined &&
+      conversation.messages.length < conversation.planClearedMessageCount
+    ) {
+      delete conversation.planClearedMessageCount
+      delete conversation.planStopped
+    }
+    const rewoundPlan = derivePlanFromMessages(
+      conversation.messages,
+      conversation.planClearedMessageCount ?? 0,
+    )
+    if (rewoundPlan) conversation.plan = rewoundPlan
+    else delete conversation.plan
     await this.chats.save(conversation)
-    return { conversation, revertedFiles }
+    return { conversation, revertedFiles, draftText }
   }
 
   async listChanges(conversationId?: string): Promise<FileChangeEntry[]> {

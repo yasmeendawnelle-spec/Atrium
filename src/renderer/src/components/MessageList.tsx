@@ -1,7 +1,14 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronRight, Code2, Copy, GitBranch, Globe, Layers, ListChecks, Pencil, Play, RotateCcw, Sparkles, Undo2 } from 'lucide-react'
+import { AlertCircle, Check, CheckCircle2, ChevronRight, Clock, Code2, Copy, GitBranch, Globe, KeyRound, Layers, ListChecks, Minimize2, Pencil, Play, RotateCcw, Sparkles, Undo2, UserCircle2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import type { DocumentAttachment, ImageAttachment, Message, OrchestratorPhase, ResponseTelemetry, TokenUsage } from '@shared/types.ts'
+import {
+  hasEnabledPluginFeature,
+  type DocumentAttachment,
+  type ImageAttachment,
+  type Message,
+  type OrchestratorPhase,
+} from '@shared/types.ts'
+import { aggregateTurnUsage, formatCostUsd, type TurnUsageSummary } from '@shared/usage.ts'
 import { parsePlanInput, UPDATE_PLAN_TOOL_NAME } from '@shared/plan.ts'
 import { useFeatureText } from '../locales/features.ts'
 import { splitMessageSegments, type ParsedArtifact } from '../lib/artifacts.ts'
@@ -32,7 +39,7 @@ const Reasoning = memo(function Reasoning({ text, open, active }: { text: string
       </button>
       <div className={`reasoning-expand${isOpen ? ' open' : ''}`} aria-hidden={!isOpen}>
         <div className="reasoning-expand-inner">
-          <div className="reasoning-text">{text}</div>
+          {isOpen && <div className="reasoning-text">{text}</div>}
         </div>
       </div>
     </div>
@@ -87,21 +94,23 @@ function AssistantHead({
 }
 
 function formatTokenCount(n: number): string {
-  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n)
+  const clean = Math.max(0, Math.round(n))
+  if (clean >= 1_000_000) {
+    return `${(clean / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`
+  }
+  return clean >= 1000 ? `${(clean / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(clean)
 }
 
 function AssistantActions({
   text,
   onRegenerate,
   onFork,
-  usage,
-  telemetry,
+  turnUsage,
 }: {
   text: string
   onRegenerate?: () => void
   onFork?: () => void
-  usage?: TokenUsage
-  telemetry?: ResponseTelemetry
+  turnUsage?: TurnUsageSummary
 }) {
   const { t } = useTranslation()
   const ft = useFeatureText()
@@ -114,12 +123,47 @@ function AssistantActions({
     })
   }
 
-  // `usage.inputTokens` already represents total input tokens across all providers (Anthropic, OpenAI, Responses).
-  const cacheDenom = Math.max(usage?.inputTokens ?? 0, usage?.cacheReadTokens ?? 0)
-  const cachePct =
-    usage?.cacheReadTokens && cacheDenom > 0
-      ? Math.min(100, Math.round((usage.cacheReadTokens / cacheDenom) * 100))
-      : 0
+  const hasTokens = Boolean(turnUsage && (turnUsage.inputTokens > 0 || turnUsage.outputTokens > 0))
+  const totalCalls = turnUsage ? turnUsage.modelCalls + turnUsage.subagentCalls : 0
+  const telemetry = turnUsage?.telemetry
+  const costLabel = formatCostUsd(turnUsage?.estimatedCostUsd)
+
+  let usageTooltip: string | undefined
+  if (turnUsage && hasTokens) {
+    const fmtInt = (n: number) => Math.max(0, Math.round(n)).toLocaleString()
+    const lines: string[] = [
+      turnUsage.subagentCalls > 0
+        ? t('chat.usageTooltipHeaderSub', { calls: totalCalls, sub: turnUsage.subagentCalls })
+        : t('chat.usageTooltipHeader', { calls: Math.max(1, totalCalls) }),
+      t('chat.usageTooltipInput', {
+        total: fmtInt(turnUsage.inputTokens),
+        uncached: fmtInt(turnUsage.uncachedInputTokens),
+        read: fmtInt(turnUsage.cacheReadTokens),
+        pct: turnUsage.cacheHitRate,
+        writePart:
+          turnUsage.cacheWriteTokens > 0
+            ? t('chat.usageTooltipWritePart', { write: fmtInt(turnUsage.cacheWriteTokens) })
+            : '',
+      }),
+      t('chat.usageTooltipOutput', { total: fmtInt(turnUsage.outputTokens) }),
+    ]
+    if (costLabel) {
+      lines.push(t('chat.usageTooltipCost', { cost: costLabel }))
+    }
+    if (turnUsage.subagentCalls > 0) {
+      lines.push(
+        t('chat.usageTooltipSubagent', {
+          in: fmtInt(turnUsage.subagentInputTokens),
+          out: fmtInt(turnUsage.subagentOutputTokens),
+          cachePart:
+            turnUsage.subagentCacheReadTokens > 0
+              ? t('chat.usageTooltipSubCache', { read: fmtInt(turnUsage.subagentCacheReadTokens) })
+              : '',
+        }),
+      )
+    }
+    usageTooltip = lines.join('\n')
+  }
 
   return (
     <div className="msg-actions">
@@ -141,11 +185,8 @@ function AssistantActions({
           <span>{t('chat.fork')}</span>
         </button>
       )}
-      {(usage || telemetry) && (
-        <span
-          className="msg-usage"
-          title={usage ? `${usage.inputTokens} in / ${usage.outputTokens} out` : undefined}
-        >
+      {(hasTokens || telemetry) && (
+        <span className="msg-usage" title={usageTooltip}>
           {telemetry?.tokensPerSec !== undefined && telemetry.tokensPerSec > 0 && (
             <span className="msg-telemetry-pill" title={ft('telemetry.tpsTitle')}>
               {telemetry.tokensPerSec.toFixed(1)} tok/s
@@ -161,11 +202,16 @@ function AssistantActions({
               {(telemetry.durationMs / 1000).toFixed(1)}s
             </span>
           )}
-          {usage && (
+          {turnUsage && hasTokens && (
             <span>
               {telemetry?.durationMs ? ' · ' : ''}
-              {formatTokenCount(usage.inputTokens)} in · {formatTokenCount(usage.outputTokens)} out
-              {cachePct > 0 ? ` · ${t('chat.cached', { pct: cachePct })}` : ''}
+              {formatTokenCount(turnUsage.inputTokens)} in · {formatTokenCount(turnUsage.outputTokens)} out
+              {turnUsage.cacheHitRate > 0 ? ` · ${t('chat.cached', { pct: turnUsage.cacheHitRate })}` : ''}
+              {turnUsage.cacheWriteTokens > 0
+                ? ` · ${t('chat.cacheWriteShort', { count: formatTokenCount(turnUsage.cacheWriteTokens) })}`
+                : ''}
+              {totalCalls > 1 ? ` · ${t('chat.usageCalls', { count: totalCalls })}` : ''}
+              {costLabel ? ` · ${costLabel}` : ''}
             </span>
           )}
         </span>
@@ -445,6 +491,7 @@ const SavedAssistantRow = memo(function SavedAssistantRow({
   liveTools,
   latestPlanCallIds,
   turnBusy,
+  turnUsage,
   fencedArtifacts,
   activeArtifactUid,
   onOpenArtifact,
@@ -468,6 +515,7 @@ const SavedAssistantRow = memo(function SavedAssistantRow({
   liveTools: LiveTurn['tools']
   latestPlanCallIds: Set<string>
   turnBusy: boolean
+  turnUsage?: TurnUsageSummary
   fencedArtifacts: ParsedArtifact[]
   activeArtifactUid?: string | null
   onOpenArtifact?: (uid: string) => void
@@ -529,13 +577,12 @@ const SavedAssistantRow = memo(function SavedAssistantRow({
           </button>
         </div>
       )}
-      {endOfTurn && (canAct || showFork || Boolean(m.usage || m.telemetry)) && (
+      {endOfTurn && (canAct || showFork || Boolean(turnUsage)) && (
         <AssistantActions
           text={m.text}
           onRegenerate={canAct ? onRegenerate : undefined}
           onFork={showFork ? () => onFork?.(index) : undefined}
-          usage={m.usage}
-          telemetry={m.telemetry}
+          turnUsage={turnUsage}
         />
       )}
     </div>
@@ -583,6 +630,167 @@ const StreamingTurn = memo(function StreamingTurn({
   )
 })
 
+const EXPLORE_TOOLS = new Set([
+  'read_file',
+  'list_dir',
+  'search',
+  'web_search',
+  'web_fetch',
+  'load_skill',
+  'mcp_search_tools',
+])
+
+const INITIAL_VISIBLE_MESSAGES = 60
+const LOAD_MORE_STEP = 60
+
+function isExploreOnlyAssistant(
+  m: Message,
+  liveTools: LiveTurn['tools'],
+): m is Extract<Message, { role: 'assistant' }> {
+  if (m.role !== 'assistant') return false
+  if (m.text.trim()) return false
+  if (m.toolCalls.length === 0) return false
+  return m.toolCalls.every((tc) => {
+    if (!EXPLORE_TOOLS.has(tc.name)) return false
+    const st = liveTools[tc.id]?.status
+    return st !== 'awaiting_approval'
+  })
+}
+
+const ExplorationGroup = memo(function ExplorationGroup({
+  rows,
+  results,
+  liveTools,
+  turnStart,
+  modelName,
+  onPreviewImage,
+}: {
+  rows: Array<{ msg: AssistantMsg; index: number }>
+  results: Map<string, ToolMessage>
+  liveTools: LiveTurn['tools']
+  turnStart: boolean
+  modelName?: string
+  onPreviewImage: (img: ImageAttachment) => void
+}) {
+  const ft = useFeatureText()
+  const [open, setOpen] = useState(false)
+  let reads = 0
+  let searches = 0
+  let lists = 0
+  let webs = 0
+  let others = 0
+  let anyRunning = false
+  let anyError = false
+  const allCalls: Array<{ call: AssistantMsg['toolCalls'][number]; msgIdx: number }> = []
+  for (const { msg, index } of rows) {
+    for (const tc of msg.toolCalls) {
+      allCalls.push({ call: tc, msgIdx: index })
+      if (tc.name === 'read_file') reads++
+      else if (tc.name === 'search') searches++
+      else if (tc.name === 'list_dir') lists++
+      else if (tc.name === 'web_search' || tc.name === 'web_fetch') webs++
+      else others++
+      const res = results.get(tc.id)
+      const st = res ? (res.isError ? 'error' : 'done') : (liveTools[tc.id]?.status ?? 'running')
+      if (st === 'running') anyRunning = true
+      if (st === 'error') anyError = true
+    }
+  }
+  const parts: string[] = []
+  if (reads) parts.push(ft('tools.readCount', { count: reads }))
+  if (searches) parts.push(ft('tools.searchCount', { count: searches }))
+  if (lists) parts.push(ft('tools.listCount', { count: lists }))
+  if (webs) parts.push(ft('tools.webCount', { count: webs }))
+  if (others) parts.push(ft('tools.otherCount', { count: others }))
+  const firstMsg = rows[0]!.msg
+
+  return (
+    <div data-msg-idx={rows[0]!.index} className="msg msg-assistant explore-group-msg">
+      {turnStart && (
+        <AssistantHead
+          modelName={firstMsg.model ?? modelName}
+          isPlan={firstMsg.mode === 'plan'}
+          orchestratorPhase={firstMsg.orchestratorPhase}
+        />
+      )}
+      <div className={`explore-group${open ? ' open' : ''}${anyRunning ? ' is-running' : ''}${anyError ? ' is-error' : ''}`}>
+        <button
+          type="button"
+          className="explore-group-head"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+        >
+          <ChevronRight size={13} className={`chev${open ? ' open' : ''}`} />
+          {anyRunning ? (
+            <Oculus state="tool" size={14} />
+          ) : anyError ? (
+            <AlertCircle size={14} className="explore-group-icon is-error" />
+          ) : (
+            <CheckCircle2 size={14} className="explore-group-icon is-done" />
+          )}
+          <span className="explore-group-title">{ft('tools.exploredSummary', { parts: parts.join(' · ') })}</span>
+          <span className="explore-group-count">{ft('tools.stepsCount', { count: allCalls.length })}</span>
+        </button>
+        {open && (
+          <div className="explore-group-body">
+            {rows.map(({ msg, index }) => (
+              <div key={index} className="explore-group-step">
+                {msg.reasoning && <Reasoning text={msg.reasoning} open={false} />}
+                {msg.toolCalls.map((call) => {
+                  const result = results.get(call.id)
+                  const liveStatus = liveTools[call.id]
+                  const status = result
+                    ? result.isError
+                      ? liveStatus?.status === 'denied'
+                        ? 'denied'
+                        : 'error'
+                      : 'done'
+                    : (liveStatus?.status ?? 'running')
+                  return (
+                    <ToolRow
+                      key={call.id}
+                      call={call}
+                      status={status}
+                      output={result?.output ?? liveStatus?.output}
+                      images={result?.images ?? liveStatus?.images}
+                      onPreviewImage={onPreviewImage}
+                      defaultOpen={false}
+                    />
+                  )
+                })}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+})
+
+function RetryWaitBanner({ retryWait }: { retryWait: NonNullable<LiveTurn['retryWait']> }) {
+  const ft = useFeatureText()
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 500)
+    return () => window.clearInterval(timer)
+  }, [retryWait.startedAt, retryWait.attempt])
+  const remainingSec = Math.max(1, Math.ceil((retryWait.startedAt + retryWait.delayMs - now) / 1000))
+  return (
+    <div className="msg-note-row retry-wait-banner" role="status">
+      <Clock size={14} className="retry-wait-icon" />
+      <span>
+        {ft('retry.waiting', {
+          reason: retryWait.reason,
+          seconds: remainingSec,
+          attempt: retryWait.attempt,
+          max: retryWait.maxAttempts,
+        })}
+      </span>
+    </div>
+  )
+}
+
 export const MessageList = memo(function MessageList({
   chatId = null,
   messages,
@@ -599,6 +807,9 @@ export const MessageList = memo(function MessageList({
   onEditUser,
   onRewind,
   onFork,
+  onOpenModelSettings,
+  onOpenAccount,
+  onCompactAndRetry,
 }: {
   chatId?: string | null
   messages: Message[]
@@ -615,15 +826,31 @@ export const MessageList = memo(function MessageList({
   onEditUser?: (messageIndex: number, nextText: string) => void | Promise<void>
   onRewind?: (messageIndex: number) => void
   onFork?: (messageIndex: number) => void
+  onOpenModelSettings?: () => void
+  onOpenAccount?: () => void
+  onCompactAndRetry?: () => void
 }) {
   const { t } = useTranslation()
+  const ft = useFeatureText()
   const defaultView = useStore((s) => s.settings?.defaultTranscriptView ?? 'normal')
   const defaultReasoningOpen = defaultView === 'thinking' || defaultView === 'verbose'
   const defaultToolsOpen = defaultView === 'verbose'
   const [previewImg, setPreviewImg] = useState<ImageAttachment | null>(null)
   const [previewDoc, setPreviewDoc] = useState<DocumentAttachment | null>(null)
   const [editingIdx, setEditingIdx] = useState<number | null>(null)
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_MESSAGES)
   const needle = searchQuery?.trim().toLowerCase() ?? ''
+
+  useEffect(() => {
+    setVisibleLimit(INITIAL_VISIBLE_MESSAGES)
+  }, [chatId])
+
+  useEffect(() => {
+    if (activeSearchMatchIndex !== null && activeSearchMatchIndex !== undefined) {
+      const needed = messages.length - activeSearchMatchIndex + 4
+      if (needed > visibleLimit) setVisibleLimit(needed)
+    }
+  }, [activeSearchMatchIndex, messages.length, visibleLimit])
 
   const cbRef = useRef({ onOpenArtifact, onRegenerate, onApprovePlan, onEditUser, onRewind, onFork })
   cbRef.current = { onOpenArtifact, onRegenerate, onApprovePlan, onEditUser, onRewind, onFork }
@@ -671,6 +898,23 @@ export const MessageList = memo(function MessageList({
     return { latestPlanCallIds: ids, lastUserIdx: latestUser }
   }, [messages, results])
 
+  const showUsageTelemetry = useStore((s) => hasEnabledPluginFeature(s.plugins, 'usage-telemetry'))
+
+  const turnUsageByEndIdx = useMemo(() => {
+    const map = new Map<number, TurnUsageSummary>()
+    if (!showUsageTelemetry) return map
+    for (let idx = 0; idx < messages.length; idx++) {
+      const cur = messages[idx]
+      if (!cur || cur.role !== 'assistant') continue
+      const next = messages[idx + 1]
+      if (!next || next.role === 'user') {
+        const agg = aggregateTurnUsage(messages, idx, modelName)
+        if (agg) map.set(idx, agg)
+      }
+    }
+    return map
+  }, [messages, modelName, showUsageTelemetry])
+
   const fencedByMsg = useMemo(() => {
     const map = new Map<number, ParsedArtifact[]>()
     for (const art of artifacts) {
@@ -702,9 +946,90 @@ export const MessageList = memo(function MessageList({
           lastSavedAssistant.model !== live.orchestrator.model),
     )
 
+  const startIndex = useMemo(() => {
+    if (needle || messages.length <= visibleLimit + 15) return 0
+    let idx = Math.max(0, messages.length - visibleLimit)
+    while (idx > 0 && messages[idx]?.role !== 'user') idx--
+    return idx
+  }, [messages, visibleLimit, needle])
+
+  const renderedEntries = useMemo(() => {
+    const out: Array<
+      | { kind: 'message'; index: number }
+      | { kind: 'explore_group'; rows: Array<{ msg: AssistantMsg; index: number }>; turnStart: boolean }
+    > = []
+    let i = startIndex
+    while (i < messages.length) {
+      const m = messages[i]!
+      if (m.role === 'tool') {
+        i++
+        continue
+      }
+      if (!defaultToolsOpen && !needle && isExploreOnlyAssistant(m, live.tools)) {
+        const groupRows: Array<{ msg: AssistantMsg; index: number }> = []
+        let totalCalls = 0
+        const firstIdx = i
+        let j = i
+        while (j < messages.length) {
+          const cur = messages[j]!
+          if (cur.role === 'tool') {
+            j++
+            continue
+          }
+          if (isExploreOnlyAssistant(cur, live.tools)) {
+            groupRows.push({ msg: cur, index: j })
+            totalCalls += cur.toolCalls.length
+            j++
+            continue
+          }
+          break
+        }
+        if (totalCalls >= 3) {
+          const prev = messages[firstIdx - 1]
+          const turnStart = !prev || prev.role === 'user'
+          out.push({ kind: 'explore_group', rows: groupRows, turnStart })
+          i = j
+          continue
+        }
+      }
+      out.push({ kind: 'message', index: i })
+      i++
+    }
+    return out
+  }, [messages, startIndex, defaultToolsOpen, needle, live.tools])
+
   return (
     <div className="messages">
-      {messages.map((m, i) => {
+      {startIndex > 0 && (
+        <div className="msg-window-banner">
+          <button
+            type="button"
+            className="btn btn-small"
+            onClick={() => setVisibleLimit((v) => v + LOAD_MORE_STEP)}
+          >
+            {ft('chat.loadEarlier', { count: startIndex })}
+          </button>
+          <span className="msg-window-hint">
+            {ft('chat.showingLatest', { shown: messages.length - startIndex, total: messages.length })}
+          </span>
+        </div>
+      )}
+      {renderedEntries.map((entry) => {
+        if (entry.kind === 'explore_group') {
+          return (
+            <ExplorationGroup
+              key={`eg-${entry.rows[0]!.index}`}
+              rows={entry.rows}
+              results={results}
+              liveTools={live.tools}
+              turnStart={entry.turnStart}
+              modelName={modelName}
+              onPreviewImage={setPreviewImg}
+            />
+          )
+        }
+        const i = entry.index
+        const m = messages[i]!
         if (m.role === 'user') {
           const hit = Boolean(needle && m.text.toLowerCase().includes(needle))
           return (
@@ -748,7 +1073,18 @@ export const MessageList = memo(function MessageList({
         const canAct = Boolean(m.text.trim()) && isLastMsg && !live.busy
         const showFork = Boolean(onFork && endOfTurn && !live.busy && m.text.trim())
         const hasPendingTool = !results.has(m.toolCalls[0]?.id ?? '') && m.toolCalls.some((c) => !results.has(c.id))
-        const hit = Boolean(needle && m.text.toLowerCase().includes(needle))
+        const hit = Boolean(
+          needle &&
+            (m.text.toLowerCase().includes(needle) ||
+              (m.reasoning ?? '').toLowerCase().includes(needle) ||
+              m.toolCalls.some((tc) => {
+                const res = results.get(tc.id)
+                return (
+                  tc.name.toLowerCase().includes(needle) ||
+                  (res?.output ?? '').toLowerCase().includes(needle)
+                )
+              })),
+        )
         return (
           <SavedAssistantRow
             key={i}
@@ -767,6 +1103,7 @@ export const MessageList = memo(function MessageList({
             liveTools={hasPendingTool ? live.tools : EMPTY_LIVE_TOOLS}
             latestPlanCallIds={latestPlanCallIds}
             turnBusy={live.busy && i > lastUserIdx}
+            turnUsage={endOfTurn ? turnUsageByEndIdx.get(i) : undefined}
             fencedArtifacts={fencedByMsg.get(i) ?? EMPTY_ARTIFACTS}
             activeArtifactUid={activeArtifactUid}
             onOpenArtifact={stableOpenArtifact}
@@ -788,6 +1125,7 @@ export const MessageList = memo(function MessageList({
         activeArtifactUid={activeArtifactUid}
         onOpenArtifact={stableOpenArtifact}
       />
+      {live.retryWait && live.busy && <RetryWaitBanner retryWait={live.retryWait} />}
       {live.compacting?.active && (
         <div className="msg-note-row compacting-banner">
           <Layers size={14} className="spin-slow" />
@@ -799,6 +1137,30 @@ export const MessageList = memo(function MessageList({
           <span>{live.error}</span>
           {!live.busy && (
             <div className="msg-row-actions">
+              {live.errorKind === 'context_overflow' && onCompactAndRetry && (
+                <button type="button" className="btn btn-small btn-primary" onClick={onCompactAndRetry}>
+                  <Minimize2 size={12} />
+                  <span>{ft('error.compactRetry')}</span>
+                </button>
+              )}
+              {(live.errorKind === 'auth' || live.errorKind === 'not_found') && onOpenModelSettings && (
+                <button type="button" className="btn btn-small btn-primary" onClick={onOpenModelSettings}>
+                  <KeyRound size={12} />
+                  <span>{ft('error.openModelSettings')}</span>
+                </button>
+              )}
+              {(live.errorKind === 'quota' || live.errorKind === 'rate_limit') && onOpenAccount && (
+                <button type="button" className="btn btn-small" onClick={onOpenAccount}>
+                  <UserCircle2 size={12} />
+                  <span>{ft('error.openAccount')}</span>
+                </button>
+              )}
+              {(live.errorKind === 'quota' || live.errorKind === 'rate_limit') && onOpenModelSettings && (
+                <button type="button" className="btn btn-small" onClick={onOpenModelSettings}>
+                  <KeyRound size={12} />
+                  <span>{ft('error.openModelSettings')}</span>
+                </button>
+              )}
               {onContinue && lastSaved?.role === 'assistant' && (
                 <button type="button" className="btn btn-small btn-primary" onClick={onContinue}>
                   <Play size={12} />

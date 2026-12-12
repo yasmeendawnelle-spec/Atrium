@@ -352,6 +352,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows.Automation;
 
 public class AtriumWinInfo {
   public string hwnd;
@@ -365,6 +366,16 @@ public class AtriumWinInfo {
   public bool minimized;
   public bool maximized;
   public bool foreground;
+}
+
+public class AtriumElementInfo {
+  public string role;
+  public string name;
+  public int x;
+  public int y;
+  public int width;
+  public int height;
+  public string windowTitle;
 }
 
 public static class AtriumDesktopHost {
@@ -406,6 +417,8 @@ public static class AtriumDesktopHost {
   const uint KEYEVENTF_KEYUP = 0x0002;
   const uint KEYEVENTF_UNICODE = 0x0004;
 
+  const uint WM_SETCURSOR = 0x0020;
+  const uint WM_MOUSEACTIVATE = 0x0021;
   const uint WM_NCHITTEST = 0x0084;
   const uint WM_SYSCOMMAND = 0x0112;
   const uint WM_NCLBUTTONDOWN = 0x00A1;
@@ -425,12 +438,19 @@ public static class AtriumDesktopHost {
   const int MK_RBUTTON = 0x0002;
   const int MK_MBUTTON = 0x0010;
 
+  const int HTTRANSPARENT = -1;
+  const int HTNOWHERE = 0;
   const int HTCLIENT = 1;
   const int HTCAPTION = 2;
   const int HTMINBUTTON = 8;
   const int HTMAXBUTTON = 9;
   const int HTCLOSE = 20;
   const int SC_CLOSE = 0xF060;
+
+  const int GWL_EXSTYLE = -20;
+  const int WS_EX_TRANSPARENT = 0x00000020;
+  const int WS_EX_TOOLWINDOW = 0x00000080;
+  const int DWMWA_CLOAKED = 14;
 
   const uint CWP_SKIPINVISIBLE = 0x0001;
   const uint CWP_SKIPDISABLED = 0x0002;
@@ -460,6 +480,7 @@ public static class AtriumDesktopHost {
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
   delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hWnd);
   [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hWnd);
@@ -517,17 +538,219 @@ public static class AtriumDesktopHost {
     }
   }
 
-  static IntPtr ResolveTargetWindow(POINT screenPt) {
-    IntPtr cur = WindowFromPoint(screenPt);
-    if (cur == IntPtr.Zero) return IntPtr.Zero;
+  static string GetWindowTitleText(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return "";
+    try {
+      int len = GetWindowTextLength(hWnd);
+      if (len <= 0) return "";
+      StringBuilder sb = new StringBuilder(len + 1);
+      GetWindowText(hWnd, sb, sb.Capacity);
+      return sb.ToString().Trim();
+    } catch {
+      return "";
+    }
+  }
+
+  static bool IsAtriumOverlayWindow(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return false;
+    string title = GetWindowTitleText(hWnd);
+    if (string.Equals(title, "Atrium Virtual Cursor", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(title, "Atrium HUD", StringComparison.OrdinalIgnoreCase)) {
+      return true;
+    }
+    IntPtr root = GetAncestor(hWnd, GA_ROOT);
+    if (root != IntPtr.Zero && root != hWnd) {
+      string rootTitle = GetWindowTitleText(root);
+      if (string.Equals(rootTitle, "Atrium Virtual Cursor", StringComparison.OrdinalIgnoreCase) ||
+          string.Equals(rootTitle, "Atrium HUD", StringComparison.OrdinalIgnoreCase)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool IsClickableTopLevel(IntPtr hWnd) {
+    if (!IsWindowVisible(hWnd) || IsIconic(hWnd) || !IsWindowEnabled(hWnd)) return false;
+    int cloaked = 0;
+    if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0) return false;
+    int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+    if ((exStyle & WS_EX_TRANSPARENT) != 0) return false;
+    if (IsAtriumOverlayWindow(hWnd)) return false;
+    return true;
+  }
+
+  static IntPtr DescendChildWindow(IntPtr cur, POINT screenPt) {
     for (int depth = 0; depth < 16; depth++) {
       POINT clientPt = screenPt;
       if (!ScreenToClient(cur, ref clientPt)) break;
       IntPtr child = ChildWindowFromPointEx(cur, clientPt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
       if (child == IntPtr.Zero || child == cur) break;
+      if (IsAtriumOverlayWindow(child)) break;
       cur = child;
     }
     return cur;
+  }
+
+  // Walk top-level windows in Z-order and explicitly skip Atrium virtual cursor/HUD and
+  // click-through/cloaked overlays before descending into child HWNDs.
+  static IntPtr ResolveTargetWindow(POINT screenPt) {
+    IntPtr screenLParam = MakeLParam(screenPt.X, screenPt.Y);
+    IntPtr matchedTop = IntPtr.Zero;
+    EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+      if (!IsClickableTopLevel(hWnd)) return true;
+      RECT r;
+      if (!GetWindowRect(hWnd, out r)) return true;
+      if (screenPt.X < r.Left || screenPt.X >= r.Right || screenPt.Y < r.Top || screenPt.Y >= r.Bottom) return true;
+      IntPtr hitRes;
+      IntPtr hitOk = SendMessageTimeout(hWnd, WM_NCHITTEST, IntPtr.Zero, screenLParam, SMTO_ABORTIFHUNG, 60, out hitRes);
+      if (hitOk != IntPtr.Zero) {
+        int hit = hitRes.ToInt32();
+        if (hit == HTTRANSPARENT || hit == HTNOWHERE) return true;
+      }
+      matchedTop = hWnd;
+      return false;
+    }, IntPtr.Zero);
+
+    if (matchedTop != IntPtr.Zero) {
+      return DescendChildWindow(matchedTop, screenPt);
+    }
+
+    IntPtr cur = WindowFromPoint(screenPt);
+    if (cur == IntPtr.Zero || IsAtriumOverlayWindow(cur)) return IntPtr.Zero;
+    return DescendChildWindow(cur, screenPt);
+  }
+
+  public static string[] ResolvePointInfo(int x, int y) {
+    Init();
+    POINT pt;
+    pt.X = x;
+    pt.Y = y;
+    IntPtr target = ResolveTargetWindow(pt);
+    if (target == IntPtr.Zero) return new string[] { "0", "" };
+    IntPtr root = GetAncestor(target, GA_ROOT);
+    if (root == IntPtr.Zero) root = target;
+    return new string[] { target.ToInt64().ToString(), GetWindowTitleText(root) };
+  }
+
+  static bool TryInvokeUiaElement(AutomationElement cur) {
+    if (cur == null) return false;
+    ControlType ct = cur.Current.ControlType;
+    if (ct == ControlType.Edit) {
+      try { cur.SetFocus(); } catch { }
+      return false; // Let PostMessage place the text caret at the exact clicked offset.
+    }
+    object pat;
+    bool isButtonLike = ct == ControlType.Button || ct == ControlType.MenuItem || ct == ControlType.Hyperlink ||
+                        ct == ControlType.SplitButton || ct == ControlType.ListItem || ct == ControlType.TreeItem ||
+                        ct == ControlType.TabItem || ct == ControlType.DataItem;
+    if (isButtonLike && cur.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) {
+      ((InvokePattern)pat).Invoke();
+      return true;
+    }
+    if ((ct == ControlType.CheckBox || ct == ControlType.Button || ct == ControlType.MenuItem || ct == ControlType.RadioButton) &&
+        cur.TryGetCurrentPattern(TogglePattern.Pattern, out pat)) {
+      ((TogglePattern)pat).Toggle();
+      return true;
+    }
+    if ((ct == ControlType.TabItem || ct == ControlType.RadioButton || ct == ControlType.ListItem || ct == ControlType.TreeItem || ct == ControlType.MenuItem) &&
+        cur.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat)) {
+      ((SelectionItemPattern)pat).Select();
+      return true;
+    }
+    if ((ct == ControlType.ComboBox || ct == ControlType.SplitButton || ct == ControlType.MenuItem || ct == ControlType.TreeItem) &&
+        cur.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
+      ExpandCollapsePattern ec = (ExpandCollapsePattern)pat;
+      if (ec.Current.ExpandCollapseState == ExpandCollapseState.Collapsed) ec.Expand();
+      else if (ec.Current.ExpandCollapseState == ExpandCollapseState.Expanded) ec.Collapse();
+      return true;
+    }
+    return false;
+  }
+
+  static AutomationElement FindInteractiveUiaInWindow(IntPtr targetTopHwnd, int x, int y) {
+    if (targetTopHwnd == IntPtr.Zero) return null;
+    AutomationElement root = AutomationElement.FromHandle(targetTopHwnd);
+    if (root == null) return null;
+    Condition interactiveCond = new OrCondition(
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TreeItem),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.SplitButton),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)
+    );
+    AutomationElementCollection all = root.FindAll(TreeScope.Descendants, interactiveCond);
+    AutomationElement best = null;
+    double bestArea = double.MaxValue;
+    int maxScan = Math.Min(all.Count, 240);
+    for (int i = 0; i < maxScan; i++) {
+      AutomationElement item = all[i];
+      if (item == null) continue;
+      if (!item.Current.IsEnabled || item.Current.IsOffscreen) continue;
+      System.Windows.Rect r = item.Current.BoundingRectangle;
+      if (r.IsEmpty || r.Width <= 0 || r.Height <= 0) continue;
+      if (x >= r.Left - 2 && x <= r.Right + 2 && y >= r.Top - 2 && y <= r.Bottom + 2) {
+        double area = r.Width * r.Height;
+        if (area < bestArea) {
+          bestArea = area;
+          best = item;
+        }
+      }
+    }
+    return best;
+  }
+
+  // Cursorless Windows UI Automation activation for modern frameworks (WPF, WinUI3, UWP,
+  // Taskbar, Settings, Explorer, accessible Electron/Chromium controls) where posted WM_LBUTTONDOWN
+  // is ignored while the physical OS mouse cursor stays elsewhere.
+  static bool TryUiaCursorlessClick(int x, int y, IntPtr targetTopHwnd) {
+    try {
+      int targetPid = 0;
+      if (targetTopHwnd != IntPtr.Zero) GetWindowThreadProcessId(targetTopHwnd, out targetPid);
+      AutomationElement el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+      bool fromPointMatchedTarget = false;
+      if (el != null) {
+        TreeWalker walker = TreeWalker.ControlViewWalker;
+        AutomationElement cur = el;
+        for (int depth = 0; depth < 4 && cur != null; depth++) {
+          int nativeHandle = cur.Current.NativeWindowHandle;
+          if (nativeHandle != 0 && IsAtriumOverlayWindow(new IntPtr(nativeHandle))) break;
+          if (targetPid != 0 && cur.Current.ProcessId != 0 && cur.Current.ProcessId != targetPid) break;
+          fromPointMatchedTarget = true;
+          if (!cur.Current.IsEnabled || cur.Current.IsOffscreen) return false;
+          System.Windows.Rect rect = cur.Current.BoundingRectangle;
+          if (rect.IsEmpty || x < rect.Left - 2 || x > rect.Right + 2 || y < rect.Top - 2 || y > rect.Bottom + 2) {
+            return false;
+          }
+          ControlType ct = cur.Current.ControlType;
+          if (ct == ControlType.Window || ct == ControlType.Pane || ct == ControlType.Document || ct == ControlType.Group || ct == ControlType.Custom) {
+            break;
+          }
+          if (TryInvokeUiaElement(cur)) return true;
+          if (ct == ControlType.Edit) return false;
+          cur = walker.GetParent(cur);
+        }
+      }
+      if (!fromPointMatchedTarget && targetTopHwnd != IntPtr.Zero) {
+        AutomationElement fallback = FindInteractiveUiaInWindow(targetTopHwnd, x, y);
+        if (fallback != null && TryInvokeUiaElement(fallback)) return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  static void PrimeWindowForMouse(IntPtr target, IntPtr topHwnd, uint downMsg) {
+    IntPtr tmp;
+    SendMessageTimeout(target, WM_MOUSEACTIVATE, topHwnd, MakeLParam(HTCLIENT, (int)downMsg), SMTO_ABORTIFHUNG, 60, out tmp);
+    SendMessageTimeout(target, WM_SETCURSOR, target, MakeLParam(HTCLIENT, (int)WM_MOUSEMOVE), SMTO_ABORTIFHUNG, 60, out tmp);
   }
 
   static uint DownMsg(string button) {
@@ -628,6 +851,10 @@ public static class AtriumDesktopHost {
       return;
     }
     if (action == "click") {
+      if (btn == "left" && TryUiaCursorlessClick(x, y, topHwnd)) {
+        return;
+      }
+      PrimeWindowForMouse(target, topHwnd, DownMsg(btn));
       PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
       Thread.Sleep(12);
       PostMessage(target, DownMsg(btn), new IntPtr(ButtonMk(btn)), lParam);
@@ -636,6 +863,7 @@ public static class AtriumDesktopHost {
       return;
     }
     if (action == "double_click") {
+      PrimeWindowForMouse(target, topHwnd, WM_LBUTTONDOWN);
       PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
       Thread.Sleep(10);
       PostMessage(target, WM_LBUTTONDOWN, new IntPtr(MK_LBUTTON), lParam);
@@ -648,6 +876,7 @@ public static class AtriumDesktopHost {
       return;
     }
     if (action == "right_click") {
+      PrimeWindowForMouse(target, topHwnd, WM_RBUTTONDOWN);
       PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
       Thread.Sleep(12);
       PostMessage(target, WM_RBUTTONDOWN, new IntPtr(MK_RBUTTON), lParam);
@@ -656,6 +885,7 @@ public static class AtriumDesktopHost {
       return;
     }
     if (action == "middle_click") {
+      PrimeWindowForMouse(target, topHwnd, WM_MBUTTONDOWN);
       PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
       Thread.Sleep(12);
       PostMessage(target, WM_MBUTTONDOWN, new IntPtr(MK_MBUTTON), lParam);
@@ -664,6 +894,7 @@ public static class AtriumDesktopHost {
       return;
     }
     if (action == "down") {
+      PrimeWindowForMouse(target, topHwnd, DownMsg(btn));
       PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lParam);
       Thread.Sleep(8);
       PostMessage(target, DownMsg(btn), new IntPtr(ButtonMk(btn)), lParam);
@@ -796,6 +1027,8 @@ public static class AtriumDesktopHost {
       GetWindowText(hWnd, sb, sb.Capacity);
       string title = sb.ToString().Trim();
       if (string.IsNullOrEmpty(title)) return true;
+      if (string.Equals(title, "Atrium Virtual Cursor", StringComparison.OrdinalIgnoreCase) ||
+          string.Equals(title, "Atrium HUD", StringComparison.OrdinalIgnoreCase)) return true;
       RECT r;
       if (DwmGetWindowAttribute(hWnd, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0) {
         if (!GetWindowRect(hWnd, out r)) return true;
@@ -823,6 +1056,92 @@ public static class AtriumDesktopHost {
       return true;
     }, IntPtr.Zero);
     return list.ToArray();
+  }
+
+  public static AtriumElementInfo[] ListElements(long targetHwnd, int maxCount) {
+    Init();
+    List<AtriumElementInfo> outList = new List<AtriumElementInfo>();
+    if (maxCount <= 0) maxCount = 50;
+    try {
+      IntPtr hwnd = targetHwnd != 0 ? new IntPtr(targetHwnd) : IntPtr.Zero;
+      if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || IsAtriumOverlayWindow(hwnd)) {
+        hwnd = GetForegroundWindow();
+      }
+      if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || IsAtriumOverlayWindow(hwnd)) {
+        EnumWindows(delegate(IntPtr h, IntPtr lp) {
+          if (!IsClickableTopLevel(h)) return true;
+          int ex = GetWindowLong(h, GWL_EXSTYLE);
+          if ((ex & WS_EX_TOOLWINDOW) != 0) return true;
+          if (string.IsNullOrEmpty(GetWindowTitleText(h))) return true;
+          hwnd = h;
+          return false;
+        }, IntPtr.Zero);
+      }
+      if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return outList.ToArray();
+
+      string winTitle = GetWindowTitleText(hwnd);
+      AutomationElement root = AutomationElement.FromHandle(hwnd);
+      if (root == null) return outList.ToArray();
+
+      Condition interactiveCond = new OrCondition(
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TreeItem),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.SplitButton),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)
+      );
+
+      Stopwatch sw = Stopwatch.StartNew();
+      AutomationElementCollection all = root.FindAll(TreeScope.Descendants, interactiveCond);
+      HashSet<string> seen = new HashSet<string>();
+      int scanLimit = Math.Min(all.Count, 260);
+      for (int i = 0; i < scanLimit && outList.Count < maxCount; i++) {
+        if (sw.ElapsedMilliseconds > 350) break;
+        AutomationElement el = all[i];
+        if (el == null) continue;
+        try {
+          if (!el.Current.IsEnabled || el.Current.IsOffscreen) continue;
+          System.Windows.Rect r = el.Current.BoundingRectangle;
+          if (r.IsEmpty || r.Width < 6 || r.Height < 6 || r.Width > 3200 || r.Height > 2000) continue;
+          ControlType ct = el.Current.ControlType;
+          string role = ct != null ? ct.ProgrammaticName.Replace("ControlType.", "") : "Control";
+          string name = (el.Current.Name ?? "").Trim();
+          if (string.IsNullOrEmpty(name)) name = (el.Current.AutomationId ?? "").Trim();
+          if (string.IsNullOrEmpty(name) && ct != ControlType.Edit) continue;
+          if (name.Length > 72) name = name.Substring(0, 69) + "...";
+          int exX = (int)Math.Round(r.Left);
+          int exY = (int)Math.Round(r.Top);
+          int exW = (int)Math.Round(r.Width);
+          int exH = (int)Math.Round(r.Height);
+          string dedupKey = role + ":" + name + ":" + (exX / 8) + ":" + (exY / 8);
+          if (!seen.Add(dedupKey)) continue;
+          AtriumElementInfo info = new AtriumElementInfo();
+          info.role = role;
+          info.name = name;
+          info.x = exX;
+          info.y = exY;
+          info.width = exW;
+          info.height = exH;
+          info.windowTitle = winTitle;
+          outList.Add(info);
+        } catch {
+          /* skip transient UIA elements */
+        }
+      }
+      outList.Sort(delegate(AtriumElementInfo a, AtriumElementInfo b) {
+        int rowCmp = (a.y / 14).CompareTo(b.y / 14);
+        return rowCmp != 0 ? rowCmp : a.x.CompareTo(b.x);
+      });
+    } catch {
+      /* graceful fallback when UIA is unavailable */
+    }
+    return outList.ToArray();
   }
 
   public static bool FocusWindow(long rawHwnd) {
@@ -856,7 +1175,7 @@ public static class AtriumDesktopHost {
 }
 "@
 
-Add-Type -TypeDefinition $cs -Language CSharp
+Add-Type -TypeDefinition $cs -Language CSharp -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase
 [AtriumDesktopHost]::Init()
 Write-Output '{"ready":true}'
 
@@ -871,9 +1190,15 @@ while ($true) {
     if ($op -eq 'cursor') {
       $c = [AtriumDesktopHost]::Cursor()
       $res = @{ ok = $true; x = [int]$c[0]; y = [int]$c[1] }
+    } elseif ($op -eq 'resolvePoint') {
+      $rp = [AtriumDesktopHost]::ResolvePointInfo([int]$req.x, [int]$req.y)
+      $res = @{ ok = $true; hwnd = [string]$rp[0]; title = [string]$rp[1] }
     } elseif ($op -eq 'windows') {
       $w = [AtriumDesktopHost]::ListWindows()
       $res = @{ ok = $true; windows = @($w) }
+    } elseif ($op -eq 'elements') {
+      $els = [AtriumDesktopHost]::ListElements([long]$req.hwnd, [int]$req.maxCount)
+      $res = @{ ok = $true; elements = @($els) }
     } elseif ($op -eq 'mouse') {
       [AtriumDesktopHost]::Mouse([string]$req.action, [int]$req.x, [int]$req.y, [int]$req.endX, [int]$req.endY, [int]$req.deltaX, [int]$req.deltaY, [string]$req.button)
       $res = @{ ok = $true }
@@ -931,6 +1256,8 @@ function findWindowPidAt(x, y) {
   for (var i = 0; i < items.length; i++) {
     var w = items[i];
     if (!w || Number(w.kCGWindowLayer || 0) !== 0) continue;
+    var wName = String(w.kCGWindowName || '');
+    if (wName === 'Atrium Virtual Cursor' || wName === 'Atrium HUD') continue;
     var b = w.kCGWindowBounds || {};
     var wx = Number(b.X || 0);
     var wy = Number(b.Y || 0);
@@ -1202,6 +1529,19 @@ export class DesktopWorker {
     this.scriptDir = scriptDir || tmpdir()
   }
 
+  /** Pre-starts the persistent Windows desktop driver in the background to remove first-action lag. */
+  async prewarm(): Promise<void> {
+    if (process.platform !== 'win32' || this.disposed) return
+    await this.ensureStarted()
+  }
+
+  /** Resolves the clickable target window underneath (x, y) while skipping Atrium overlays. */
+  async resolvePoint(x: number, y: number): Promise<{ hwnd: string; title: string }> {
+    if (process.platform !== 'win32') return { hwnd: '0', title: '' }
+    const res = await this.request({ op: 'resolvePoint', x: Math.round(x), y: Math.round(y) })
+    return { hwnd: String(res.hwnd ?? '0'), title: String(res.title ?? '') }
+  }
+
   async cursor(): Promise<{ x: number; y: number }> {
     if (process.platform === 'darwin') {
       const res = await runMacDesktopOp({ op: 'cursor' })
@@ -1215,6 +1555,29 @@ export class DesktopWorker {
     }
     const res = await this.request({ op: 'cursor' })
     return { x: Number(res.x ?? 0), y: Number(res.y ?? 0) }
+  }
+
+  /** Lists interactive UI Automation controls in the active (or specified) desktop window. */
+  async listElements(opts?: {
+    hwnd?: string
+    maxCount?: number
+  }): Promise<Array<{ role: string; name: string; x: number; y: number; width: number; height: number; windowTitle?: string }>> {
+    if (process.platform !== 'win32') return []
+    const res = await this.request({
+      op: 'elements',
+      hwnd: Number(opts?.hwnd ?? 0) || 0,
+      maxCount: opts?.maxCount ?? 50,
+    })
+    const raw = Array.isArray(res.elements) ? res.elements : []
+    return raw.map((e: Record<string, unknown>) => ({
+      role: String(e.role ?? 'Control'),
+      name: String(e.name ?? ''),
+      x: Number(e.x ?? 0),
+      y: Number(e.y ?? 0),
+      width: Number(e.width ?? 0),
+      height: Number(e.height ?? 0),
+      ...(typeof e.windowTitle === 'string' && e.windowTitle ? { windowTitle: e.windowTitle } : {}),
+    }))
   }
 
   async listWindows(): Promise<DesktopWindowInfo[]> {

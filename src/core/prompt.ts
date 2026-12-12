@@ -98,20 +98,23 @@ export function systemPrompt(
   if (opts?.browserComputerUse || opts?.computerUse) {
     lines.push(
       '',
-      'Built-in Browser Computer Use (`browser_*` tools) is your PRIMARY Computer Use environment and runs inside the current conversation’s built-in Chromium browser:',
+      opts?.desktopControl
+        ? 'Built-in Browser Computer Use (`browser_*` tools) runs inside the current conversation’s built-in Chromium browser for web tasks:'
+        : 'Built-in Browser Computer Use (`browser_*` tools) is your PRIMARY Computer Use environment and runs inside the current conversation’s built-in Chromium browser:',
       '- Every action uses Atrium’s dedicated virtual browser cursor (`browser_open`, `browser_click`, `browser_mouse`, `browser_type`, `browser_key`, `browser_scroll`, `browser_screenshot`, `browser_eval`) and NEVER moves or hijacks the user’s physical OS mouse cursor.',
-      '- Always prefer `browser_*` tools for websites, search, forms, dashboards, documentation, and local dev server inspection.',
+      '- Prefer `browser_*` tools for websites, search, forms, dashboards, documentation, and local dev server inspection.',
       '- Prefer interactive element refs (`e1`, `e2`, ...) or screenshot coordinates `(x, y)` reported by `browser_open`/`browser_screenshot`, and inspect each updated screenshot after acting.',
     )
   }
   if (opts?.desktopControl || (opts?.computerUse && opts?.browserComputerUse === undefined)) {
     lines.push(
       '',
-      'OS Desktop Computer Use (`desktop_*` tools) is explicitly enabled as an advanced fallback ONLY when the task requires automating native OS desktop windows/applications outside the workspace and built-in browser:',
+      'Global OS Desktop Computer Use (`desktop_*` tools) IS ENABLED AND MANDATORY for inspecting or automating any native OS desktop application, launcher, game, or window outside the built-in browser:',
       '- Every `desktop_mouse` action operates Atrium’s dedicated virtual desktop cursor and dispatches window-targeted events directly without moving or hijacking the user’s physical OS mouse cursor.',
-      '- Still prioritize workspace file/shell tools for coding tasks and `browser_*` tools inside the built-in browser for any web task; use `desktop_*` ONLY for native desktop apps.',
-      '- Begin desktop tasks with `desktop_screenshot` (or `desktop_window` with `action: "list"`/`"focus"`) to confirm exact screenshot coordinates `(x, y)` before clicking or typing.',
-      '- Inspect the fresh screenshot returned after each action before chaining the next desktop step.',
+      '- Whenever the user asks for Global Computer Use / 全局 Computer Use / 全局操控 / desktop GUI automation (clicking, dragging, scrolling, focusing windows, or reading native app screens), you MUST use `desktop_screenshot`, `desktop_mouse`, `desktop_keyboard`, `desktop_window`, and `desktop_wait`.',
+      '- STRICTLY FORBIDDEN: Do NOT write or run PowerShell, Python, VBS, C#, or shell GUI automation scripts (`SetCursorPos`, `mouse_event`, `SendInput`, `CopyFromScreen`, `pyautogui`, `pynput`, `xdotool`, `osascript`, `cliclick`, or helper scripts like `gui.ps1`) via `run_command` to capture the desktop or move/click the mouse — even if earlier messages in this conversation used a script before Global Computer Use was enabled.',
+      '- Still use workspace file/shell tools for file inspection, launching executables, or checking logs/ports, and `browser_*` tools for web pages; use `desktop_*` for ALL native desktop UI vision and mouse/keyboard control.',
+      '- Begin desktop UI tasks with `desktop_screenshot` (or `desktop_window` with `action: "list"`/`"focus"`) to inspect both the screen and any detected interactive UI Automation element refs (`[d1]`, `[d2]`, ...). Prefer passing `ref` (e.g. `desktop_mouse({ action: "click", ref: "d1" })`) for listed native controls, falling back to exact `(x, y)` coordinates for custom canvases/games, and inspect each updated screenshot before chaining the next step.',
     )
   } else if (opts?.browserComputerUse) {
     lines.push(

@@ -49,6 +49,7 @@ export function RhineArchiveMode({ onClose }: Props) {
           navIndex: 0,
           sidebarOpen: true,
           paletteOpen: false,
+          shortcutsOpen: false,
           fleetOpen: false,
           policyOpen: false,
           sessionImportOpen: false,

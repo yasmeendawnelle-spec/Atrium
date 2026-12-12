@@ -1,4 +1,5 @@
 // Cross-platform Atrium CLI entrypoint (Windows / macOS / Linux).
+import { basename, resolve } from 'node:path'
 import { stdin as defaultStdin, stdout as defaultStdout, stderr as defaultStderr } from 'node:process'
 import type { TokenUsage } from '../shared/types.ts'
 import { resolveEffectiveContextLimit } from '../shared/types.ts'
@@ -17,10 +18,11 @@ import {
 import { createPalette, createRenderer } from './render.ts'
 import { runInteractiveRepl, runLoginFlow } from './repl.ts'
 import { createCliRuntime } from './runtime.ts'
+import { selectOption } from './select.ts'
 import { formatCompactTokens, renderFramedCard } from './ui.ts'
 import { createTerminalViewport } from './viewport.ts'
 
-export const CLI_VERSION = process.env.ATRIUM_CLI_VERSION || '1.2.0'
+export const CLI_VERSION = process.env.ATRIUM_CLI_VERSION || '1.3.0'
 
 export interface CliIo {
   stdin?: NodeJS.ReadableStream
@@ -472,6 +474,7 @@ Commands:
             stdout,
             stderr,
             ultracode: () => runtime.settings.get().ultracode === true,
+            showUsageTelemetry: () => runtime.plugins.hasFeature('usage-telemetry'),
           })
           if (!combinedPrompt) {
             renderer.dispose()
@@ -545,10 +548,39 @@ Commands:
           stdout: viewport.enabled ? viewport.transcriptStream : stdout,
           stderr: viewport.enabled ? viewport.transcriptStream : stderr,
           ultracode: () => runtime.settings.get().ultracode === true,
+          showUsageTelemetry: () => runtime.plugins.hasFeature('usage-telemetry'),
         })
 
+        let resumeTarget = args.resume
+        if (resumeTarget === true) {
+          const metas = runtime.chats.list()
+          if (metas.length > 0) {
+            const norm = (p?: string) => (p ? resolve(p).replace(/[\\/]+$/, '').toLowerCase() : '')
+            const curWs = norm(runtime.workspace)
+            const sorted = [...metas].sort((a, b) => {
+              const aMatch = curWs && norm(a.workspace) === curWs ? 1 : 0
+              const bMatch = curWs && norm(b.workspace) === curWs ? 1 : 0
+              if (aMatch !== bMatch) return bMatch - aMatch
+              return b.updatedAt - a.updatedAt
+            })
+            const pickedId = await selectOption<string>({
+              title: 'Resume conversation',
+              searchable: true,
+              options: sorted.slice(0, 25).map((m) => ({
+                value: m.id,
+                label: m.title || 'Untitled',
+                hint: `${m.workspace ? `${basename(m.workspace)} · ` : ''}${m.messageCount ?? 0} msgs · ${m.id}`,
+              })),
+              palette: renderer.palette,
+              stdin,
+              stdout,
+            })
+            if (pickedId) resumeTarget = pickedId
+          }
+        }
+
         const conversation = await runtime.openOrCreateChat({
-          ...(args.resume !== undefined ? { resume: args.resume } : {}),
+          ...(resumeTarget !== undefined ? { resume: resumeTarget } : {}),
           ...(args.continueWorkspace ? { continueWorkspace: true } : {}),
           ...(args.forkSession ? { forkSession: true } : {}),
           ...(args.sessionName ? { name: args.sessionName } : {}),

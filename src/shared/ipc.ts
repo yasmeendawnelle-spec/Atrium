@@ -86,6 +86,7 @@ import type {
   RechargeOrderStatusResult,
   RelayPulseAccountState,
   RelayPulseOAuthResult,
+  RewindPreview,
   RewindResult,
   RuntimeInfo,
   SandboxCapabilities,
@@ -210,6 +211,7 @@ export interface CoreMethods {
   'chats.setArchived': (id: string, archived: boolean) => ConversationMeta
   'chats.archiveGroup': (ids: string[], archived: boolean) => ConversationMeta[]
   'chats.clearPlan': (id: string) => Conversation
+  'chats.previewRewind': (conversationId: string, messageIndex: number) => RewindPreview
   'chats.rewind': (conversationId: string, messageIndex: number, revertFiles?: boolean) => RewindResult
   'sessions.discover': (opts?: { workspace?: string; folderPath?: string }) => ExternalSessionScanResult
   'sessions.import': (
@@ -226,7 +228,7 @@ export interface CoreMethods {
   'agent.stop': (conversationId: string) => void
   'agent.sideQuery': (conversationId: string, question: string, queryId?: string) => SideQueryResult
   'agent.stopSideQuery': (queryId: string) => void
-  'agent.approve': (approvalId: string, decision: ApprovalDecision) => void
+  'agent.approve': (approvalId: string, decision: ApprovalDecision, feedback?: string) => void
   'agent.allows': (workspace?: string) => string[]
   'agent.revokeAllows': (workspace?: string) => void
   'agent.allowedRules': (workspace?: string) => string[]
@@ -267,6 +269,7 @@ export interface CoreMethods {
   'workspace.gitMergeWorktree': (conversationId: string, opts?: { commitMessage?: string; cleanupWorktree?: boolean }) => WorktreeMergeResult
   'workspace.githubIssues': (workspace?: string, query?: string) => GitHubIssueSummary[]
   'workspace.saveArtifact': (path: string, content: string, workspace?: string) => { path: string }
+  'workspace.fetchUrl': (url: string) => { url: string; content: string }
   'remote.connect': (urlOrSsh: string, token?: string) => RemoteWorkspaceConnectionResult
   'artifactApps.list': () => PinnedArtifactApp[]
   'artifactApps.get': (id: string) => PinnedArtifactApp | null
@@ -473,6 +476,7 @@ export const CORE_METHODS: readonly CoreMethod[] = [
   'chats.setArchived',
   'chats.archiveGroup',
   'chats.clearPlan',
+  'chats.previewRewind',
   'chats.rewind',
   'sessions.discover',
   'sessions.import',
@@ -515,6 +519,7 @@ export const CORE_METHODS: readonly CoreMethod[] = [
   'workspace.gitMergeWorktree',
   'workspace.githubIssues',
   'workspace.saveArtifact',
+  'workspace.fetchUrl',
   'remote.connect',
   'artifactApps.list',
   'artifactApps.get',
@@ -625,9 +630,16 @@ export interface HostMethods {
   'net.resolveProxy': (url: string) => string
   'app.openExternal': (url: string) => void
   'app.focusMain': () => void
-  'app.notify': (opts: { title: string; body: string; conversationId?: string }) => void
+  'app.notify': (opts: {
+    title: string
+    body: string
+    conversationId?: string
+    onlyWhenUnfocused?: boolean
+    attention?: 'info' | 'approval' | 'error'
+  }) => void
   'app.setBackgroundActive': (active: boolean) => void
   'app.setKeepAwake': (active: boolean) => void
+  'app.setTaskbarState': (state: { mode: 'none' | 'busy' | 'approval' | 'error'; badgeCount?: number }) => void
   'app.updateQuickShortcut': (shortcut: string) => { ok: boolean; error?: string }
   'app.syncPinnedApps': (apps: Array<{ id: string; title: string; alwaysOnTop?: boolean }>) => void
   'browser.state': (conversationId?: string) => BrowserSnapshot
@@ -642,6 +654,7 @@ export interface HostMethods {
   'computer.window': (input: DesktopWindowInput) => DesktopSnapshot
   'computer.wait': (opts?: { seconds?: number; displayIndex?: number }) => DesktopSnapshot
   'computer.setHud': (state: ComputerUseHudState) => void
+  'computer.prewarm': () => void
   'computer.abort': () => void
 }
 

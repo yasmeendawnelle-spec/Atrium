@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { stdin as defaultStdin, stdout as defaultStdout } from 'node:process'
 import { createInterface } from 'node:readline/promises'
+import { rankFuzzyPaths } from '../shared/fuzzy.ts'
+import { shortModelLabel } from '../shared/orchestrator.ts'
 import type { AgentMode, ReasoningEffort } from '../shared/types.ts'
 import {
   createThemePalette,
@@ -57,6 +59,7 @@ export interface ComposerPromptOptions {
   getWorkspaceFiles: () => readonly string[]
   getStatusMeta: () => ComposerStatusMeta
   history: string[]
+  initialText?: string
   placeholder?: string
   onCycleMode?: () => Promise<AgentMode> | AgentMode
   onToggleThinking?: () => boolean
@@ -167,15 +170,8 @@ export function filterComposerDropdown(
     const token = atMatch[1]!
     const replaceStart = beforeCursor.length - token.length
     const query = token.slice(1).toLowerCase()
-    const prefixHits: string[] = []
-    const containHits: string[] = []
-    for (const f of workspaceFiles) {
-      const lower = f.toLowerCase()
-      if (!query || lower.startsWith(query)) prefixHits.push(f)
-      else if (lower.includes(query)) containHits.push(f)
-      if (prefixHits.length + containHits.length >= 60) break
-    }
-    const items = [...prefixHits, ...containHits].slice(0, 40).map((f) => ({
+    const ranked = rankFuzzyPaths(workspaceFiles, query, 40)
+    const items = ranked.map((f) => ({
       insertText: `@${f} `,
       label: `@${f}`,
       hint: 'workspace file',
@@ -403,11 +399,10 @@ export async function readComposerInput(opts: ComposerPromptOptions): Promise<Co
 
   const placeholder =
     opts.placeholder ?? COMPOSER_PLACEHOLDERS[opts.history.length % COMPOSER_PLACEHOLDERS.length]!
-  const workspaceFiles = opts.getWorkspaceFiles()
   const wasRaw = Boolean(input.isRaw)
 
-  let buffer = ''
-  let cursorOffset = 0
+  let buffer = opts.initialText ?? ''
+  let cursorOffset = buffer.length
   let dropdownIdx = 0
   let dropdownScroll = 0
   let dropdownDismissed = false
@@ -455,7 +450,7 @@ export async function readComposerInput(opts: ComposerPromptOptions): Promise<Co
 
   const computeDropdown = () => {
     if (dropdownDismissed) return null
-    return filterComposerDropdown(buffer, cursorOffset, opts.commands, workspaceFiles)
+    return filterComposerDropdown(buffer, cursorOffset, opts.commands, opts.getWorkspaceFiles())
   }
 
   const eraseInline = () => {
@@ -523,6 +518,9 @@ export async function readComposerInput(opts: ComposerPromptOptions): Promise<Co
       const pct =
         meta.contextLimit > 0 ? Math.min(100, Math.round((meta.contextUsed / meta.contextLimit) * 100)) : 0
       const rightParts: string[] = []
+      if (meta.model) {
+        rightParts.push(palette.cyan(shortModelLabel(meta.model)))
+      }
       if (meta.gitBranch) {
         rightParts.push(palette.subtle(`${meta.gitBranch}${meta.gitDirty ? `*${meta.gitDirty}` : ''}`))
       }

@@ -4,8 +4,10 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { createPalette, formatUsageLine } from '../src/cli/render.ts'
+import { PassThrough } from 'node:stream'
+import { createPalette, createRenderer, formatUsageLine } from '../src/cli/render.ts'
 import { AgentLoop } from '../src/core/agent.ts'
+import { computeConversationUsage } from '../src/core/chats.ts'
 import type { IdeBridgeManager } from '../src/core/ideBridge.ts'
 import type { McpManager } from '../src/core/mcp/manager.ts'
 import { MemoryStore } from '../src/core/memory.ts'
@@ -14,7 +16,9 @@ import { anthropicAdapter } from '../src/core/providers/anthropic.ts'
 import { buildOpenAiBody, isClaudeModel, openAiAdapter, supportsOpenAiPromptCacheKey } from '../src/core/providers/openai.ts'
 import { retainToolImagesForCache } from '../src/core/providers/types.ts'
 import type { SettingsStore } from '../src/core/settings.ts'
+import { computeContextBreakdown } from '../src/renderer/src/lib/contextUsage.ts'
 import type { AppSettings, Conversation, ImageAttachment, Message, ProviderConfig } from '../src/shared/types.ts'
+import { aggregateTurnUsage } from '../src/shared/usage.ts'
 
 function makeShot(id: string): ImageAttachment {
   return { id, name: `${id}.png`, mimeType: 'image/png', dataUrl: `data:image/png;base64,ZmFrZS0${id}` }
@@ -345,9 +349,328 @@ test('AgentLoop keeps system prompt & prior turn prefix byte-identical when IDE 
 
 test('CLI cache hit rate uses total inputTokens denominator without double-counting cacheReadTokens', () => {
   const line = formatUsageLine(
-    { inputTokens: 10_000, outputTokens: 200, cacheReadTokens: 9_000 },
+    { inputTokens: 10_000, outputTokens: 200, cacheReadTokens: 9_000, cacheWriteTokens: 500 },
     createPalette(false),
+    undefined,
+    3,
+    undefined,
+    4,
   )
   assert.ok(line)
+  assert.match(line, /4 calls/)
+  assert.match(line, /3 tools/)
   assert.match(line, /cache 9k \(90%\)/)
+  assert.match(line, /write 500/)
+})
+
+test('aggregateTurnUsage sums multi-step tool calls + subagent usage while keeping context window on last parent call', () => {
+  const messages: Message[] = [
+    { role: 'user', text: 'Turn 1' },
+    {
+      role: 'assistant',
+      text: 'Done 1',
+      toolCalls: [],
+      workScene: 'code',
+      usage: { inputTokens: 2000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 1500 },
+      telemetry: { durationMs: 800, ttftMs: 250, tokensPerSec: 120 },
+    },
+    { role: 'user', text: 'Turn 2 multi-step' },
+    {
+      role: 'assistant',
+      text: '',
+      toolCalls: [{ id: 'c1', name: 'run_subagent', input: { role: 'explorer', task: 'inspect' } }],
+      workScene: 'code',
+      usage: { inputTokens: 10_000, outputTokens: 200, cacheReadTokens: 8_000 },
+      telemetry: { durationMs: 1200, ttftMs: 300, tokensPerSec: 100 },
+    },
+    {
+      role: 'tool',
+      toolCallId: 'c1',
+      name: 'run_subagent',
+      output: 'Explorer summary',
+      isError: false,
+      subagentUsage: { inputTokens: 6_000, outputTokens: 400, cacheReadTokens: 4_000, cacheWriteTokens: 500 },
+      subagentCalls: 2,
+    },
+    {
+      role: 'assistant',
+      text: 'Final answer for turn 2',
+      toolCalls: [],
+      workScene: 'code',
+      usage: { inputTokens: 12_000, outputTokens: 300, cacheReadTokens: 11_000 },
+      telemetry: { durationMs: 1500, ttftMs: 200, tokensPerSec: 150 },
+    },
+  ]
+
+  // Turn 2 ends at index 5 and MUST NOT include Turn 1 (index 1).
+  const turn2 = aggregateTurnUsage(messages, 5)
+  assert.ok(turn2)
+  assert.equal(turn2.inputTokens, 28_000)
+  assert.equal(turn2.outputTokens, 900)
+  assert.equal(turn2.cacheReadTokens, 23_000)
+  assert.equal(turn2.cacheWriteTokens, 500)
+  assert.equal(turn2.uncachedInputTokens, 4_500)
+  assert.equal(turn2.cacheHitRate, Math.round((23_000 / 28_000) * 100))
+  assert.equal(turn2.modelCalls, 2)
+  assert.equal(turn2.subagentCalls, 2)
+  assert.equal(turn2.subagentInputTokens, 6_000)
+  assert.equal(turn2.subagentOutputTokens, 400)
+  assert.equal(turn2.totalDurationMs, 2700)
+
+  // Conversation total usage includes BOTH parent turns AND subagent tokens.
+  const conv: Conversation = {
+    id: 'c_turn_agg',
+    title: 'Turn agg',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    messages,
+  }
+  const convTotals = computeConversationUsage(conv)
+  assert.equal(convTotals.inputTokens, 30_000)
+  assert.equal(convTotals.outputTokens, 1_000)
+  assert.equal(convTotals.cacheReadTokens, 23_000)
+  assert.equal(convTotals.cacheWriteTokens, 2_000)
+
+  // Context window indicator STILL uses last parent API call (12,000 + 300 = 12,300), NOT cumulative 30,000!
+  const ctx = computeContextBreakdown({ conversation: conv, model: 'gpt-5.4' })
+  assert.equal(ctx.totalTokens, 12_300)
+  assert.equal(ctx.cacheReadTokens, 11_000)
+})
+
+test('CLI renderer accumulates all model and subagent calls across a turn instead of keeping only the last call', () => {
+  const stdout = new PassThrough()
+  const stderr = new PassThrough() as PassThrough & { isTTY?: boolean }
+  stderr.isTTY = true
+  let errOut = ''
+  stderr.on('data', (chunk) => {
+    errOut += chunk.toString('utf8')
+  })
+
+  const renderer = createRenderer({ color: false, stdout, stderr, showUsageTelemetry: true })
+  renderer.onEvent({ type: 'turn_start', conversationId: 'c1' })
+  renderer.onEvent({
+    type: 'message_saved',
+    conversationId: 'c1',
+    message: {
+      role: 'assistant',
+      text: '',
+      toolCalls: [{ id: 't1', name: 'run_subagent', input: {} }],
+      usage: { inputTokens: 10_000, outputTokens: 200, cacheReadTokens: 8_000 },
+    },
+  })
+  renderer.onEvent({
+    type: 'message_saved',
+    conversationId: 'c1',
+    message: {
+      role: 'tool',
+      toolCallId: 't1',
+      name: 'run_subagent',
+      output: 'ok',
+      isError: false,
+      subagentUsage: { inputTokens: 5_000, outputTokens: 300, cacheReadTokens: 4_000 },
+      subagentCalls: 2,
+    },
+  })
+  renderer.onEvent({
+    type: 'message_saved',
+    conversationId: 'c1',
+    message: {
+      role: 'assistant',
+      text: 'All set',
+      toolCalls: [],
+      usage: { inputTokens: 15_000, outputTokens: 500, cacheReadTokens: 12_000 },
+    },
+  })
+  renderer.onEvent({ type: 'turn_end', conversationId: 'c1', reason: 'done' })
+
+  assert.match(errOut, /4 calls/)
+  assert.match(errOut, /in 30k/)
+  assert.match(errOut, /out 1k/)
+  assert.match(errOut, /cache 24k \(80%\)/)
+})
+
+test('OpenAI adapter normalizes Anthropic-over-OpenAI first-turn cache_creation_input_tokens without double-counting', async () => {
+  let reqIdx = 0
+  const srv = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      reqIdx++
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      // Call 1: proxy sends uncached-only prompt_tokens (50) + cache_creation_input_tokens (5000) -> total = 5050.
+      // Call 2: gateway already includes cache_creation_input_tokens inside prompt_tokens (5050) -> stays 5050.
+      const usagePayload =
+        reqIdx === 1
+          ? { prompt_tokens: 50, completion_tokens: 20, cache_creation_input_tokens: 5000 }
+          : { prompt_tokens: 5050, completion_tokens: 20, cache_creation_input_tokens: 5000 }
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\n`)
+      res.write(`data: ${JSON.stringify({ choices: [], usage: usagePayload })}\n\n`)
+      res.write('data: [DONE]\n\n')
+      res.end()
+    })
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+  try {
+    const endpoint = { baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'test' }
+    const r1 = await openAiAdapter.chat(
+      endpoint,
+      { model: 'claude-sonnet-4-6', system: 'sys', messages: [{ role: 'user', text: 'hi' }], tools: [], signal: new AbortController().signal },
+      { onText: () => undefined },
+    )
+    const r2 = await openAiAdapter.chat(
+      endpoint,
+      { model: 'claude-sonnet-4-6', system: 'sys', messages: [{ role: 'user', text: 'hi' }], tools: [], signal: new AbortController().signal },
+      { onText: () => undefined },
+    )
+    assert.equal(r1.usage?.inputTokens, 5050)
+    assert.equal(r1.usage?.cacheWriteTokens, 5000)
+    assert.equal(r2.usage?.inputTokens, 5050)
+    assert.equal(r2.usage?.cacheWriteTokens, 5000)
+  } finally {
+    srv.closeAllConnections?.()
+    srv.close()
+  }
+})
+
+test('AgentLoop records subagentUsage on run_subagent tool messages without double-counting forked parent history', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'atrium-sub-usage-'))
+  let callNum = 0
+  const srv = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      callNum++
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (callNum === 1) {
+        // Turn 1: baseline assistant reply (2000 in / 100 out)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Turn 1 answer' }, finish_reason: 'stop' }] })}\n\n`)
+        res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 2000, completion_tokens: 100 } })}\n\n`)
+      } else if (callNum === 2) {
+        // Turn 2 parent call 1: invokes forked explorer subagent
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_sub_1',
+                      type: 'function',
+                      function: {
+                        name: 'run_subagent',
+                        arguments: JSON.stringify({ role: 'explorer', fork: true, task: 'Check context' }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          })}\n\n`,
+        )
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [],
+            usage: { prompt_tokens: 3000, completion_tokens: 80, prompt_tokens_details: { cached_tokens: 2000 } },
+          })}\n\n`,
+        )
+      } else if (callNum === 3) {
+        // Subagent child call (forked from Turn 1)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Subagent found OK' }, finish_reason: 'stop' }] })}\n\n`)
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [],
+            usage: { prompt_tokens: 4000, completion_tokens: 120, prompt_tokens_details: { cached_tokens: 3000 } },
+          })}\n\n`,
+        )
+      } else {
+        // Turn 2 parent final call
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Turn 2 final' }, finish_reason: 'stop' }] })}\n\n`)
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [],
+            usage: { prompt_tokens: 5000, completion_tokens: 150, prompt_tokens_details: { cached_tokens: 4000 } },
+          })}\n\n`,
+        )
+      }
+      res.write('data: [DONE]\n\n')
+      res.end()
+    })
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+
+  try {
+    const provider: ProviderConfig = {
+      id: 'prov_sub_usage',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: 'gpt-5.4',
+      hasKey: true,
+    }
+    const appSettings: AppSettings = {
+      locale: 'en',
+      theme: 'system',
+      onboarded: true,
+      proxyMode: 'none',
+      agentMode: 'bypass',
+      webEnabled: false,
+      memoryEnabled: false,
+      computerUseEnabled: false,
+    }
+    const settings = {
+      get: () => appSettings,
+      activeProvider: () => provider,
+      getProvider: () => provider,
+      listProviders: () => [provider],
+      providerKey: async () => 'test-key',
+      allowedRulesFor: () => [],
+      addAllowedRule: async () => undefined,
+    } as unknown as SettingsStore
+    const mcp = { tools: () => [], findTool: () => undefined, resources: () => [] } as unknown as McpManager
+    const loop = new AgentLoop({
+      settings,
+      mcp,
+      emit: () => undefined,
+      save: async () => undefined,
+      systemPrompt,
+      enableAutoTitle: false,
+    })
+    const conv: Conversation = {
+      id: 'chat_sub_usage',
+      title: 'Subagent usage test',
+      workspace: dir,
+      providerId: provider.id,
+      model: provider.model,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      messages: [],
+    }
+    await loop.run(conv, 'First question')
+    await loop.run(conv, 'Delegate to forked subagent')
+
+    const toolMsg = conv.messages.find((m): m is Extract<Message, { role: 'tool' }> => m.role === 'tool' && m.name === 'run_subagent')
+    assert.ok(toolMsg)
+    // Forked Turn 1 (2000 in) MUST NOT be double-counted into subagentUsage!
+    assert.deepEqual(toolMsg.subagentUsage, {
+      inputTokens: 4000,
+      outputTokens: 120,
+      cacheReadTokens: 3000,
+    })
+    assert.equal(toolMsg.subagentCalls, 1)
+
+    const turn2 = aggregateTurnUsage(conv.messages, conv.messages.length - 1)
+    assert.ok(turn2)
+    assert.equal(turn2.inputTokens, 12_000) // 3000 + 4000 (subagent) + 5000
+    assert.equal(turn2.outputTokens, 350) // 80 + 120 + 150
+    assert.equal(turn2.cacheReadTokens, 9_000) // 2000 + 3000 + 4000
+    assert.equal(turn2.cacheHitRate, 75)
+    assert.equal(turn2.modelCalls, 2)
+    assert.equal(turn2.subagentCalls, 1)
+  } finally {
+    srv.closeAllConnections?.()
+    srv.close()
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 60 }).catch(() => undefined)
+  }
 })

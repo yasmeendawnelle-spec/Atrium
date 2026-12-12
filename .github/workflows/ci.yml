@@ -1,0 +1,85 @@
+name: Atrium CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: npm ci
+
+      - name: Check version parity and script line endings
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const files = ["package.json", "packages/cli/package.json", "extensions/vscode-atrium/package.json"];
+            const versions = files.map((f) => [f, JSON.parse(fs.readFileSync(f, "utf8")).version]);
+            const unique = new Set(versions.map(([, v]) => v));
+            if (unique.size !== 1) {
+              console.error("Version mismatch:", versions);
+              process.exit(1);
+            }
+            const installSh = fs.readFileSync("scripts/install.sh", "utf8");
+            if (installSh.includes("\r")) {
+              console.error("scripts/install.sh contains CRLF line endings");
+              process.exit(1);
+            }
+            console.log("Version parity OK:", versions[0][1]);
+          '
+
+      - name: Typecheck (node + web)
+        run: npm run typecheck
+
+      - name: Run full test suite
+        run: npm test
+
+      - name: Build desktop & CLI bundles
+        run: |
+          npm run build
+          npm run build:cli
+
+      - name: Smoke test CLI bundle and installers
+        shell: bash
+        run: |
+          node dist-cli/atrium.cjs --version
+          node dist-cli/atrium.cjs --help > /dev/null
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            bash -n scripts/install.sh
+          fi
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            powershell.exe -NoProfile -Command '$errors = $null; [System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$errors); if ($errors) { $errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 }'
+          fi

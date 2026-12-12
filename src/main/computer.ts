@@ -11,6 +11,7 @@ import {
 import type {
   ComputerUseHudState,
   DesktopDisplayInfo,
+  DesktopElementInfo,
   DesktopKeyboardInput,
   DesktopMouseAction,
   DesktopMouseInput,
@@ -26,7 +27,7 @@ const CURSOR_WIN_HEIGHT = 80
 const CURSOR_HOTSPOT_X = 20
 const CURSOR_HOTSPOT_Y = 20
 
-type VirtualCursorAction = DesktopMouseAction | 'type' | 'key' | 'hotkey' | 'idle'
+type VirtualCursorAction = DesktopMouseAction | 'type' | 'key' | 'hotkey' | 'capture' | 'window' | 'idle'
 
 function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, (ch) =>
@@ -60,6 +61,10 @@ function formatCursorActionTag(action: VirtualCursorAction, zh: boolean): string
         return '按键'
       case 'move':
         return '移动'
+      case 'capture':
+        return '截屏'
+      case 'window':
+        return '窗口'
       default:
         return '就绪'
     }
@@ -88,6 +93,10 @@ function formatCursorActionTag(action: VirtualCursorAction, zh: boolean): string
       return 'Key'
     case 'move':
       return 'Move'
+    case 'capture':
+      return 'Scan'
+    case 'window':
+      return 'Window'
     default:
       return 'Ready'
   }
@@ -223,6 +232,7 @@ export class ComputerController {
   private readonly onEmergencyStop: () => void
   private readonly skipHud: boolean
   private readonly displayMeta = new Map<number, DesktopDisplayInfo>()
+  private readonly lastElements = new Map<string, { x: number; y: number; displayIndex: number; role: string; name: string }>()
   private hudWin: BrowserWindow | null = null
   private hudVisible = false
   private hudLabel = ''
@@ -312,6 +322,33 @@ export class ComputerController {
     }
   }
 
+  async prewarm(): Promise<void> {
+    if (this.skipHud) return
+    await this.worker.prewarm().catch(() => undefined)
+  }
+
+  private moveCursorWindow(win: BrowserWindow, dipX: number, dipY: number): void {
+    if (win.isDestroyed()) return
+    // Use setBounds (not setPosition) to prevent Electron Windows HiDPI transparent-window sizing drift.
+    win.setBounds({
+      x: Math.round(dipX - CURSOR_HOTSPOT_X),
+      y: Math.round(dipY - CURSOR_HOTSPOT_Y),
+      width: CURSOR_WIN_WIDTH,
+      height: CURSOR_WIN_HEIGHT,
+    })
+  }
+
+  private keepCursorOnTop(win?: BrowserWindow | null): void {
+    const target = win ?? this.cursorWin
+    if (!target || target.isDestroyed() || !this.cursorVisible) return
+    try {
+      target.setAlwaysOnTop(true, 'screen-saver')
+      target.moveTop()
+    } catch {
+      /* ignore */
+    }
+  }
+
   private async ensureCursorWindow(initialDip: { x: number; y: number }, pillText: string): Promise<BrowserWindow | null> {
     if (this.skipHud) return null
     if (this.cursorWin && !this.cursorWin.isDestroyed()) {
@@ -342,7 +379,9 @@ export class ComputerController {
         spellcheck: false,
       },
     })
-    win.setIgnoreMouseEvents(true, { forward: true })
+    // Pure click-through (WITHOUT { forward: true }): keeps WS_EX_LAYERED | WS_EX_TRANSPARENT permanently
+    // set on Windows so WindowFromPoint and real physical clicks pass straight through the virtual cursor.
+    win.setIgnoreMouseEvents(true)
     win.setAlwaysOnTop(true, 'screen-saver')
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
     this.cursorWin = win
@@ -384,9 +423,10 @@ export class ComputerController {
     if (!win || win.isDestroyed() || this.aborted) return
 
     if (!this.cursorVisible) {
-      win.setPosition(Math.round(startDip.x - CURSOR_HOTSPOT_X), Math.round(startDip.y - CURSOR_HOTSPOT_Y), false)
+      this.moveCursorWindow(win, startDip.x, startDip.y)
       win.showInactive()
       this.cursorVisible = true
+      this.keepCursorOnTop(win)
     }
 
     const dx = targetDip.x - startDip.x
@@ -397,14 +437,13 @@ export class ComputerController {
       for (let i = 1; i <= steps; i++) {
         if (this.aborted || win.isDestroyed()) return
         const t = 1 - Math.pow(1 - i / steps, 3)
-        const cx = Math.round(startDip.x + dx * t - CURSOR_HOTSPOT_X)
-        const cy = Math.round(startDip.y + dy * t - CURSOR_HOTSPOT_Y)
-        win.setPosition(cx, cy, false)
+        this.moveCursorWindow(win, startDip.x + dx * t, startDip.y + dy * t)
         if (i < steps) await new Promise((r) => setTimeout(r, 12))
       }
     } else {
-      win.setPosition(Math.round(targetDip.x - CURSOR_HOTSPOT_X), Math.round(targetDip.y - CURSOR_HOTSPOT_Y), false)
+      this.moveCursorWindow(win, targetDip.x, targetDip.y)
     }
+    this.keepCursorOnTop(win)
 
     if (!win.isDestroyed()) {
       await win.webContents
@@ -447,11 +486,58 @@ export class ComputerController {
       })
   }
 
+  private async listMappedElements(meta: DesktopDisplayInfo, windows: DesktopWindowInfo[]): Promise<DesktopElementInfo[]> {
+    const activeWin = windows.find((w) => w.foreground) ?? windows[0]
+    let raw: Array<{ role: string; name: string; x: number; y: number; width: number; height: number; windowTitle?: string }> = []
+    try {
+      raw = await this.worker.listElements({ hwnd: activeWin?.hwnd, maxCount: 50 })
+    } catch {
+      return []
+    }
+    this.lastElements.clear()
+    const out: DesktopElementInfo[] = []
+    for (const el of raw) {
+      const topLeftDip = this.toDipPoint({ x: el.x, y: el.y })
+      const botRightDip = this.toDipPoint({ x: el.x + el.width, y: el.y + el.height })
+      const dipRect = {
+        x: topLeftDip.x,
+        y: topLeftDip.y,
+        width: Math.max(1, botRightDip.x - topLeftDip.x),
+        height: Math.max(1, botRightDip.y - topLeftDip.y),
+      }
+      const mapped = mapDipRectToScreenshot(dipRect, meta)
+      const centerX = Math.max(0, Math.min(meta.shotWidth - 1, Math.round(mapped.x + mapped.width / 2)))
+      const centerY = Math.max(0, Math.min(meta.shotHeight - 1, Math.round(mapped.y + mapped.height / 2)))
+      const ref = `d${out.length + 1}`
+      this.lastElements.set(ref, {
+        x: centerX,
+        y: centerY,
+        displayIndex: meta.index,
+        role: el.role,
+        name: el.name,
+      })
+      out.push({
+        ref,
+        role: el.role,
+        name: el.name,
+        x: mapped.x,
+        y: mapped.y,
+        width: mapped.width,
+        height: mapped.height,
+        centerX,
+        centerY,
+        ...(el.windowTitle ? { windowTitle: el.windowTitle } : {}),
+      })
+    }
+    return out
+  }
+
   async capture(opts?: {
     displayIndex?: number
     hideAtrium?: boolean
     captureImage?: boolean
   }): Promise<DesktopSnapshot> {
+    this.aborted = false
     if (opts?.hideAtrium) {
       for (const win of this.getMainWindows()) {
         if (!win.isDestroyed() && win.isVisible() && !win.isMinimized()) {
@@ -462,6 +548,9 @@ export class ComputerController {
     }
 
     const { index, display, all } = this.resolveDisplay(opts?.displayIndex)
+    if (opts?.captureImage !== false && this.hudVisible && !this.cursorVisible && !this.aborted) {
+      await this.updateVirtualCursorOverlay(this.resolveVirtualCursorDip(display), 'capture', { animate: false })
+    }
     const targetDims = computeScreenshotDimensions(display.bounds.width, display.bounds.height, 1280)
     let screenshotDataUrl: string | undefined
     let shotWidth = targetDims.width
@@ -507,6 +596,7 @@ export class ComputerController {
 
     const cursorDip = this.resolveVirtualCursorDip(display)
     const windows = await this.listMappedWindows(meta)
+    const elements = opts?.captureImage !== false ? await this.listMappedElements(meta, windows) : []
     const mappedCursor = mapDipPointToScreenshot(cursorDip.x, cursorDip.y, meta)
 
     return {
@@ -520,6 +610,7 @@ export class ComputerController {
         virtual: true,
       },
       windows,
+      ...(elements.length > 0 ? { elements } : {}),
       screenshotDataUrl,
       ...(error ? { error } : {}),
     }
@@ -527,7 +618,21 @@ export class ComputerController {
 
   async mouse(input: DesktopMouseInput): Promise<DesktopSnapshot> {
     this.aborted = false
-    const displayIndex = input.displayIndex ?? 0
+    let targetX = input.x
+    let targetY = input.y
+    let displayIndex = input.displayIndex ?? 0
+    if (input.ref?.trim()) {
+      const refKey = input.ref.trim().toLowerCase()
+      const hit = this.lastElements.get(refKey)
+      if (!hit) {
+        throw new Error(
+          `Unknown desktop element ref "${input.ref}". Call desktop_screenshot first to refresh interactive UI element refs.`,
+        )
+      }
+      targetX = hit.x
+      targetY = hit.y
+      if (input.displayIndex === undefined) displayIndex = hit.displayIndex
+    }
     const { index, display } = this.resolveDisplay(displayIndex)
     const cached = this.displayMeta.get(index)
     const scaled = computeScreenshotDimensions(display.bounds.width, display.bounds.height, 1280)
@@ -544,12 +649,12 @@ export class ComputerController {
             shotHeight: scaled.height,
           }
 
-    const startDip = mapScreenshotPointToDip(input.x, input.y, meta)
+    const startDip = mapScreenshotPointToDip(targetX, targetY, meta)
     const startPhys = this.toWorkerPoint(startDip)
     let endDip: { x: number; y: number } | undefined
     let endPhys: { x: number; y: number } | undefined
     if (input.action === 'drag') {
-      endDip = mapScreenshotPointToDip(input.endX ?? input.x, input.endY ?? input.y, meta)
+      endDip = mapScreenshotPointToDip(input.endX ?? targetX, input.endY ?? targetY, meta)
       endPhys = this.toWorkerPoint(endDip)
     }
 
@@ -575,6 +680,7 @@ export class ComputerController {
     } else {
       await dispatchPromise
     }
+    this.keepCursorOnTop()
 
     if (input.captureAfter === false) {
       return this.capture({ displayIndex: index, captureImage: false })
@@ -642,6 +748,15 @@ export class ComputerController {
     } else {
       await this.worker.setWindowState(target.hwnd, input.action)
     }
+    if (input.action !== 'minimize' && target.width > 0 && target.height > 0) {
+      const centerDip = this.toDipPoint({
+        x: Math.round(target.x + target.width / 2),
+        y: Math.round(target.y + target.height / 2),
+      })
+      await this.updateVirtualCursorOverlay(centerDip, 'window', { detail: target.processName || target.title })
+    } else {
+      this.keepCursorOnTop()
+    }
     if (input.captureAfter === false) {
       return this.capture({ displayIndex, captureImage: false })
     }
@@ -668,6 +783,7 @@ export class ComputerController {
       this.hideHud()
       return
     }
+    this.aborted = false
     this.hudLabel = state.label ?? ''
     this.armShortcut(true)
     const zh = app.getLocale().toLowerCase().startsWith('zh')
@@ -718,14 +834,27 @@ export class ComputerController {
         win.showInactive()
         this.hudVisible = true
       }
+      if (!this.cursorVisible && !this.aborted) {
+        const primary = screen.getPrimaryDisplay()
+        await this.updateVirtualCursorOverlay(this.resolveVirtualCursorDip(primary), 'idle', { animate: false })
+      }
       return
     }
 
     if (!this.hudVisible && !this.hudWin.isDestroyed()) {
       const workArea = screen.getPrimaryDisplay().workArea
-      this.hudWin.setPosition(workArea.x + Math.round((workArea.width - 384) / 2), workArea.y + 8)
+      this.hudWin.setBounds({
+        x: workArea.x + Math.round((workArea.width - 384) / 2),
+        y: workArea.y + 8,
+        width: 384,
+        height: 40,
+      })
       this.hudWin.showInactive()
       this.hudVisible = true
+    }
+    if (!this.cursorVisible && !this.aborted) {
+      const primary = screen.getPrimaryDisplay()
+      await this.updateVirtualCursorOverlay(this.resolveVirtualCursorDip(primary), 'idle', { animate: false })
     }
     if (!this.hudWin.isDestroyed()) {
       await this.hudWin.webContents

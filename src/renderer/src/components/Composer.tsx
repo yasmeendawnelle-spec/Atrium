@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
 import {
+  AlertTriangle,
   ArrowUp,
   BookOpen,
   Brain,
   CornerDownRight,
   FileCode2,
   FolderInput,
+  GitBranch,
   GitCompareArrows,
   Globe,
   ListChecks,
@@ -24,6 +26,7 @@ import {
   ShieldOff,
   Sparkles,
   Square,
+  Terminal,
   X,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -39,6 +42,7 @@ import type {
   SkillInfo,
   WorkScene,
 } from '@shared/types.ts'
+import { rankFuzzyPaths } from '@shared/fuzzy.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
 import { fileToImageAttachment, normalizeImageDataUrl } from '../lib/images.ts'
 import { getState, toast, useStore } from '../lib/store.ts'
@@ -124,7 +128,7 @@ function findMention(value: string, caret: number): MentionMatch | null {
 
 function findSlash(value: string, caret: number): string | null {
   if (caret !== value.length) return null
-  const m = /^\/([a-z-]*)$/i.exec(value)
+  const m = /^\/([a-z0-9_:-]*)$/i.exec(value)
   return m ? (m[1] ?? '').toLowerCase() : null
 }
 
@@ -236,27 +240,73 @@ export function Composer({
     return () => document.removeEventListener('mousedown', onDown)
   }, [mention !== null, slashQuery !== null])
 
-  const mentionQuery = mention?.query.toLowerCase() ?? ''
+  useEffect(() => {
+    setMention(null)
+    setSlashQuery(null)
+  }, [workspace])
+
+  const mentionRawQuery = mention?.query ?? ''
+  const mentionQuery = mentionRawQuery.toLowerCase()
+  const isDirectUrlMention = /^https?:\/\/\S+/i.test(mentionRawQuery.trim())
+  type SemanticContextId = 'diff' | 'git' | 'problems' | 'terminal' | 'url'
+  const semanticItems: Array<{ id: SemanticContextId; label: string; desc: string; badge: string; url?: string }> = []
+  if (mention) {
+    if (isDirectUrlMention) {
+      const urlVal = mentionRawQuery.trim()
+      semanticItems.push({
+        id: 'url',
+        label: t('chat.mentionUrlFetch', { url: urlVal.length > 48 ? `${urlVal.slice(0, 45)}…` : urlVal }),
+        desc: urlVal,
+        badge: 'Web',
+        url: urlVal,
+      })
+    } else {
+      const candidates: Array<{ id: SemanticContextId; label: string; desc: string; badge: string }> = [
+        ...(workspace
+          ? [
+              { id: 'diff' as const, label: '@diff', desc: t('chat.mentionDiffDesc'), badge: 'Git' },
+              { id: 'git' as const, label: '@git', desc: t('chat.mentionGitDesc'), badge: 'Git' },
+            ]
+          : []),
+        { id: 'problems' as const, label: '@problems', desc: t('chat.mentionProblemsDesc'), badge: 'IDE' },
+        { id: 'terminal' as const, label: '@terminal', desc: t('chat.mentionTerminalDesc'), badge: 'CLI' },
+        { id: 'url' as const, label: '@url', desc: t('chat.mentionUrlDesc'), badge: 'Web' },
+      ]
+      for (const c of candidates) {
+        if (
+          !mentionQuery ||
+          c.id.includes(mentionQuery) ||
+          c.label.toLowerCase().includes(mentionQuery) ||
+          c.desc.toLowerCase().includes(mentionQuery)
+        ) {
+          semanticItems.push(c)
+        }
+      }
+    }
+  }
   const fileMatches =
-    mention && workspace
-      ? files.filter((f) => f.toLowerCase().includes(mentionQuery)).slice(0, 8)
+    mention && workspace && !isDirectUrlMention
+      ? rankFuzzyPaths(files, mentionQuery, 12)
       : []
-  const resourceMatches = mention
-    ? mcpResources
-        .filter(
-          (r) =>
-            !mentionQuery ||
-            r.resource.name.toLowerCase().includes(mentionQuery) ||
-            r.resource.uri.toLowerCase().includes(mentionQuery) ||
-            r.serverName.toLowerCase().includes(mentionQuery) ||
-            (r.resource.description ?? '').toLowerCase().includes(mentionQuery),
-        )
-        .slice(0, 6)
-    : []
+  const resourceMatches =
+    mention && !isDirectUrlMention
+      ? mcpResources
+          .filter(
+            (r) =>
+              !mentionQuery ||
+              r.resource.name.toLowerCase().includes(mentionQuery) ||
+              r.resource.uri.toLowerCase().includes(mentionQuery) ||
+              r.serverName.toLowerCase().includes(mentionQuery) ||
+              (r.resource.description ?? '').toLowerCase().includes(mentionQuery),
+          )
+          .slice(0, 6)
+      : []
   type MentionEntry =
+    | { kind: 'context'; key: string; id: SemanticContextId; label: string; desc: string; badge: string; url?: string }
     | { kind: 'file'; key: string; file: string }
     | { kind: 'resource'; key: string; serverId: string; serverName: string; resource: McpResourceInfo }
   const matches: MentionEntry[] = [
+    ...semanticItems.map((c): MentionEntry => ({ kind: 'context', key: `ctx:${c.id}:${c.url ?? ''}`, ...c })),
     ...fileMatches.map((file): MentionEntry => ({ kind: 'file', key: `file:${file}`, file })),
     ...resourceMatches.map((r): MentionEntry => ({
       kind: 'resource',
@@ -368,7 +418,7 @@ export function Composer({
           .slice(0, 12)
       : []
 
-  const canMention = Boolean(workspace || mcpResources.length > 0)
+  const canMention = true
 
   const syncMenus = (nextText: string, caret: number | null) => {
     if (caret === null) {
@@ -425,8 +475,142 @@ export function Composer({
     }
   }
 
+  const pickSemanticContext = async (entry: Extract<MentionEntry, { kind: 'context' }>) => {
+    const curMention = mention
+    if (entry.id === 'url' && !entry.url) {
+      if (!curMention) return
+      const insertion = '@https://'
+      const next = `${value.slice(0, curMention.start)}${insertion}${value.slice(curMention.end)}`
+      const nextCaret = curMention.start + insertion.length
+      onChangeText(next)
+      setMention({ start: curMention.start, end: nextCaret, query: 'https://' })
+      requestAnimationFrame(() => {
+        const el = ref.current
+        if (!el) return
+        el.focus()
+        el.setSelectionRange(nextCaret, nextCaret)
+      })
+      return
+    }
+    if (curMention) {
+      const next = `${value.slice(0, curMention.start)}${value.slice(curMention.end)}`.replace(/\s+$/, (m) => (m ? ' ' : ''))
+      onChangeText(next)
+      setMention(null)
+    }
+    const attachDoc = (name: string, content: string, path?: string) => {
+      onAddExternalFiles?.([
+        {
+          id: `doc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          path: path ?? `@${entry.id}`,
+          docKind: 'text',
+          content,
+          byteSize: content.length,
+        },
+      ])
+      toast(t('chat.mentionAttached', { name }))
+      requestAnimationFrame(() => ref.current?.focus())
+    }
+    try {
+      if (entry.id === 'diff') {
+        const changes = await call('workspace.changes', undefined, workspace)
+        if (!changes.isGit) {
+          toast(t('chat.mentionNotGit'), 'error')
+          return
+        }
+        if (changes.items.length === 0) {
+          toast(t('chat.mentionNoDiff'))
+          return
+        }
+        const summary = changes.items
+          .map((it) => `${it.status.toUpperCase()} ${it.path} (+${it.additions}/-${it.deletions})`)
+          .join('\n')
+        const diffs = changes.items
+          .filter((it) => it.diff?.trim())
+          .map((it) => `# ${it.path}\n${it.diff}`)
+          .join('\n\n')
+        const raw = `Git branch: ${changes.branch ?? 'HEAD'}\nChanged files (${changes.items.length}):\n${summary}\n\n${diffs}`
+        const content = raw.length > 45_000 ? `${raw.slice(0, 45_000)}\n…(truncated)` : raw
+        attachDoc(`Git Diff (${changes.items.length})`, content)
+        return
+      }
+      if (entry.id === 'git') {
+        const [info, changes] = await Promise.all([
+          call('workspace.gitInfo', workspace),
+          call('workspace.changes', undefined, workspace).catch(() => null),
+        ])
+        if (!info.isRepo) {
+          toast(t('chat.mentionNotGit'), 'error')
+          return
+        }
+        const lines = [
+          `Branch: ${info.branch ?? 'HEAD'}${info.head ? ` (${info.head.slice(0, 8)})` : ''}`,
+          ...(info.githubRepo ? [`GitHub: ${info.githubRepo}`] : []),
+          ...(changes?.ahead !== undefined || changes?.behind !== undefined
+            ? [`Sync: ahead ${changes?.ahead ?? 0}, behind ${changes?.behind ?? 0}`]
+            : []),
+          `Dirty files: ${info.dirtyCount}`,
+        ]
+        if (changes?.items.length) {
+          lines.push('', ...changes.items.slice(0, 40).map((it) => `  [${it.status}] ${it.path} (+${it.additions}/-${it.deletions})`))
+        }
+        attachDoc(`Git (${info.branch ?? 'HEAD'})`, lines.join('\n'))
+        return
+      }
+      if (entry.id === 'problems') {
+        const status = await call('ide.status')
+        const diags = status.clients.flatMap((c) =>
+          c.diagnostics.map((d) => ({ ...d, ide: c.ideName })),
+        )
+        if (diags.length === 0) {
+          toast(t('chat.mentionNoProblems'))
+          return
+        }
+        const lines = diags
+          .slice(0, 80)
+          .map(
+            (d) =>
+              `[${d.severity.toUpperCase()}] ${d.file}:${d.line}:${d.column} ${d.message}${d.source ? ` (${d.source}${d.code ? ` ${d.code}` : ''})` : ''}`,
+          )
+        attachDoc(`IDE Problems (${diags.length})`, lines.join('\n'))
+        return
+      }
+      if (entry.id === 'terminal') {
+        const list = await call('terminal.list')
+        const target = list.find((s) => s.status === 'running') ?? list[0]
+        if (!target) {
+          toast(t('chat.mentionNoTerminal'))
+          return
+        }
+        const read = await call('terminal.read', target.id)
+        const text = (read.output ?? '').trim()
+        if (!text) {
+          toast(t('chat.mentionNoTerminal'))
+          return
+        }
+        const tail = text.length > 10_000 ? `…(showing latest 10k chars)\n${text.slice(-10_000)}` : text
+        attachDoc(`Terminal: ${target.title || target.id}`, tail)
+        return
+      }
+      if (entry.id === 'url' && entry.url) {
+        const fetched = await call('workspace.fetchUrl', entry.url)
+        let host = entry.url
+        try {
+          host = new URL(entry.url).host
+        } catch {
+          /* fallback */
+        }
+        attachDoc(`Web: ${host}`, fetched.content, fetched.url)
+      }
+    } catch (err) {
+      toast(errorMessage(err), 'error')
+    }
+  }
+
   const pickMentionEntry = (entry: MentionEntry) => {
-    if (entry.kind === 'file') {
+    if (entry.kind === 'context') {
+      void pickSemanticContext(entry)
+    } else if (entry.kind === 'file') {
       pickFile(entry.file)
     } else {
       void pickResource(entry.serverId, entry.resource)
@@ -637,10 +821,13 @@ export function Composer({
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const items = Array.from(e.clipboardData?.items ?? [])
-    const imgs = items.filter((item) => item.kind === 'file' && item.type.startsWith('image/')).map((item) => item.getAsFile()).filter(Boolean) as File[]
-    if (imgs.length > 0) {
+    const pastedFiles = items
+      .filter((item) => item.kind === 'file')
+      .map((item) => item.getAsFile())
+      .filter((f): f is File => Boolean(f))
+    if (pastedFiles.length > 0) {
       e.preventDefault()
-      void handleImageFiles(imgs)
+      void handleDroppedFiles(pastedFiles)
     }
   }
 
@@ -1036,7 +1223,24 @@ export function Composer({
                     pickMentionEntry(entry)
                   }}
                 >
-                  {entry.kind === 'file' ? (
+                  {entry.kind === 'context' ? (
+                    <>
+                      {entry.id === 'diff' ? (
+                        <GitCompareArrows size={14} />
+                      ) : entry.id === 'git' ? (
+                        <GitBranch size={14} />
+                      ) : entry.id === 'problems' ? (
+                        <AlertTriangle size={14} />
+                      ) : entry.id === 'terminal' ? (
+                        <Terminal size={14} />
+                      ) : (
+                        <Globe size={14} />
+                      )}
+                      <span>{entry.label}</span>
+                      <span className="slash-desc">{entry.desc}</span>
+                      <span className="slash-badge">{entry.badge}</span>
+                    </>
+                  ) : entry.kind === 'file' ? (
                     <>
                       <FileCode2 size={14} />
                       <span>{entry.file}</span>

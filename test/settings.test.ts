@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normalizeMaxAgentRounds, type AgentEvent, type Conversation } from '../src/shared/types.ts'
@@ -308,6 +308,7 @@ test('normalizeMaxAgentRounds and SettingsStore support custom counts (1-10000) 
 test('AgentLoop honors custom maxAgentRounds and unlimited (0) without stopping at default cap', async (t) => {
   const ws = await mkdtemp(join(tmpdir(), 'atrium-rounds-loop-'))
   t.after(() => rm(ws, { recursive: true, force: true }))
+  await writeFile(join(ws, 'steps.txt'), Array.from({ length: 60 }, (_, i) => `line ${i + 1}`).join('\n'), 'utf8')
 
   let turnCalls = 0
   let finishAfter = 999
@@ -326,7 +327,7 @@ test('AgentLoop honors custom maxAgentRounds and unlimited (0) without stopping 
                 index: 0,
                 id: `call_${turnCalls}`,
                 type: 'function',
-                function: { name: 'list_dir', arguments: JSON.stringify({ path: '.' }) },
+                function: { name: 'read_file', arguments: JSON.stringify({ path: 'steps.txt', offset: turnCalls, limit: 1 }) },
               },
             ],
           },

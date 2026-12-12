@@ -246,6 +246,9 @@ const hostMethods: { [M in keyof HostMethods]: (...args: Parameters<HostMethods[
   },
   'app.notify': async (opts) => {
     if (screenshotRun || !Notification.isSupported()) return
+    const openWindows = [...windows].filter((w) => !w.isDestroyed())
+    const anyFocused = openWindows.some((w) => !w.isMinimized() && w.isFocused())
+    if (opts.onlyWhenUnfocused && anyFocused) return
     const n = new Notification({ title: opts.title, body: opts.body })
     n.on('click', () => {
       focusOrCreateWindow((win) => {
@@ -255,10 +258,53 @@ const hostMethods: { [M in keyof HostMethods]: (...args: Parameters<HostMethods[
       })
     })
     n.show()
+    if (!anyFocused && (opts.attention === 'approval' || opts.attention === 'error')) {
+      const targetWin = openWindows[0]
+      if (targetWin && !targetWin.isDestroyed()) {
+        try {
+          targetWin.flashFrame(true)
+        } catch {
+          /* ignore */
+        }
+      }
+      if (mac) {
+        try {
+          app.dock?.bounce(opts.attention === 'approval' ? 'critical' : 'informational')
+        } catch {
+          /* ignore */
+        }
+      }
+    }
   },
   'app.setBackgroundActive': async (active) => {
     backgroundActive = Boolean(active)
     updateTray()
+  },
+  'app.setTaskbarState': async (state) => {
+    if (screenshotRun) return
+    for (const win of windows) {
+      if (win.isDestroyed()) continue
+      try {
+        if (state.mode === 'none') {
+          win.setProgressBar(-1)
+        } else if (state.mode === 'busy') {
+          win.setProgressBar(2, { mode: 'indeterminate' })
+        } else if (state.mode === 'approval') {
+          win.setProgressBar(0.5, { mode: 'paused' })
+        } else if (state.mode === 'error') {
+          win.setProgressBar(1, { mode: 'error' })
+        }
+      } catch {
+        /* ignore unsupported desktop environments */
+      }
+    }
+    if (mac || process.platform === 'linux') {
+      try {
+        app.setBadgeCount?.(Math.max(0, state.badgeCount ?? 0))
+      } catch {
+        /* ignore */
+      }
+    }
   },
   'app.setKeepAwake': async (active) => {
     if (screenshotRun) return
@@ -296,6 +342,7 @@ const hostMethods: { [M in keyof HostMethods]: (...args: Parameters<HostMethods[
   'computer.window': (input) => computer.window(input),
   'computer.wait': (opts) => computer.wait(opts),
   'computer.setHud': (state) => computer.setHud(state),
+  'computer.prewarm': () => computer.prewarm(),
   'computer.abort': async () => computer.abortExecution(),
 }
 
@@ -369,7 +416,7 @@ function installMacApplicationMenu(): void {
       submenu: [
         {
           label: 'New Window',
-          accelerator: 'CmdOrCtrl+N',
+          accelerator: 'CmdOrCtrl+Shift+N',
           click: () => createWindow(),
         },
         { role: 'close' },
@@ -500,6 +547,11 @@ function createWindow(): void {
   win.on('maximize', () => saveWindowBounds(win))
   win.on('unmaximize', () => saveWindowBounds(win))
   win.on('focus', () => {
+    try {
+      win.flashFrame(false)
+    } catch {
+      /* ignore */
+    }
     builtinBrowser.setHostWindow(win)
     if (!screenshotRun) updater?.checkOnFocus()
   })

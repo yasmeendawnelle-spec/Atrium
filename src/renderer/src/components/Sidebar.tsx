@@ -24,12 +24,36 @@ const MORE_NAV: { view: View; icon: typeof Store; key: string }[] = [
 ]
 
 const MORE_OPEN_STORAGE_KEY = 'atrium:sidebar-more-open'
+const COLLAPSED_GROUPS_STORAGE_KEY = 'atrium:sidebar-collapsed-groups'
 
 function readInitialMoreOpen(): boolean {
   try {
     return window.localStorage.getItem(MORE_OPEN_STORAGE_KEY) === 'true'
   } catch {
     return false
+  }
+}
+
+function readInitialCollapsedGroups(): Record<string, boolean> {
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_GROUPS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const out: Record<string, boolean> = {}
+    for (const [k, v] of Object.entries(parsed ?? {})) {
+      if (v === true) out[k] = true
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function persistCollapsedGroups(next: Record<string, boolean>): void {
+  try {
+    window.localStorage.setItem(COLLAPSED_GROUPS_STORAGE_KEY, JSON.stringify(next))
+  } catch {
+    /* ignore storage error */
   }
 }
 
@@ -98,6 +122,8 @@ export function Sidebar({
   const unreadChats = useStore((s) => s.unreadChats)
   const busyIds = useStore((s) => Object.keys(s.live).filter((id) => liveFor(s, id).busy).join(','))
   const busy = new Set(busyIds.split(',').filter(Boolean))
+  const approvalIds = useStore((s) => Object.keys(s.live).filter((id) => liveFor(s, id).approvals.length > 0).join(','))
+  const awaitingApproval = new Set(approvalIds.split(',').filter(Boolean))
   const connected = useStore((s) => Object.values(s.statuses).filter((st) => st?.state === 'connected').length)
   const enabledAutos = useStore((s) => s.automations.filter((a) => a.enabled).length)
   const memoryAndKbCount = useStore((s) => s.memories.length + (s.knowledge?.sourceCount ?? 0))
@@ -116,7 +142,7 @@ export function Sidebar({
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [chatQuery, setChatQuery] = useState('')
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(readInitialCollapsedGroups)
   const [showArchived, setShowArchived] = useState(false)
   const [moreOpen, setMoreOpen] = useState<boolean>(readInitialMoreOpen)
   const [ctxMenu, setCtxMenu] = useState<{
@@ -316,6 +342,7 @@ export function Sidebar({
     const next: Record<string, boolean> = {}
     for (const g of workspaceGroups) next[g.key] = nextState
     setCollapsed(next)
+    persistCollapsedGroups(next)
   }
 
   const openGroupContextMenu = (e: ReactMouseEvent, group: WorkspaceGroup) => {
@@ -526,21 +553,33 @@ export function Sidebar({
   }
 
   const toggleGroup = (key: string) => {
-    setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }))
+    setCollapsed((prev) => {
+      const next = { ...prev, [key]: !prev[key] }
+      persistCollapsedGroups(next)
+      return next
+    })
   }
 
   const addWorkspace = async () => {
     const folder = await pickWorkspace({ rebindActiveChat: false })
     if (!folder) return
     const key = wsKey(folder)
-    setCollapsed((prev) => ({ ...prev, [key]: false }))
+    setCollapsed((prev) => {
+      const next = { ...prev, [key]: false }
+      persistCollapsedGroups(next)
+      return next
+    })
     if (!realChats.some((c) => wsKey(c.workspace) === key)) {
       await newChat(folder).catch((err) => toast(errorMessage(err), 'error'))
     }
   }
 
   const startChatInGroup = async (key: string, path: string | undefined) => {
-    setCollapsed((prev) => ({ ...prev, [key]: false }))
+    setCollapsed((prev) => {
+      const next = { ...prev, [key]: false }
+      persistCollapsedGroups(next)
+      return next
+    })
     await newChat(path ?? '').catch((err) => toast(errorMessage(err), 'error'))
   }
 
@@ -754,6 +793,9 @@ export function Sidebar({
         )}
         {workspaceGroups.map((g) => {
           const isCollapsed = q ? false : Boolean(collapsed[g.key])
+          const groupApprovalCount = g.chats.filter((c) => awaitingApproval.has(c.id)).length
+          const groupBusyCount = g.chats.filter((c) => busy.has(c.id)).length
+          const groupUnread = g.chats.some((c) => Boolean(unreadChats[c.id]))
           return (
             <div key={g.key} className={`ws-group${g.isActive ? ' active-ws' : ''}${isCollapsed ? ' collapsed' : ''}`}>
               <div
@@ -774,6 +816,18 @@ export function Sidebar({
                     <MessageSquare size={14} className="ws-group-icon" strokeWidth={1.85} />
                   )}
                   <span className="ws-group-name">{g.name}</span>
+                  {groupApprovalCount > 0 ? (
+                    <span className="ws-group-status is-approval" title={ft('sidebar.groupApproval', { count: groupApprovalCount })}>
+                      <Oculus state="approval" size={11} />
+                      <span>{groupApprovalCount}</span>
+                    </span>
+                  ) : isCollapsed && groupBusyCount > 0 ? (
+                    <span className="ws-group-status is-busy" title={ft('sidebar.groupBusy', { count: groupBusyCount })}>
+                      <Oculus state="thinking" size={11} />
+                    </span>
+                  ) : isCollapsed && groupUnread ? (
+                    <span className="chat-unread-dot ws-group-unread-dot" title={t('chat.unreadDone')} />
+                  ) : null}
                   <span className="ws-group-count">{g.chats.length}</span>
                 </button>
                 <div className="ws-group-actions">
@@ -813,7 +867,7 @@ export function Sidebar({
                         <div
                           key={c.id}
                           style={{ '--item-i': Math.min(idx, 12) } as CSSProperties}
-                          className={`chat-item${c.id === activeId && view === 'chat' ? ' active' : ''}${busy.has(c.id) ? ' is-busy' : ''}${ctxMenu?.targetKind === 'chat' && ctxMenu.targetKey === c.id ? ' ctx-target' : ''}`}
+                          className={`chat-item${c.id === activeId && view === 'chat' ? ' active' : ''}${awaitingApproval.has(c.id) ? ' is-approval' : busy.has(c.id) ? ' is-busy' : ''}${ctxMenu?.targetKind === 'chat' && ctxMenu.targetKey === c.id ? ' ctx-target' : ''}`}
                           onContextMenu={(e) => {
                             if (renamingId !== c.id) openChatContextMenu(e, c)
                           }}
@@ -850,7 +904,11 @@ export function Sidebar({
                                 onClick={() => void openChat(c.id)}
                                 title={c.workspace ? `${c.title || t('chat.untitled')} · ${c.workspace}` : c.title}
                               >
-                                {busy.has(c.id) ? (
+                                {awaitingApproval.has(c.id) ? (
+                                  <span className="chat-approval-indicator" title={ft('sidebar.awaitingApproval')}>
+                                    <Oculus state="approval" size={13} />
+                                  </span>
+                                ) : busy.has(c.id) ? (
                                   <Oculus state="thinking" size={13} />
                                 ) : unreadChats[c.id] ? (
                                   <span className="chat-unread-dot" title={t('chat.unreadDone')} />

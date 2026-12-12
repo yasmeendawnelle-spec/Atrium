@@ -421,10 +421,12 @@ test('Track 1D: maxAgentRounds cap and silent auto-memory extraction work safely
   await writeFile(join(dir, 'a.txt'), 'alpha', 'utf8')
 
   let mode: 'loop' | 'chat' = 'loop'
+  let loopStep = 0
   let extractCalls = 0
   const mock = await mockOpenAiServer((body) => {
     if (mode === 'loop') {
-      return { tool: { name: 'read_file', args: '{"path":"a.txt"}' } }
+      loopStep++
+      return { tool: { name: 'read_file', args: JSON.stringify({ path: 'a.txt', offset: loopStep, limit: 1 }) } }
     }
     if (JSON.stringify(body.messages ?? []).includes('Existing memories:')) {
       extractCalls++

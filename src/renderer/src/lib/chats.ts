@@ -57,6 +57,7 @@ export async function openChat(id: string): Promise<void> {
   const prevId = getState().activeChatId
   if (prevId && prevId !== id) void cleanupEmptyChat(prevId)
   navigate({ view: 'chat', chatId: id })
+  focusComposer()
   void call('agent.queueList', id)
     .then((items) => setState((s) => ({ queued: { ...s.queued, [id]: items } })))
     .catch(() => undefined)

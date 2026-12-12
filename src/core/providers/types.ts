@@ -19,9 +19,18 @@ export interface ChatRequest {
   cacheKey?: string
 }
 
+export interface RetryWaitInfo {
+  attempt: number
+  maxAttempts: number
+  delayMs: number
+  status?: number
+  reason: string
+}
+
 export interface StreamHandlers {
   onText(delta: string): void
   onReasoning?(delta: string): void
+  onRetryWait?(info: RetryWaitInfo): void
 }
 
 export interface ChatResult {
@@ -57,11 +66,46 @@ export interface ProviderAdapter {
 
 export class ProviderError extends Error {
   readonly status?: number
-  constructor(message: string, status?: number) {
+  readonly retryAfterMs?: number
+  constructor(message: string, status?: number, retryAfterMs?: number) {
     super(message)
     this.name = 'ProviderError'
     this.status = status
+    this.retryAfterMs = retryAfterMs
   }
+}
+
+/** Parses Retry-After / rate-limit reset headers into a bounded retry delay in ms. */
+export function parseRetryAfterMs(headers: Pick<Headers, 'get'>): number | undefined {
+  const clamp = (ms: number): number | undefined => {
+    if (!Number.isFinite(ms) || ms <= 0) return undefined
+    return Math.max(250, Math.min(60_000, Math.round(ms)))
+  }
+  const rawMs = headers.get('retry-after-ms')
+  if (rawMs) {
+    const parsed = Number(rawMs.trim())
+    if (Number.isFinite(parsed) && parsed > 0) return clamp(parsed)
+  }
+  const raw = headers.get('retry-after')
+  if (raw) {
+    const trimmed = raw.trim()
+    const secs = Number(trimmed)
+    if (Number.isFinite(secs) && secs > 0) return clamp(secs * 1000)
+    const dateMs = Date.parse(trimmed)
+    if (Number.isFinite(dateMs)) {
+      const delta = dateMs - Date.now()
+      if (delta > 0) return clamp(delta)
+    }
+  }
+  const reset = headers.get('x-ratelimit-reset-requests') ?? headers.get('x-ratelimit-reset-tokens')
+  if (reset) {
+    const m = /^(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?$/i.exec(reset.trim())
+    if (m && (m[1] || m[2] || m[3])) {
+      const total = (Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 1000 + Number(m[3] ?? 0)
+      if (total > 0) return clamp(total)
+    }
+  }
+  return undefined
 }
 
 /** Builds a readable error from a non-2xx HTTP response. */
@@ -90,7 +134,8 @@ export async function httpError(res: Response, label: string): Promise<ProviderE
             ? 'The provider had a server error. Try again in a moment.'
             : ''
   const msg = [`${label} returned ${res.status}.`, hint, detail && `Details: ${detail}`].filter(Boolean).join(' ')
-  return new ProviderError(msg, res.status)
+  const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res.headers) : undefined
+  return new ProviderError(msg, res.status, retryAfterMs)
 }
 
 export function joinUrl(base: string, path: string): string {

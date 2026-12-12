@@ -7,6 +7,7 @@ interface WorkspaceFileCacheEntry {
   files: string[]
   limit: number
   truncated: boolean
+  stamp: string
   at: number
 }
 
@@ -22,11 +23,16 @@ function sameOrInside(parent: string, target: string): boolean {
   return target === parent || target.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`)
 }
 
-export function getCachedWorkspaceFiles(realRoot: string, rawRoot: string, limit: number): string[] | null {
+export function getCachedWorkspaceFiles(
+  realRoot: string,
+  rawRoot: string,
+  limit: number,
+  stamp = '',
+): string[] | null {
   const key = normalizePath(realRoot)
   const entry = cache.get(key)
   if (!entry) return null
-  if (Date.now() - entry.at >= WORKSPACE_FILES_TTL_MS) {
+  if (entry.stamp !== stamp || Date.now() - entry.at >= WORKSPACE_FILES_TTL_MS) {
     cache.delete(key)
     return null
   }
@@ -43,6 +49,7 @@ export function setCachedWorkspaceFiles(
   limit: number,
   files: string[],
   truncated: boolean,
+  stamp = '',
 ): void {
   const key = normalizePath(realRoot)
   cache.set(key, {
@@ -51,6 +58,7 @@ export function setCachedWorkspaceFiles(
     files: [...files],
     limit,
     truncated,
+    stamp,
     at: Date.now(),
   })
 }

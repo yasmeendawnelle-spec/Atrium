@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { computeCacheHitRate, formatCostUsd } from '@shared/usage.ts'
 import {
   ArrowDownUp,
   BarChart3,
@@ -38,8 +39,11 @@ import { defaultBrowserModeForLocale } from '@shared/browserUrl.ts'
 import { groupModelsByVendor } from '@shared/relaypulse.ts'
 import {
   CONTEXT_WINDOW_PRESETS,
+  hasEnabledPluginFeature,
   normalizeContextWindowTokens,
   normalizeMaxAgentRounds,
+  normalizeSessionBudgetUsd,
+  SESSION_BUDGET_PRESETS,
   REASONING_EFFORT_LEVELS,
 } from '@shared/types.ts'
 import type {
@@ -1088,6 +1092,37 @@ function CodeSection() {
           />
         </div>
 
+        <div className="setting-row setting-row-stack">
+          <div className="setting-row-meta rounds-meta-head">
+            <div>
+              <strong>{t('settings.sessionBudgetTitle')}</strong>
+              <span>{t('settings.sessionBudgetHint')}</span>
+            </div>
+            <span className="rounds-current-badge">
+              {normalizeSessionBudgetUsd(settings.sessionBudgetUsd) === 0
+                ? t('settings.sessionBudgetUnlimited')
+                : `$${normalizeSessionBudgetUsd(settings.sessionBudgetUsd).toFixed(2)}`}
+            </span>
+          </div>
+          <div className="context-limit-pills" role="radiogroup" aria-label={t('settings.sessionBudgetTitle')}>
+            {SESSION_BUDGET_PRESETS.map((preset) => {
+              const active = normalizeSessionBudgetUsd(settings.sessionBudgetUsd) === preset
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`context-limit-pill${active ? ' active' : ''}`}
+                  onClick={() => void updateSetting({ sessionBudgetUsd: preset })}
+                >
+                  {preset === 0 ? t('settings.sessionBudgetUnlimited') : `$${preset}`}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
         <div className="setting-row-block">
           <div className="setting-row-meta">
             <strong>{t('chat.allowedRulesTitle')}</strong>
@@ -1382,10 +1417,12 @@ function SceneUsageChart({
   work,
   code,
   untaggedSceneMessages,
+  showTelemetry,
 }: {
   work: SceneUsageBreakdown
   code: SceneUsageBreakdown
   untaggedSceneMessages: number
+  showTelemetry: boolean
 }) {
   const { t } = useTranslation()
 
@@ -1529,7 +1566,7 @@ function SceneUsageChart({
               <span>
                 {t('settings.usageMetricOutput')} {formatCompactNum(item.data.outputTokens)}
               </span>
-              {item.data.cacheReadTokens > 0 && (
+              {showTelemetry && item.data.cacheReadTokens > 0 && (
                 <>
                   <span>·</span>
                   <span>
@@ -1552,6 +1589,7 @@ function SceneUsageChart({
 function UsageSection() {
   const { t } = useTranslation()
   const providers = useStore((s) => s.providers)
+  const showUsageTelemetry = useStore((s) => hasEnabledPluginFeature(s.plugins, 'usage-telemetry'))
   const [usage, setUsage] = useState<UsageSummary | null>(null)
   const [loading, setLoading] = useState(true)
 
@@ -1609,19 +1647,48 @@ function UsageSection() {
             </div>
           </div>
 
-          <div className="usage-cache-row">
-            <span className="summary-pill">
-              {t('settings.usageCacheRead')}: <strong>{formatCompactNum(usage.cacheReadTokens)}</strong>
-            </span>
-            <span className="summary-pill">
-              {t('settings.usageCacheWrite')}: <strong>{formatCompactNum(usage.cacheWriteTokens)}</strong>
-            </span>
-          </div>
+          {showUsageTelemetry ? (
+            <div className="usage-cache-row">
+              <span className="summary-pill">
+                {t('settings.usageCacheRead')}: <strong>{formatCompactNum(usage.cacheReadTokens)}</strong>
+              </span>
+              <span className="summary-pill">
+                {t('settings.usageCacheWrite')}: <strong>{formatCompactNum(usage.cacheWriteTokens)}</strong>
+              </span>
+              {usage.cacheReadTokens > 0 && (
+                <span className="summary-pill">
+                  {t('settings.usageCacheHitRate')}:{' '}
+                  <strong>{computeCacheHitRate(usage.inputTokens, usage.cacheReadTokens)}%</strong>
+                </span>
+              )}
+              {formatCostUsd(usage.estimatedCostUsd) && (
+                <span className="summary-pill">
+                  {t('settings.usageEstCost')}: <strong>{formatCostUsd(usage.estimatedCostUsd)}</strong>
+                </span>
+              )}
+            </div>
+          ) : (
+            <div className="plugin-discover-banner">
+              <div className="plugin-discover-banner-copy">
+                <Sparkles size={14} />
+                <span>{t('settings.usageTelemetryPluginHint')}</span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-small"
+                onClick={() => setState({ settingsOpen: false, view: 'market' })}
+              >
+                <Store size={13} />
+                <span>{t('settings.usageTelemetryPluginBtn')}</span>
+              </button>
+            </div>
+          )}
 
           <SceneUsageChart
             work={usage.byScene.work}
             code={usage.byScene.code}
             untaggedSceneMessages={usage.untaggedSceneMessages}
+            showTelemetry={showUsageTelemetry}
           />
 
           {usage.byProvider.length > 0 ? (
@@ -1937,6 +2004,21 @@ function SystemSection() {
               type="checkbox"
               checked={settings.keepAwakeWhileRunning !== false}
               onChange={(e) => void updateSetting({ keepAwakeWhileRunning: e.target.checked })}
+            />
+            <span />
+          </label>
+        </div>
+
+        <div className="toggle-row">
+          <div className="toggle-copy">
+            <strong>{ft('settings.notifyTitle')}</strong>
+            <span>{ft('settings.notifyDesc')}</span>
+          </div>
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={settings.notifyOnTurnComplete !== false}
+              onChange={(e) => void updateSetting({ notifyOnTurnComplete: e.target.checked })}
             />
             <span />
           </label>

@@ -1015,7 +1015,7 @@ export function StudioDrawer({
           </div>
         </div>
 
-        <div key={tab} className="studio-tab-panel">
+        <div className="studio-tab-panel">
           {tab === 'artifacts' && (
             <div className="studio-body">
               {selectedArtifact && (open || renderArtifactStage) ? (
@@ -1722,16 +1722,16 @@ export function StudioDrawer({
             </>
           )}
 
-          {tab === 'terminal' && open && (
-            <div className="studio-body studio-terminal-body">
+          {open && (
+            <div className="studio-body studio-terminal-body" hidden={tab !== 'terminal'}>
               <Suspense fallback={<div className="artifact-loading">{t('common.loading')}</div>}>
                 <TerminalPanel workspace={workspace} onSendOutputToChat={onSendTerminalOutput} />
               </Suspense>
             </div>
           )}
 
-          {tab === 'browser' && open && (
-            <div className="studio-body studio-terminal-body">
+          {open && (
+            <div className="studio-body studio-terminal-body" hidden={tab !== 'browser'}>
               <Suspense fallback={<div className="artifact-loading">{t('common.loading')}</div>}>
                 <BrowserPreviewPanel
                   active={open && tab === 'browser'}

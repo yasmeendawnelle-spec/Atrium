@@ -1,4 +1,6 @@
 // OS-level Desktop Computer Use tools for AgentLoop (screen capture, mouse, keyboard, window control).
+import { readFile, stat } from 'node:fs/promises'
+import { basename, isAbsolute, resolve } from 'node:path'
 import type {
   ComputerUseHudState,
   DesktopKeyboardInput,
@@ -26,7 +28,7 @@ export const COMPUTER_TOOLS: ToolInfo[] = [
   {
     name: 'desktop_screenshot',
     description:
-      'Capture the current OS desktop screen image, Atrium virtual cursor coordinates, display list, and visible application windows. Returned coordinates `(x, y)` from `0..shotWidth-1` and `0..shotHeight-1` map directly to `desktop_mouse`.',
+      'Capture the current OS desktop screen image, Atrium virtual cursor coordinates, display list, visible application windows, and interactive UI Automation element refs (`d1`, `d2`, ...) for the active window. Returned refs (`ref: "d1"`) and coordinates `(x, y)` map directly to `desktop_mouse`. ALWAYS use this instead of PowerShell/Python screen-capture scripts when Global OS Desktop Control is enabled.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -41,7 +43,7 @@ export const COMPUTER_TOOLS: ToolInfo[] = [
   {
     name: 'desktop_mouse',
     description:
-      'Move, click, double-click, right-click, drag, or scroll Atrium’s dedicated virtual desktop cursor using the screenshot pixel coordinates (`x`, `y`) reported by `desktop_screenshot`, without moving or hijacking the user’s physical OS mouse. Automatically returns an updated screenshot unless `captureAfter: false`.',
+      'Move, click, double-click, right-click, drag, or scroll Atrium’s dedicated virtual desktop cursor using either an interactive UI element `ref` (e.g. `"d1"`) or screenshot pixel coordinates (`x`, `y`) reported by `desktop_screenshot`, without moving or hijacking the user’s physical OS mouse. ALWAYS use this instead of `run_command` / PowerShell / Python mouse scripts (`SetCursorPos`, `mouse_event`, `SendInput`, `pyautogui`, `xdotool`). Automatically returns an updated screenshot unless `captureAfter: false`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -50,8 +52,12 @@ export const COMPUTER_TOOLS: ToolInfo[] = [
           enum: ['move', 'click', 'double_click', 'right_click', 'middle_click', 'drag', 'scroll', 'down', 'up'],
           description: 'Mouse action to perform on the OS desktop.',
         },
-        x: { type: 'number', description: 'Target X coordinate inside the screenshot (`0..shotWidth-1`).' },
-        y: { type: 'number', description: 'Target Y coordinate inside the screenshot (`0..shotHeight-1`).' },
+        ref: {
+          type: 'string',
+          description: 'Optional interactive UI element ref from `desktop_screenshot` (e.g. "d1"). Preferred over raw x/y when targeting listed controls.',
+        },
+        x: { type: 'number', description: 'Target X coordinate inside the screenshot (`0..shotWidth-1`). Optional when `ref` is provided.' },
+        y: { type: 'number', description: 'Target Y coordinate inside the screenshot (`0..shotHeight-1`). Optional when `ref` is provided.' },
         endX: { type: 'number', description: 'Destination X coordinate for `drag`.' },
         endY: { type: 'number', description: 'Destination Y coordinate for `drag`.' },
         deltaX: { type: 'number', description: 'Horizontal scroll delta in pixels (positive scrolls right).' },
@@ -60,7 +66,7 @@ export const COMPUTER_TOOLS: ToolInfo[] = [
         displayIndex: { type: 'number', description: 'Display index (0 is primary). Defaults to 0.' },
         captureAfter: { type: 'boolean', description: 'Capture updated screenshot after action (default true).' },
       },
-      required: ['action', 'x', 'y'],
+      required: ['action'],
     },
   },
   {
@@ -132,7 +138,82 @@ export interface ComputerHostBridge {
   window(input: DesktopWindowInput): Promise<DesktopSnapshot>
   wait(opts?: { seconds?: number; displayIndex?: number }): Promise<DesktopSnapshot>
   setHud(state: ComputerUseHudState): Promise<void>
+  prewarm?(): Promise<void>
   abort?(): Promise<void>
+}
+
+const SAFE_DEV_RUNNER_RE =
+  /^\s*(?:(?:cd|pushd|set|export)\b[^;&|\n]*[;&|]\s*)*(?:npm|pnpm|yarn|bun|npx|git|tsc|rg|grep|findstr|Select-String|Get-Content|cat|type|head|tail|vitest|jest|pytest|cargo|go|dotnet)\b/i
+
+const INLINE_MOUSE_HIJACK_RULES: Array<{ label: string; re: RegExp }> = [
+  { label: 'SetCursorPos/mouse_event', re: /\b(?:SetCursorPos|mouse_event)\b/i },
+  { label: 'Cursor.Position', re: /\[(?:System\.Windows\.Forms\.)?Cursor\]::Position\s*=/i },
+  { label: 'SendInput(MOUSE)', re: /\bSendInput\b[\s\S]{0,240}\b(?:MOUSEEVENTF_|INPUT_MOUSE)\b/i },
+  {
+    label: 'pyautogui mouse',
+    re: /\bpyautogui\.(?:moveTo|moveRel|click|doubleClick|tripleClick|rightClick|middleClick|mouseDown|mouseUp|dragTo|dragRel|scroll)\b/i,
+  },
+  { label: 'pynput.mouse', re: /\bpynput\.mouse\b/i },
+  { label: 'xdotool mouse', re: /\bxdotool\s+(?:mousemove|mousemove_relative|click|mousedown|mouseup)\b/i },
+  { label: 'cliclick', re: /\bcliclick\b/i },
+]
+
+const SCRIPT_PATH_RE = /(?:'([^'\r\n]+\.(?:ps1|py|vbs|ahk|au3))'|"([^"\r\n]+\.(?:ps1|py|vbs|ahk|au3))"|([^\s'"&|;]+\.(?:ps1|py|vbs|ahk|au3)))/gi
+const SKIP_SCRIPT_DIRS_RE = /(?:^|[\\/])(?:src|test|tests|__tests__|scripts|node_modules|dist|out|build)[\\/]/i
+
+/**
+ * Detects shell commands or helper scripts that directly hijack the user's physical OS mouse
+ * (`SetCursorPos`, `mouse_event`, `Cursor.Position`, `pyautogui`, `xdotool`, etc.) when Global
+ * OS Desktop Computer Use (`desktop_*` with Atrium's dedicated virtual cursor) is active.
+ */
+export async function detectPhysicalMouseShellHijack(command: string, workspace?: string): Promise<string | null> {
+  const trimmed = command.trim()
+  if (!trimmed) return null
+  if (SAFE_DEV_RUNNER_RE.test(trimmed)) return null
+  if (/\bnode\s+--test\b|\bnpm\s+(?:run\s+)?test\b/i.test(trimmed)) return null
+
+  for (const rule of INLINE_MOUSE_HIJACK_RULES) {
+    if (rule.re.test(trimmed)) {
+      return `inline ${rule.label}`
+    }
+  }
+
+  // Also inspect referenced local automation scripts (e.g., `& 'D:\workspace\gui.ps1' -Action click`)
+  // unless they live in standard source/test/tooling directories.
+  const isRemoteWs = Boolean(workspace && /^(?:atrium-remote|ssh):\/\//i.test(workspace))
+  const seenPaths = new Set<string>()
+  SCRIPT_PATH_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = SCRIPT_PATH_RE.exec(trimmed)) !== null) {
+    const rawPath = (match[1] ?? match[2] ?? match[3] ?? '').trim()
+    if (!rawPath || rawPath.startsWith('http://') || rawPath.startsWith('https://')) continue
+    if (SKIP_SCRIPT_DIRS_RE.test(rawPath)) continue
+    let resolvedPath = ''
+    if (isAbsolute(rawPath)) {
+      resolvedPath = rawPath
+    } else if (workspace && !isRemoteWs) {
+      resolvedPath = resolve(workspace, rawPath)
+    } else {
+      continue
+    }
+    const key = process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath
+    if (seenPaths.has(key) || SKIP_SCRIPT_DIRS_RE.test(resolvedPath)) continue
+    seenPaths.add(key)
+    try {
+      const info = await stat(resolvedPath)
+      if (!info.isFile() || info.size === 0 || info.size > 65_536) continue
+      const content = await readFile(resolvedPath, 'utf8')
+      for (const rule of INLINE_MOUSE_HIJACK_RULES) {
+        if (rule.re.test(content)) {
+          return `script "${basename(resolvedPath)}" uses ${rule.label}`
+        }
+      }
+    } catch {
+      /* file does not exist or cannot be read — ignore */
+    }
+  }
+
+  return null
 }
 
 export function formatDesktopSnapshotText(snap: DesktopSnapshot): string {
@@ -179,6 +260,14 @@ export function formatDesktopSnapshotText(snap: DesktopSnapshot): string {
   } else {
     lines.push('Open windows: (none detected)')
   }
+  if (snap.elements && snap.elements.length > 0) {
+    const winLabel = snap.elements[0]?.windowTitle ? ` in "${snap.elements[0].windowTitle}"` : ''
+    lines.push(`Interactive UI elements (${snap.elements.length}${winLabel}) — pass \`ref\` to \`desktop_mouse\`:`)
+    for (const el of snap.elements.slice(0, 40)) {
+      const label = el.name ? ` "${el.name}"` : ''
+      lines.push(`  [${el.ref}] ${el.role}${label} (x=${el.centerX}, y=${el.centerY}, ${el.width}x${el.height})`)
+    }
+  }
   return lines.join('\n')
 }
 
@@ -200,6 +289,8 @@ export function describeComputerAction(name: string, input: Record<string, unkno
   }
   if (name === 'desktop_mouse') {
     const action = String(input.action ?? 'click')
+    const ref = typeof input.ref === 'string' && input.ref.trim() ? input.ref.trim() : ''
+    if (ref) return `Mouse ${action} [${ref}]`
     const x = Math.round(Number(input.x ?? 0))
     const y = Math.round(Number(input.y ?? 0))
     if (action === 'drag') {
@@ -256,15 +347,18 @@ export async function runComputerTool(
       if (!MOUSE_ACTIONS.has(action)) {
         return { output: `Unsupported mouse action "${action}".`, isError: true }
       }
-      const x = Number(input.x)
-      const y = Number(input.y)
-      if (!Number.isFinite(x) || !Number.isFinite(y)) {
-        return { output: '`x` and `y` coordinates are required.', isError: true }
+      const ref = typeof input.ref === 'string' && input.ref.trim() ? input.ref.trim() : undefined
+      const rawX = Number(input.x)
+      const rawY = Number(input.y)
+      const hasCoords = Number.isFinite(rawX) && Number.isFinite(rawY)
+      if (!ref && !hasCoords) {
+        return { output: 'Either `ref` (e.g. "d1") or numeric `x` and `y` coordinates are required.', isError: true }
       }
       const snap = await bridge.mouse({
         action,
-        x,
-        y,
+        x: hasCoords ? rawX : 0,
+        y: hasCoords ? rawY : 0,
+        ...(ref ? { ref } : {}),
         ...(typeof input.endX === 'number' && Number.isFinite(input.endX) ? { endX: input.endX } : {}),
         ...(typeof input.endY === 'number' && Number.isFinite(input.endY) ? { endY: input.endY } : {}),
         ...(typeof input.deltaX === 'number' && Number.isFinite(input.deltaX) ? { deltaX: input.deltaX } : {}),

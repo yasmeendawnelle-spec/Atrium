@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { AppWindow, ExternalLink, FolderInput, FolderOpen, GitCompareArrows, GitFork, MessageSquare, Minimize2, Moon, Network, Package, Plug, Plus, RefreshCw, RotateCw, Search, Settings, ShieldCheck, Sparkles, Store, Sun } from 'lucide-react'
+import { AppWindow, ExternalLink, FolderInput, FolderOpen, GitCompareArrows, GitFork, Keyboard, MessageSquare, Minimize2, Moon, Network, Package, Plug, Plus, RefreshCw, RotateCw, Search, Settings, ShieldCheck, Sparkles, Store, Sun } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { isEmptyChatStub } from '@shared/types.ts'
 import { resolveConversationTarget, resolveOrchestratorExecutor, shortModelLabel } from '@shared/orchestrator.ts'
@@ -43,6 +43,9 @@ export function CommandPalette() {
   const [query, setQuery] = useState('')
   const [idx, setIdx] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  const isMac = typeof document !== 'undefined' && document.documentElement.dataset.platform === 'mac'
+  const modKey = isMac ? '⌘' : 'Ctrl+'
 
   const close = () => setState({ paletteOpen: false })
 
@@ -72,7 +75,7 @@ export function CommandPalette() {
         id: 'act:new',
         group: 'action',
         label: t('nav.newChat'),
-        sub: 'Ctrl+N',
+        sub: `${modKey}N`,
         icon: Plus,
         run: () => void newChat(),
       },
@@ -80,6 +83,7 @@ export function CommandPalette() {
         id: 'act:window',
         group: 'action',
         label: t('nav.newWindow'),
+        sub: `${modKey}Shift+N`,
         icon: ExternalLink,
         run: () => void shell.newWindow(),
       },
@@ -132,9 +136,17 @@ export function CommandPalette() {
         id: 'act:settings',
         group: 'action',
         label: t('nav.settings'),
-        sub: 'Ctrl+,',
+        sub: `${modKey},`,
         icon: Settings,
         run: () => openSettings('general'),
+      },
+      {
+        id: 'act:shortcuts',
+        group: 'action',
+        label: ft('shortcuts.paletteLabel'),
+        sub: `${modKey}/`,
+        icon: Keyboard,
+        run: () => setState({ shortcutsOpen: true }),
       },
       {
         id: 'act:orchestrator',
@@ -234,7 +246,10 @@ export function CommandPalette() {
       },
     )
 
-    for (const c of chats.filter((m) => !isEmptyChatStub(m, Boolean(live[m.id]?.busy))).slice(0, 12)) {
+    const q = query.trim().toLowerCase()
+    const nonEmptyChats = chats.filter((m) => !isEmptyChatStub(m, Boolean(live[m.id]?.busy)))
+    const chatPool = q ? nonEmptyChats : nonEmptyChats.slice(0, 12)
+    for (const c of chatPool) {
       out.push({
         id: `chat:${c.id}`,
         group: 'chat',
@@ -281,14 +296,21 @@ export function CommandPalette() {
       })
     }
 
-    const q = query.trim().toLowerCase()
     if (!q) return out
-    return out.filter((item) => item.label.toLowerCase().includes(q) || (item.sub && item.sub.toLowerCase().includes(q)))
-  }, [open, query, chats, live, activeChatId, activeConv, activeMeta, targetChatId, effectiveTarget, providers, settings, update, t])
+    return out
+      .filter((item) => item.label.toLowerCase().includes(q) || (item.sub && item.sub.toLowerCase().includes(q)))
+      .slice(0, 48)
+  }, [open, query, chats, live, activeChatId, activeConv, activeMeta, targetChatId, effectiveTarget, providers, settings, update, t, ft, modKey])
 
   useEffect(() => {
     if (idx >= items.length) setIdx(0)
   }, [items.length, idx])
+
+  useEffect(() => {
+    if (!open) return
+    const selectedEl = listRef.current?.querySelector<HTMLElement>('.palette-item.selected')
+    selectedEl?.scrollIntoView({ block: 'nearest' })
+  }, [open, idx])
 
   if (!open) return null
 
@@ -343,7 +365,7 @@ export function CommandPalette() {
           />
           <kbd className="palette-kbd">Esc</kbd>
         </div>
-        <div className="palette-list">
+        <div className="palette-list" ref={listRef}>
           {items.length === 0 ? (
             <div className="palette-empty">{t('palette.empty')}</div>
           ) : (

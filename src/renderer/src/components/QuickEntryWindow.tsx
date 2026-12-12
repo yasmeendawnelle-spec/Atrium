@@ -1,6 +1,6 @@
 // Floating Quick Entry bar opened via global hotkey (Alt+Space).
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent } from 'react'
-import { ArrowUp, Camera, ExternalLink, Mic, MicOff, Square, X } from 'lucide-react'
+import { ArrowUp, Camera, Check, Copy, ExternalLink, Mic, MicOff, Plus, Square, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { ImageAttachment } from '@shared/types.ts'
 import { applyLocale } from '../i18n.ts'
@@ -9,11 +9,15 @@ import { stopChat } from '../lib/chats.ts'
 import { fileToImageAttachment } from '../lib/images.ts'
 import { handleCoreEvent, liveFor, loadAll, setState, toast, useChatStream, useStore } from '../lib/store.ts'
 import { useVoiceDictation } from '../lib/useVoiceDictation.ts'
+import { useFeatureText } from '../locales/features.ts'
+import { ApprovalCard } from './ApprovalCard.tsx'
+import { Markdown } from './Markdown.tsx'
 import { Oculus } from './Oculus.tsx'
 import { folderName } from './WorkspacePicker.tsx'
 
 export function QuickEntryWindow() {
   const { t } = useTranslation()
+  const ft = useFeatureText()
   const settings = useStore((s) => s.settings)
   const account = useStore((s) => s.account)
   const providers = useStore((s) => s.providers)
@@ -21,6 +25,7 @@ export function QuickEntryWindow() {
   const [text, setText] = useState('')
   const [images, setImages] = useState<ImageAttachment[]>([])
   const [chatId, setChatId] = useState<string | null>(null)
+  const [copiedReply, setCopiedReply] = useState(false)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
   const lastHeightRef = useRef(0)
@@ -104,7 +109,7 @@ export function QuickEntryWindow() {
     const observer = new ResizeObserver(syncHeight)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [text, images.length, answerText, live.busy, live.error, account.connected])
+  }, [text, images.length, answerText, live.busy, live.error, live.approvals.length, account.connected])
 
   const captureScreen = async () => {
     try {
@@ -241,7 +246,40 @@ export function QuickEntryWindow() {
 
       {(answerText || live.error) && (
         <div className="quick-reply">
-          {live.error ? <p className="warn small">{live.error}</p> : <pre>{answerText}</pre>}
+          {live.error ? (
+            <p className="warn small">{live.error}</p>
+          ) : (
+            <>
+              <div className="quick-reply-md">
+                <Markdown text={answerText} streaming={live.busy} />
+              </div>
+              {!live.busy && answerText.trim() && (
+                <div className="quick-reply-actions">
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(answerText).then(() => {
+                        setCopiedReply(true)
+                        setTimeout(() => setCopiedReply(false), 1600)
+                      })
+                    }}
+                  >
+                    {copiedReply ? <Check size={11} /> : <Copy size={11} />}
+                    <span>{copiedReply ? ft('quick.copiedReply') : ft('quick.copyReply')}</span>
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {live.approvals.length > 0 && (
+        <div className="quick-approvals">
+          {live.approvals.map((a, idx) => (
+            <ApprovalCard key={a.approvalId} request={a} enableHotkeys={idx === 0} />
+          ))}
         </div>
       )}
 
@@ -286,15 +324,32 @@ export function QuickEntryWindow() {
             </span>
           )}
           {chatId && (
-            <button
-              type="button"
-              className="quick-open-btn"
-              onClick={() => void shell.quickOpenChat(chatId)}
-              title={t('quick.openInAtrium')}
-            >
-              <ExternalLink size={12} />
-              <span>{t('quick.openInAtrium')}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="quick-open-btn"
+                disabled={live.busy}
+                onClick={() => {
+                  setChatId(null)
+                  setText('')
+                  setImages([])
+                  requestAnimationFrame(() => inputRef.current?.focus())
+                }}
+                title={ft('quick.newChat')}
+              >
+                <Plus size={12} />
+                <span>{ft('quick.newChat')}</span>
+              </button>
+              <button
+                type="button"
+                className="quick-open-btn"
+                onClick={() => void shell.quickOpenChat(chatId)}
+                title={t('quick.openInAtrium')}
+              >
+                <ExternalLink size={12} />
+                <span>{t('quick.openInAtrium')}</span>
+              </button>
+            </>
           )}
           {live.busy ? (
             <button

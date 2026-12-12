@@ -5,6 +5,7 @@ import type { CoreEvent } from '@shared/ipc.ts'
 import { shouldCarryOverPlanToNextTurn } from '@shared/plan.ts'
 import type {
   ActivePluginThemePayload,
+  AgentErrorKind,
   AgentEvent,
   AppSettings,
   ApprovalRequest,
@@ -92,7 +93,17 @@ export interface LiveTurn {
     handoffCount: number
   }
   plan?: ConversationPlan | null
+  retryWait?: {
+    attempt: number
+    maxAttempts: number
+    delayMs: number
+    startedAt: number
+    status?: number
+    reason: string
+  }
   error?: string
+  errorKind?: AgentErrorKind
+  errorStatus?: number
   endReason?: 'done' | 'aborted' | 'error' | 'max_rounds' | 'truncated'
   truncation?: 'token_limit' | 'stream_interrupted'
 }
@@ -119,6 +130,7 @@ export interface State {
   navIndex: number
   sidebarOpen: boolean
   paletteOpen: boolean
+  shortcutsOpen: boolean
   fleetOpen: boolean
   policyOpen: boolean
   sessionImportOpen: boolean
@@ -185,6 +197,46 @@ export interface State {
   toast: { id: number; text: string; tone: 'ok' | 'error' } | null
 }
 
+const DRAFTS_STORAGE_KEY = 'atrium.drafts.v1'
+
+function loadPersistedDrafts(): Record<string, ChatDraft> {
+  try {
+    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object') return {}
+    const out: Record<string, ChatDraft> = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string' && v.length > 0 && v.length <= 16_000) {
+        out[k] = { ...EMPTY_DRAFT, text: v }
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+let draftPersistTimer: ReturnType<typeof setTimeout> | null = null
+function schedulePersistDrafts(drafts: Record<string, ChatDraft>): void {
+  if (draftPersistTimer) clearTimeout(draftPersistTimer)
+  draftPersistTimer = setTimeout(() => {
+    draftPersistTimer = null
+    try {
+      const compact: Record<string, string> = {}
+      const entries = Object.entries(drafts)
+        .filter(([, d]) => Boolean(d?.text?.trim()))
+        .slice(-40)
+      for (const [k, d] of entries) {
+        compact[k] = d.text.slice(0, 16_000)
+      }
+      localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(compact))
+    } catch {
+      /* ignore quota error */
+    }
+  }, 250)
+}
+
 let state: State = {
   ready: false,
   view: 'chat',
@@ -193,6 +245,7 @@ let state: State = {
   navIndex: 0,
   sidebarOpen: localStorage.getItem('atrium.sidebar') !== 'closed',
   paletteOpen: false,
+  shortcutsOpen: false,
   fleetOpen: false,
   policyOpen: false,
   sessionImportOpen: false,
@@ -233,7 +286,7 @@ let state: State = {
   queued: {},
   sideChats: {},
   diffComments: {},
-  drafts: {},
+  drafts: loadPersistedDrafts(),
   sessionAllows: [],
   changesRevision: 0,
   update: null,
@@ -453,7 +506,9 @@ export function updateDraft(chatId: string | null, fn: (cur: ChatDraft) => ChatD
   setState((s) => {
     const cur = s.drafts[key] ?? EMPTY_DRAFT
     const next = fn(cur)
-    return { drafts: { ...s.drafts, [key]: next } }
+    const nextDrafts = { ...s.drafts, [key]: next }
+    schedulePersistDrafts(nextDrafts)
+    return { drafts: nextDrafts }
   })
 }
 
@@ -534,6 +589,19 @@ function onAgent(e: AgentEvent): void {
     setState((s) => ({ queued: { ...s.queued, [e.conversationId]: e.items } }))
     return
   }
+  if (e.type === 'queue_restored') {
+    const restoredText = e.items
+      .map((item) => item.text.trim())
+      .filter(Boolean)
+      .join('\n\n')
+    if (restoredText) {
+      updateDraft(e.conversationId, (cur) => ({
+        ...cur,
+        text: cur.text.trim() ? `${restoredText}\n\n${cur.text}` : restoredText,
+      }))
+    }
+    return
+  }
   const id = e.conversationId
   switch (e.type) {
     case 'turn_start': {
@@ -554,11 +622,24 @@ function onAgent(e: AgentEvent): void {
       })
     }
     case 'text_delta':
+      if (state.live[id]?.retryWait) updateTurn(id, () => ({ retryWait: undefined }))
       queueStreamDelta(id, 'text', e.text)
       return
     case 'reasoning_delta':
+      if (state.live[id]?.retryWait) updateTurn(id, () => ({ retryWait: undefined }))
       queueStreamDelta(id, 'reasoning', e.text)
       return
+    case 'retry_wait':
+      return updateTurn(id, () => ({
+        retryWait: {
+          attempt: e.attempt,
+          maxAttempts: e.maxAttempts,
+          delayMs: e.delayMs,
+          startedAt: Date.now(),
+          status: e.status,
+          reason: e.reason,
+        },
+      }))
     case 'tool_call':
       if ((e.call.name.startsWith('browser_') || e.call.name === 'preview_start') && !autoOpenedBrowserChats.has(id) && getState().activeChatId === id) {
         autoOpenedBrowserChats.add(id)
@@ -669,7 +750,12 @@ function onAgent(e: AgentEvent): void {
       return
     case 'error':
       flushStreamDeltas()
-      return updateTurn(id, () => ({ error: e.message }))
+      return updateTurn(id, () => ({
+        retryWait: undefined,
+        error: e.message,
+        errorKind: e.errorKind,
+        errorStatus: e.status,
+      }))
     case 'turn_end': {
       pendingStreamDeltas.delete(id)
       activeStreams.delete(id)
@@ -692,6 +778,7 @@ function onAgent(e: AgentEvent): void {
         hasReasoning: false,
         approvals: [],
         compacting: undefined,
+        retryWait: undefined,
         orchestrator: undefined,
         endReason: e.reason,
         truncation: e.truncation,
@@ -1215,11 +1302,21 @@ export function navigate(target: NavEntry, opts?: { replace?: boolean }): void {
 }
 
 async function applyHistoryEntry(entry: NavEntry, idx: number): Promise<void> {
-  setState({
-    navIndex: idx,
-    view: entry.view,
-    ...(entry.view === 'chat' ? { activeChatId: entry.chatId } : {}),
-    ...(entry.view === 'connections' ? { connectionsTab: entry.connectionsTab ?? 'mcp' } : {}),
+  setState((s) => {
+    const nextUnread =
+      entry.view === 'chat' && entry.chatId && s.unreadChats[entry.chatId]
+        ? (() => {
+            const copy = { ...s.unreadChats }
+            delete copy[entry.chatId!]
+            return copy
+          })()
+        : s.unreadChats
+    return {
+      navIndex: idx,
+      view: entry.view,
+      ...(entry.view === 'chat' ? { activeChatId: entry.chatId, unreadChats: nextUnread } : {}),
+      ...(entry.view === 'connections' ? { connectionsTab: entry.connectionsTab ?? 'mcp' } : {}),
+    }
   })
   if (entry.view === 'chat' && entry.chatId) {
     const id = entry.chatId

@@ -128,13 +128,15 @@ function parseUsageChunk(raw: Record<string, any>, prev?: TokenUsage): TokenUsag
   let inputTokens = typeof raw.prompt_tokens === 'number' ? raw.prompt_tokens : (prev?.inputTokens ?? 0)
   // Some Anthropic-over-OpenAI proxies report only uncached tokens in `prompt_tokens` alongside
   // `cache_read_input_tokens` / `cache_creation_input_tokens`; ensure `inputTokens` is total input.
+  const rawCacheRead = typeof raw.cache_read_input_tokens === 'number' ? raw.cache_read_input_tokens : 0
+  const rawCacheCreate = typeof raw.cache_creation_input_tokens === 'number' ? raw.cache_creation_input_tokens : 0
   if (
-    typeof raw.cache_read_input_tokens === 'number' &&
+    (rawCacheRead > 0 || rawCacheCreate > 0) &&
     typeof raw.prompt_tokens_details?.cached_tokens !== 'number' &&
     typeof raw.prompt_cache_hit_tokens !== 'number' &&
-    inputTokens < raw.cache_read_input_tokens
+    inputTokens < rawCacheRead + rawCacheCreate
   ) {
-    inputTokens = inputTokens + raw.cache_read_input_tokens + (typeof raw.cache_creation_input_tokens === 'number' ? raw.cache_creation_input_tokens : 0)
+    inputTokens = inputTokens + rawCacheRead + rawCacheCreate
   }
   return {
     inputTokens,

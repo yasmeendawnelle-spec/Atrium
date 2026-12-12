@@ -277,6 +277,21 @@ export class CheckpointStore {
     await this.removeKeysFromCheckpoints(conversationId, new Set([key]))
   }
 
+  /** Returns the deduplicated list of files that have revertible checkpoints at or after `minMessageIndex`. */
+  async previewRewind(conversationId: string, minMessageIndex: number): Promise<string[]> {
+    const turns = await this.loadTurns(conversationId)
+    if (turns.length === 0) return []
+    const files = new Set<string>()
+    for (const rec of turns) {
+      if (rec.messageIndex < minMessageIndex) continue
+      for (const snap of rec.snapshots) {
+        if (snap.path) files.add(snap.path)
+        if (snap.fromPath) files.add(snap.fromPath)
+      }
+    }
+    return [...files].sort((a, b) => a.localeCompare(b))
+  }
+
   async rewindToTurn(conversationId: string, workspace: string, minMessageIndex: number): Promise<string[]> {
     const turns = await this.loadTurns(conversationId)
     if (turns.length === 0) return []

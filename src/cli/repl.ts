@@ -73,7 +73,8 @@ import {
   type CliPalette,
   type CliRenderer,
 } from './render.ts'
-import type { CliRuntime } from './runtime.ts'
+import { loadCliHistory, saveCliHistory } from './history.ts'
+import type { CliApprovalOutcome, CliRuntime } from './runtime.ts'
 import { selectOption, type SelectOption } from './select.ts'
 import { renderFramedCard, renderHelpCard, renderWelcomeScreen, setTerminalTitle } from './ui.ts'
 import type { TerminalViewport } from './viewport.ts'
@@ -128,8 +129,9 @@ const SLASH_COMMANDS: readonly ComposerCommandItem[] = [
   { cmd: '/btw', hint: 'Ephemeral cache-aware side question without polluting main thread' },
   { cmd: '/diff', hint: 'Inspect uncommitted & checkpointed file diffs' },
   { cmd: '/review', hint: 'Run AI Code Review on uncommitted or branch changes' },
-  { cmd: '/undo', hint: 'Revert last user turn and checkpointed file edits' },
+  { cmd: '/undo', hint: 'Preview & revert last user turn and checkpointed file edits' },
   { cmd: '/rewind', hint: 'Alias for /undo — rewind last user turn & file edits' },
+  { cmd: '/continue', hint: 'Continue a truncated or max-rounds response' },
   { cmd: '/new', hint: 'Start a fresh conversation' },
   { cmd: '/resume', hint: 'Switch to a saved conversation' },
   { cmd: '/retry', hint: 'Regenerate last assistant reply' },
@@ -471,10 +473,13 @@ export async function runInteractiveRepl(
 
   let conversation = opts.conversation
   let turnActive = false
-  const history: string[] = []
+  let nextDraftText = ''
+  const history: string[] = await loadCliHistory(runtime.dataDir)
   let cachedWorkspaceFiles: string[] = []
   let cachedGitBranch: string | undefined
   let cachedGitDirty = 0
+  let pauseTurnKeys: (() => void) | null = null
+  let resumeTurnKeys: (() => void) | null = null
 
   const commandIo: CommandIo = {
     stdin: input,
@@ -506,7 +511,24 @@ export async function runInteractiveRepl(
 
   // The @-mention file list is only needed once the user types `@`, so the banner never waits for it.
   const refreshWorkspaceFiles = async (ws = conversation.workspace ?? runtime.workspace) => {
-    cachedWorkspaceFiles = ws ? await listWorkspaceFiles(ws, 400).catch(() => []) : []
+    cachedWorkspaceFiles = ws ? await listWorkspaceFiles(ws, 1500).catch(() => []) : []
+  }
+
+  const printRecentRecap = (conv: Conversation) => {
+    const visible = conv.messages.filter(
+      (m): m is Exclude<Conversation['messages'][number], { role: 'tool' }> =>
+        (m.role === 'user' && !m.isSummary) || (m.role === 'assistant' && Boolean(m.text.trim())),
+    )
+    if (visible.length === 0) return
+    const tail = visible.slice(-4)
+    const palette = renderer.palette
+    stdout.write(`\n  ${palette.muted(`── Resumed "${conv.title || 'Untitled'}" (${conv.messages.length} msgs) ──`)}\n`)
+    for (const m of tail) {
+      const prefix = m.role === 'user' ? palette.cyan('You:') : palette.accent('Atrium:')
+      const snippet = m.text.replace(/\s+/g, ' ').trim()
+      stdout.write(`  ${prefix} ${palette.subtle(snippet.length > 120 ? `${snippet.slice(0, 117)}...` : snippet)}\n`)
+    }
+    stdout.write('\n')
   }
 
   const updateWindowTitle = (busy: boolean) => {
@@ -547,51 +569,71 @@ export async function runInteractiveRepl(
     }
   }
 
-  let approvalQueue: Promise<ApprovalDecision> = Promise.resolve('deny')
+  let approvalQueue: Promise<CliApprovalOutcome> = Promise.resolve('deny')
   if (!opts.autoApprove) {
     runtime.setApprovalHandler((req) => {
       const next = approvalQueue
-        .catch(() => 'deny' as ApprovalDecision)
-        .then(async (): Promise<ApprovalDecision> => {
+        .catch(() => 'deny' as CliApprovalOutcome)
+        .then(async (): Promise<CliApprovalOutcome> => {
+          pauseTurnKeys?.()
           renderer.pauseStreamForPrompt()
+          if (isTty) stderr.write('\x07')
           const termCols = (stdout as NodeJS.WriteStream).columns || 90
           stdout.write(`${formatApprovalPreview(req, renderer, termCols)}\n\n`)
-          const decision = await selectOption<ApprovalDecision>({
-            title: 'Allow this action?',
-            options: [
-              { value: 'allow', label: 'Allow once', shortcut: 'y', hint: 'Permit this single call' },
-              {
-                value: 'allow_session',
-                label: 'Allow for this session',
-                shortcut: 's',
-                hint: 'Same workspace & tool kind',
-              },
-              {
-                value: 'allow_always',
-                label: 'Allow always',
-                shortcut: 'a',
-                hint: req.alwaysRuleLabel || 'Persist workspace allow rule',
-              },
-              { value: 'deny', label: 'Deny', shortcut: 'n', hint: 'Decline and tell the model' },
-            ],
-            viewport,
-            palette: renderer.palette,
-            stdin: input,
-            stdout,
-          })
-          if (useViewport && viewport) {
-            const st = runtime.settings.get()
-            const cols = (rawStdout as NodeJS.WriteStream).columns || 80
-            viewport.renderDock(
-              renderWorkingDockLines(
-                { mode: st.agentMode ?? 'auto', effort: st.reasoningEffort ?? 'auto', ultracode: st.ultracode === true },
-                renderer.palette,
-                cols,
-              ),
-              null,
-            )
+          type CliChoice = ApprovalDecision | 'deny_feedback'
+          try {
+            const choice = await selectOption<CliChoice>({
+              title: 'Allow this action?',
+              options: [
+                { value: 'allow', label: 'Allow once', shortcut: 'y', hint: 'Permit this single call' },
+                {
+                  value: 'allow_session',
+                  label: 'Allow for this session',
+                  shortcut: 's',
+                  hint: 'Same workspace & tool kind',
+                },
+                {
+                  value: 'allow_always',
+                  label: 'Allow always',
+                  shortcut: 'a',
+                  hint: req.alwaysRuleLabel || 'Persist workspace allow rule',
+                },
+                { value: 'deny', label: 'Deny', shortcut: 'n', hint: 'Decline and tell the model' },
+                {
+                  value: 'deny_feedback',
+                  label: 'Deny with feedback',
+                  shortcut: 'f',
+                  hint: 'Decline and tell the model what to do instead',
+                },
+              ],
+              viewport,
+              palette: renderer.palette,
+              stdin: input,
+              stdout,
+            })
+            let outcome: CliApprovalOutcome = 'deny'
+            if (choice === 'deny_feedback') {
+              const fb = (await askWithPrompt('Feedback for model: ')).trim()
+              outcome = { decision: 'deny', ...(fb ? { feedback: fb } : {}) }
+            } else {
+              outcome = choice ?? 'deny'
+            }
+            if (useViewport && viewport) {
+              const st = runtime.settings.get()
+              const cols = (rawStdout as NodeJS.WriteStream).columns || 80
+              viewport.renderDock(
+                renderWorkingDockLines(
+                  { mode: st.agentMode ?? 'auto', effort: st.reasoningEffort ?? 'auto', ultracode: st.ultracode === true },
+                  renderer.palette,
+                  cols,
+                ),
+                null,
+              )
+            }
+            return outcome
+          } finally {
+            resumeTurnKeys?.()
           }
-          return decision ?? 'deny'
         })
       approvalQueue = next
       return next
@@ -689,6 +731,116 @@ export async function runInteractiveRepl(
     stdout.write(banner)
   }
 
+  const updateWorkingDock = (status: string) => {
+    if (!useViewport || !viewport) return
+    const st = runtime.settings.get()
+    const cols = (rawStdout as NodeJS.WriteStream).columns || 80
+    viewport.renderDock(
+      renderWorkingDockLines(
+        {
+          mode: st.agentMode ?? 'auto',
+          effort: st.reasoningEffort ?? 'auto',
+          ultracode: st.ultracode === true,
+          status,
+        },
+        renderer.palette,
+        cols,
+      ),
+      null,
+    )
+  }
+
+  const withTurnInterruptAndDock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    updateWorkingDock('Thinking...')
+    const offDock = runtime.onEvent((ev) => {
+      if (!('conversationId' in ev) || ev.conversationId !== conversation.id) return
+      if (ev.type === 'tool_call') updateWorkingDock(`Running ${ev.call.name}...`)
+      else if (ev.type === 'compacting' && ev.active) updateWorkingDock('Compacting context...')
+      else if (ev.type === 'retry_wait') {
+        const s = Math.max(1, Math.ceil(ev.delayMs / 1000))
+        updateWorkingDock(`Retrying (${ev.attempt}/${ev.maxAttempts}) in ${s}s...`)
+      } else if (ev.type === 'text_delta') {
+        updateWorkingDock('Responding...')
+      }
+    })
+
+    const ttyIn = input as NodeJS.ReadStream
+    const canRawEsc = isTty && typeof ttyIn.setRawMode === 'function'
+    let escTimer: ReturnType<typeof setTimeout> | null = null
+    let attached = false
+    const triggerInterrupt = () => {
+      if (turnActive && runtime.agent.busy(conversation.id)) {
+        runtime.agent.stop(conversation.id)
+        stderr.write(`\n${renderer.palette.yellow('Interrupted current turn.')}\n`)
+      }
+    }
+    const onTurnData = (chunk: Buffer | string) => {
+      const s = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      if (s === '\x03') {
+        if (escTimer) {
+          clearTimeout(escTimer)
+          escTimer = null
+        }
+        triggerInterrupt()
+        return
+      }
+      if (s === '\x1b') {
+        // Distinguish bare Escape press from multi-byte ANSI sequences.
+        if (escTimer) clearTimeout(escTimer)
+        escTimer = setTimeout(() => {
+          escTimer = null
+          triggerInterrupt()
+        }, 45)
+        return
+      }
+      if (escTimer) {
+        clearTimeout(escTimer)
+        escTimer = null
+      }
+    }
+    const attach = () => {
+      if (!canRawEsc || attached) return
+      attached = true
+      try {
+        ttyIn.setRawMode(true)
+        ttyIn.resume()
+        ttyIn.on('data', onTurnData)
+      } catch {
+        attached = false
+      }
+    }
+    const detach = () => {
+      if (escTimer) {
+        clearTimeout(escTimer)
+        escTimer = null
+      }
+      if (!canRawEsc || !attached) return
+      attached = false
+      ttyIn.off('data', onTurnData)
+      try {
+        ttyIn.setRawMode(false)
+        ttyIn.pause()
+      } catch {
+        /* ignore */
+      }
+    }
+    pauseTurnKeys = detach
+    resumeTurnKeys = attach
+    turnActive = true
+    updateWindowTitle(true)
+    attach()
+    try {
+      return await fn()
+    } finally {
+      detach()
+      pauseTurnKeys = null
+      resumeTurnKeys = null
+      offDock()
+      turnActive = false
+      updateWindowTitle(false)
+    }
+  }
+
   const runPromptTurn = async (promptText: string) => {
     runtime.assertReady()
     const expandedPrompt = await expandFileMentions(
@@ -697,35 +849,14 @@ export async function runInteractiveRepl(
       stdout,
       renderer.palette,
     )
-    if (useViewport && viewport) {
-      const st = runtime.settings.get()
-      const cols = (rawStdout as NodeJS.WriteStream).columns || 80
-      viewport.renderDock(
-        renderWorkingDockLines(
-          {
-            mode: st.agentMode ?? 'auto',
-            effort: st.reasoningEffort ?? 'auto',
-            ultracode: st.ultracode === true,
-            status: 'Thinking...',
-          },
-          renderer.palette,
-          cols,
-        ),
-        null,
-      )
-    }
-    turnActive = true
-    updateWindowTitle(true)
     try {
-      const outcome = await runtime.runTurn(conversation, expandedPrompt)
+      const outcome = await withTurnInterruptAndDock(() => runtime.runTurn(conversation, expandedPrompt))
       const latest = await runtime.chats.get(conversation.id)
       if (latest) conversation = latest
       if (outcome.reason === 'error' && outcome.errorMessage) {
         stderr.write('\n')
       }
     } finally {
-      turnActive = false
-      updateWindowTitle(false)
       await refreshWorkspaceMeta()
     }
   }
@@ -1196,6 +1327,7 @@ export async function runInteractiveRepl(
             return 'continue'
           }
           conversation = loaded
+          printRecentRecap(conversation)
           return 'continue'
         }
         const idx = Number(arg)
@@ -1213,22 +1345,23 @@ export async function runInteractiveRepl(
           return 'continue'
         }
         conversation = loaded
-        stdout.write(`Resumed "${conversation.title}" (${conversation.messages.length} messages).\n`)
+        printRecentRecap(conversation)
+        return 'continue'
+      }
+
+      case '/continue': {
+        await runPromptTurn(arg || 'Continue seamlessly from where you stopped.')
         return 'continue'
       }
 
       case '/retry': {
         runtime.assertReady()
-        turnActive = true
-        updateWindowTitle(true)
-        try {
+        await withTurnInterruptAndDock(async () => {
           await runtime.agent.regenerate(conversation)
           const latest = await runtime.chats.get(conversation.id)
           if (latest) conversation = latest
-        } finally {
-          turnActive = false
-          updateWindowTitle(false)
-        }
+        })
+        await refreshWorkspaceMeta()
         return 'continue'
       }
 
@@ -1392,8 +1525,41 @@ export async function runInteractiveRepl(
 
       case '/undo':
       case '/rewind': {
-        const res = await runtime.undoLastTurn(conversation.id)
+        const preview = await runtime.previewUndoLastTurn(conversation.id)
+        let revertFiles = true
+        if (isTty) {
+          const filesSummary =
+            preview.revertibleFiles.length > 0
+              ? `${preview.revertibleFiles.length} checkpointed file(s): ${preview.revertibleFiles.slice(0, 6).join(', ')}${preview.revertibleFiles.length > 6 ? '…' : ''}`
+              : 'no checkpointed file edits'
+          stdout.write(`\n  ${palette.bold('Rewind preview')}: ${preview.removedMessages} message(s), ${filesSummary}\n`)
+          if (preview.hadShellCommands) {
+            stdout.write(`  ${palette.yellow('Note:')} Shell commands ran in this turn and are not reverted by file checkpoints.\n`)
+          }
+          const modeChoice = await selectOption<'both' | 'chat_only' | 'cancel'>({
+            title: 'Confirm rewind?',
+            options: [
+              ...(preview.revertibleFiles.length > 0
+                ? [{ value: 'both' as const, label: 'Rewind chat & revert files', shortcut: 'y', hint: filesSummary }]
+                : []),
+              {
+                value: 'chat_only',
+                label: preview.revertibleFiles.length > 0 ? 'Rewind chat only (keep disk edits)' : 'Rewind last turn',
+                shortcut: preview.revertibleFiles.length > 0 ? 'k' : 'y',
+              },
+              { value: 'cancel', label: 'Cancel', shortcut: 'n' },
+            ],
+            viewport,
+            palette,
+            stdin: input,
+            stdout,
+          })
+          if (!modeChoice || modeChoice === 'cancel') return 'continue'
+          revertFiles = modeChoice === 'both'
+        }
+        const res = await runtime.undoLastTurn(conversation.id, revertFiles)
         conversation = res.conversation
+        if (res.draftText) nextDraftText = res.draftText
         const fileNote =
           res.revertedFiles.length > 0 ? ` and reverted ${res.revertedFiles.join(', ')}` : ''
         stdout.write(`Undid last turn${fileNote}.\n`)
@@ -1423,6 +1589,9 @@ export async function runInteractiveRepl(
     if (useViewport && viewport) viewport.init(5)
     updateWindowTitle(false)
     stdout.write(banner)
+    if (conversation.messages.length > 0) {
+      printRecentRecap(conversation)
+    }
     // MCP servers are child processes; spawning them after the first frame keeps it from stalling.
     setTimeout(() => runtime.startMcp(), 0).unref?.()
   }
@@ -1524,6 +1693,8 @@ export async function runInteractiveRepl(
   try {
     while (true) {
       const palette = renderer.palette
+      const initialText = nextDraftText
+      nextDraftText = ''
       const result = await readComposerInput({
         stdin: input,
         stdout,
@@ -1533,20 +1704,26 @@ export async function runInteractiveRepl(
         getWorkspaceFiles: () => cachedWorkspaceFiles,
         getStatusMeta: () => {
           const settings = runtime.settings.get()
-          const provider = runtime.settings.activeProvider()
+          const target = resolveConversationTarget(
+            runtime.settings.listProviders(),
+            settings.activeProviderId,
+            conversation,
+          )
+          const model = target?.model ?? runtime.settings.activeProvider()?.model
           return {
             mode: settings.agentMode ?? 'auto',
-            model: provider?.model,
+            model,
             effort: settings.reasoningEffort ?? 'auto',
             ultracode: settings.ultracode === true,
             gitBranch: cachedGitBranch,
             gitDirty: cachedGitDirty,
             contextUsed: estimateConversationTokens(conversation),
-            contextLimit: resolveEffectiveContextLimit(provider?.model, settings.contextWindowTokens),
+            contextLimit: resolveEffectiveContextLimit(model, settings.contextWindowTokens),
             sessionName: conversation.titleSource === 'user' ? conversation.title : undefined,
           }
         },
         history,
+        ...(initialText ? { initialText } : {}),
         onCycleMode: async () => {
           const cur = runtime.settings.get().agentMode ?? 'auto'
           const nextIdx = (MODE_CYCLE.indexOf(cur) + 1) % MODE_CYCLE.length
@@ -1571,6 +1748,7 @@ export async function runInteractiveRepl(
       if (history[0] !== fullInput) {
         history.unshift(fullInput)
         if (history.length > 200) history.pop()
+        void saveCliHistory(runtime.dataDir, history)
       }
 
       // Bare `/` opens interactive command selector cleanly as fallback/shortcut.

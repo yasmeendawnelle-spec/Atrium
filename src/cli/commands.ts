@@ -28,6 +28,7 @@ import {
   listGitBranches,
 } from '../core/tools/git.ts'
 import { PROVIDER_PRESETS, presetById } from '../shared/presets.ts'
+import { computeCacheHitRate, formatCostUsd } from '../shared/usage.ts'
 import { displayProviderName, normalizeOrchestratorMaxHandoffs, resolveOrchestratorExecutor } from '../shared/orchestrator.ts'
 import type {
   AgentMode,
@@ -1073,12 +1074,32 @@ export async function handleUsageCommand(
   const limit = resolveEffectiveContextLimit(provider?.model, settings.contextWindowTokens)
   const used = estimateConversationTokens(conversation)
   const summary = await runtime.chats.summarizeUsage()
+  const showTelemetry = runtime.plugins.hasFeature('usage-telemetry')
+
+  const cacheHitPct = computeCacheHitRate(summary.inputTokens, summary.cacheReadTokens)
+  const costLabel = formatCostUsd(summary.estimatedCostUsd)
+  const cacheSummary = showTelemetry
+    ? [
+        `cache-read ${formatCompactTokens(summary.cacheReadTokens)}${cacheHitPct > 0 ? ` (${cacheHitPct}%)` : ''}`,
+        ...(summary.cacheWriteTokens > 0 ? [`cache-write ${formatCompactTokens(summary.cacheWriteTokens)}`] : []),
+        ...(costLabel ? [`est ${costLabel}`] : []),
+      ].join(' · ')
+    : ''
+
+  const totalsLine = cacheSummary
+    ? `in ${formatCompactTokens(summary.inputTokens)} · out ${formatCompactTokens(summary.outputTokens)} · ${cacheSummary}`
+    : `in ${formatCompactTokens(summary.inputTokens)} · out ${formatCompactTokens(summary.outputTokens)}`
 
   const cardLines: string[] = [
     `${palette.muted('Current chat:')}  ${renderProgressBar(used / limit, 16, palette)} ${formatCompactTokens(used)} / ${formatCompactTokens(limit)}`,
     `${palette.muted('All history:')}   ${summary.conversations} chats · ${summary.userMessages} user / ${summary.assistantMessages} assistant msgs`,
-    `${palette.muted('Totals:')}        in ${formatCompactTokens(summary.inputTokens)} · out ${formatCompactTokens(summary.outputTokens)} · cache-read ${formatCompactTokens(summary.cacheReadTokens)}`,
+    `${palette.muted('Totals:')}        ${totalsLine}`,
   ]
+  if (!showTelemetry) {
+    cardLines.push(
+      palette.dim('Tip: Install official plugin "Usage & Cache Telemetry" (by Lucas Qiu) for cache hit rate & cost telemetry.'),
+    )
+  }
   if (summary.byProvider.length > 0) {
     cardLines.push('---')
     cardLines.push(palette.bold('By provider'))
@@ -1109,9 +1130,12 @@ export async function handleUsageCommand(
   stdout.write(
     `  All history:   ${summary.conversations} chats · ${summary.userMessages} user / ${summary.assistantMessages} assistant msgs\n`,
   )
-  stdout.write(
-    `  Totals:        in ${formatCompactTokens(summary.inputTokens)} · out ${formatCompactTokens(summary.outputTokens)} · cache-read ${formatCompactTokens(summary.cacheReadTokens)}\n`,
-  )
+  stdout.write(`  Totals:        ${totalsLine}\n`)
+  if (!showTelemetry) {
+    stdout.write(
+      `  Tip:           Install official plugin "Usage & Cache Telemetry" (by Lucas Qiu) for cache hit rate & cost telemetry.\n`,
+    )
+  }
   if (summary.byProvider.length > 0) {
     stdout.write(`  By provider:\n`)
     for (const row of summary.byProvider) {
