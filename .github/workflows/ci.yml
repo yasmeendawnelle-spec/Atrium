@@ -53,9 +53,10 @@ jobs:
               console.error("Version mismatch:", versions);
               process.exit(1);
             }
-            const installSh = fs.readFileSync("scripts/install.sh", "utf8");
+            const { execFileSync } = require("node:child_process");
+            const installSh = execFileSync("git", ["show", "HEAD:scripts/install.sh"]).toString("utf8");
             if (installSh.includes("\r")) {
-              console.error("scripts/install.sh contains CRLF line endings");
+              console.error("scripts/install.sh in git tree contains CRLF line endings");
               process.exit(1);
             }
             console.log("Version parity OK:", versions[0][1]);
