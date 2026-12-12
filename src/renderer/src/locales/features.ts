@@ -388,6 +388,7 @@ const EN = {
   'marketHub.installedToast': 'Installed plugin "{name}".',
   'plugins.themeChip': 'Theme',
   'plugins.bootChip': 'Boot Animation',
+  'plugins.telemetryChip': 'Telemetry',
   'plugins.previewBoot': 'Preview Boot',
   'plugins.authorBy': 'by {author}',
   'plan.title': 'Task Plan',
@@ -530,6 +531,59 @@ const EN = {
 
   'settings.keepAwakeTitle': 'Keep computer awake while running',
   'settings.keepAwakeDesc': 'Prevent OS sleep while an agent turn, Fleet worker, or automation is actively running.',
+  'settings.notifyTitle': 'Desktop notifications for background turns',
+  'settings.notifyDesc': 'Notify when a long turn finishes, fails, or pauses for tool approval while Atrium is unfocused.',
+
+  'approval.denyWithFeedback': 'Deny with feedback',
+  'approval.feedbackPlaceholder': 'Tell Atrium what to do instead (e.g. "Use vitest" or "Skip lockfile")…',
+  'approval.sendFeedback': 'Deny & Send',
+  'approval.hotkeyHint': 'Shortcuts: Y Allow · S Session · A Always · N Deny · F Feedback',
+
+  'retry.waiting': '{reason} · retrying in {seconds}s (attempt {attempt}/{max})…',
+  'error.openModelSettings': 'Check Model / Key',
+  'error.openAccount': 'Open Account',
+  'error.compactRetry': 'Compact & Retry',
+
+  'rewind.previewTurns': 'Will remove {turns} turn(s) ({messages} message(s)) from this conversation.',
+  'rewind.previewFiles': 'Checkpoint files that will be restored ({count}):',
+  'rewind.previewNoFiles': 'No file edits were checkpointed in these turns.',
+  'rewind.shellWarn': 'Note: Shell commands ran in these turns; changes made by shell commands are not tracked by file checkpoints.',
+
+  'sidebar.awaitingApproval': 'Waiting for approval',
+  'sidebar.groupApproval': '{count} awaiting approval',
+  'sidebar.groupBusy': '{count} running',
+
+  'tools.exploredSummary': 'Explored · {parts}',
+  'tools.readCount': '{count} read',
+  'tools.searchCount': '{count} search',
+  'tools.listCount': '{count} list',
+  'tools.webCount': '{count} web',
+  'tools.otherCount': '{count} tool',
+  'tools.stepsCount': '{count} steps',
+
+  'chat.loadEarlier': 'Show {count} earlier message(s)',
+  'chat.showingLatest': 'Showing latest {shown} of {total} messages',
+
+  'shortcuts.title': 'Keyboard Shortcuts',
+  'shortcuts.paletteLabel': 'Keyboard Shortcuts',
+  'shortcuts.palette': 'Command Palette',
+  'shortcuts.newChat': 'New Chat',
+  'shortcuts.newWindow': 'New Window',
+  'shortcuts.sidebar': 'Toggle Sidebar',
+  'shortcuts.terminal': 'Toggle Terminal Drawer',
+  'shortcuts.settings': 'Open Settings',
+  'shortcuts.searchChat': 'Search in Conversation',
+  'shortcuts.planToggle': 'Toggle Plan Mode (in Composer)',
+  'shortcuts.attachFile': 'Attach File or Image',
+  'shortcuts.stopTurn': 'Stop Active Response',
+  'shortcuts.quickEntry': 'Global Quick Entry Bar',
+  'shortcuts.approvalKeys': 'Approval Actions (Allow / Session / Always / Deny / Feedback)',
+  'shortcuts.backForward': 'Navigate Back / Forward',
+  'shortcuts.cheatSheet': 'Show Keyboard Shortcuts',
+
+  'quick.newChat': 'New quick chat',
+  'quick.copyReply': 'Copy reply',
+  'quick.copiedReply': 'Copied!',
 } as const
 
 type FeatureKey = keyof typeof EN
@@ -921,6 +975,7 @@ const ZH: Record<FeatureKey, string> = {
   'marketHub.installedToast': '已成功安装插件「{name}」。',
   'plugins.themeChip': '全套主题',
   'plugins.bootChip': '开机动画',
+  'plugins.telemetryChip': '遥测显示',
   'plugins.previewBoot': '预览开机动画',
   'plugins.authorBy': '作者：{author}',
   'plan.title': '任务计划',
@@ -1063,6 +1118,59 @@ const ZH: Record<FeatureKey, string> = {
 
   'settings.keepAwakeTitle': '任务运行期间阻止系统休眠',
   'settings.keepAwakeDesc': '当对话、并行 Worktree 舰队或定时自动化正在执行时保持电脑唤醒，避免长任务中断。',
+  'settings.notifyTitle': '后台任务桌面通知',
+  'settings.notifyDesc': '窗口在后台时，长任务完成、出错或等待工具审批时发送系统通知与任务栏提醒。',
+
+  'approval.denyWithFeedback': '拒绝并说明原因',
+  'approval.feedbackPlaceholder': '告诉 Atrium 应该怎么调整（例如「改用 vitest」或「不要改 lockfile」）…',
+  'approval.sendFeedback': '拒绝并发送',
+  'approval.hotkeyHint': '快捷键：Y 允许 · S 本会话 · A 始终 · N 拒绝 · F 附带反馈',
+
+  'retry.waiting': '{reason} · {seconds} 秒后自动第 {attempt}/{max} 次重试…',
+  'error.openModelSettings': '检查模型 / 密钥',
+  'error.openAccount': '查看账户额度',
+  'error.compactRetry': '压缩上下文并重试',
+
+  'rewind.previewTurns': '将撤回此后 {turns} 轮对话（共 {messages} 条消息）。',
+  'rewind.previewFiles': '将还原以下 {count} 个文件的检查点改动：',
+  'rewind.previewNoFiles': '这些轮次中没有记录到文件编辑快照。',
+  'rewind.shellWarn': '提示：这些轮次中运行过终端命令，终端命令产生的磁盘改动不在文件检查点回滚范围内。',
+
+  'sidebar.awaitingApproval': '等待工具审批',
+  'sidebar.groupApproval': '{count} 个待审批',
+  'sidebar.groupBusy': '{count} 个运行中',
+
+  'tools.exploredSummary': '已探索 · {parts}',
+  'tools.readCount': '读取 {count} 次',
+  'tools.searchCount': '搜索 {count} 次',
+  'tools.listCount': '列目录 {count} 次',
+  'tools.webCount': '联网 {count} 次',
+  'tools.otherCount': '工具 {count} 次',
+  'tools.stepsCount': '{count} 步',
+
+  'chat.loadEarlier': '展开更早的 {count} 条消息',
+  'chat.showingLatest': '当前仅渲染最近 {shown} / {total} 条消息以保持流畅',
+
+  'shortcuts.title': '快捷键速查',
+  'shortcuts.paletteLabel': '查看快捷键速查表',
+  'shortcuts.palette': '打开命令面板',
+  'shortcuts.newChat': '新建对话',
+  'shortcuts.newWindow': '新建窗口',
+  'shortcuts.sidebar': '展开 / 收起侧边栏',
+  'shortcuts.terminal': '打开 / 切换内置终端',
+  'shortcuts.settings': '打开设置',
+  'shortcuts.searchChat': '在当前对话中搜索',
+  'shortcuts.planToggle': '切换计划模式（输入框内）',
+  'shortcuts.attachFile': '附加文件或图片',
+  'shortcuts.stopTurn': '停止当前回复',
+  'shortcuts.quickEntry': '全局快捷输入浮窗',
+  'shortcuts.approvalKeys': '审批卡片快捷操作（允许 / 本会话 / 始终 / 拒绝 / 附带反馈）',
+  'shortcuts.backForward': '历史页面后退 / 前进',
+  'shortcuts.cheatSheet': '打开快捷键速查表',
+
+  'quick.newChat': '新开快捷对话',
+  'quick.copyReply': '复制回复',
+  'quick.copiedReply': '已复制！',
 }
 
 export function useFeatureText() {

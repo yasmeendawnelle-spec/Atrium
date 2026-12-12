@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { TFunction } from 'i18next'
 import {
+  Activity,
   AlertTriangle,
   ChevronRight,
   FolderOpen,
@@ -271,6 +272,12 @@ function PluginRow({
             <span className="skill-asset-chip plugin-theme-chip">
               <Sparkles size={10} />
               {ft('plugins.bootChip')}
+            </span>
+          )}
+          {plugin.features?.includes('usage-telemetry') && (
+            <span className="skill-asset-chip plugin-theme-chip">
+              <Activity size={10} />
+              {ft('plugins.telemetryChip')}
             </span>
           )}
           {plugin.author && <span className="row-meta">{ft('plugins.authorBy', { author: plugin.author })}</span>}

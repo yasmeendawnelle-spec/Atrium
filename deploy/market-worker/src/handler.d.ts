@@ -30,6 +30,7 @@ export function summarizeBundleFiles(
   hasScripts: boolean
   hasTheme?: boolean
   hasBootAnimation?: boolean
+  features?: string[]
   fileCount: number
   totalBytes: number
 }

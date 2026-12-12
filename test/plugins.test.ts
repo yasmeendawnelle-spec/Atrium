@@ -4,8 +4,11 @@ import assert from 'node:assert/strict'
 import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import type { McpServerConfig } from '../src/shared/types.ts'
+import { hasEnabledPluginFeature, type McpServerConfig } from '../src/shared/types.ts'
+import { createRenderer } from '../src/cli/render.ts'
+import { MarketHub } from '../src/core/market.ts'
 import {
   inspectGithubTreeForPlugin,
   inspectPluginDirectory,
@@ -589,5 +592,173 @@ test('Rhine Lab theme & boot plugin loads cleanly, toggles activeTheme, and pack
 
     await manager.remove('rhine-lab-theme')
     assert.equal(await manager.getActiveTheme(), null)
+  })
+})
+
+test('Official Usage & Cache Telemetry plugin (by Lucas Qiu) gates telemetry displays, syncs to Official Market, and installs cleanly', async () => {
+  const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  const pluginDir = join(repoRoot, 'plugins', 'usage-telemetry')
+
+  const inspected = await inspectPluginDirectory(pluginDir)
+  assert.ok(inspected)
+  assert.equal(inspected.id, 'usage-telemetry')
+  assert.equal(inspected.author, 'Lucas Qiu')
+  assert.deepEqual(inspected.features, ['usage-telemetry'])
+  assert.equal(inspected.recommended, true)
+
+  await withTempDirs(async ({ appDir, homeDir }) => {
+    const manager = new PluginManager({ dir: appDir, homeDir, mcp: createFakeMcpAdapter() })
+    await manager.load()
+
+    // Default Atrium state: usage/cache telemetry display is OFF until official plugin is installed.
+    assert.equal(manager.hasFeature('usage-telemetry'), false)
+    assert.equal(hasEnabledPluginFeature(manager.list(), 'usage-telemetry'), false)
+
+    const emitTurn = (renderer: ReturnType<typeof createRenderer>) => {
+      renderer.onEvent({ type: 'turn_start', conversationId: 'c1' })
+      renderer.onEvent({
+        type: 'message_saved',
+        conversationId: 'c1',
+        message: {
+          role: 'assistant',
+          text: 'Hello',
+          toolCalls: [],
+          usage: { inputTokens: 10_000, outputTokens: 200, cacheReadTokens: 8_000 },
+        },
+      })
+      renderer.onEvent({ type: 'turn_end', conversationId: 'c1', reason: 'done' })
+    }
+
+    const stdout = new PassThrough()
+    const stderr = new PassThrough() as PassThrough & { isTTY?: boolean }
+    stderr.isTTY = true
+    let errBuf = ''
+    stderr.on('data', (chunk) => {
+      errBuf += chunk.toString('utf8')
+    })
+
+    const renderer = createRenderer({
+      color: false,
+      stdout,
+      stderr,
+      showUsageTelemetry: () => manager.hasFeature('usage-telemetry'),
+    })
+
+    // Without plugin installed: CLI footer stays clean (no cache hit rate / token footer).
+    emitTurn(renderer)
+    assert.doesNotMatch(errBuf, /in 10k|cache 8k|80%|✦/)
+
+    // Install & verify Market Worker auto-sync from plugins/usage-telemetry by Lucas Qiu.
+    const packed = await manager.packLocalFolder(pluginDir)
+    assert.deepEqual(packed.features, ['usage-telemetry'])
+    assert.equal(packed.hasScripts, false)
+
+    const kv = new Map<string, unknown>()
+    const store: MarketObjectStore = {
+      async getJson(k) {
+        return kv.has(k) ? structuredClone(kv.get(k)) : null
+      },
+      async putJson(k, v) {
+        kv.set(k, structuredClone(v))
+      },
+      async delete(k) {
+        kv.delete(k)
+      },
+    }
+
+    const manifestRaw = await readFile(join(pluginDir, 'plugin.json'), 'utf8')
+    const readmeRaw = await readFile(join(pluginDir, 'README.md'), 'utf8')
+    const workerFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.includes('/contributors?')) {
+        return new Response(
+          JSON.stringify([{ login: 'Reimu-miu', avatar_url: 'https://avatars.githubusercontent.com/u/276154778?v=4' }]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/git/trees/main?recursive=1')) {
+        return new Response(
+          JSON.stringify({
+            tree: [
+              { path: 'plugins/usage-telemetry/plugin.json', type: 'blob', size: manifestRaw.length },
+              { path: 'plugins/usage-telemetry/README.md', type: 'blob', size: readmeRaw.length },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/commits?path=plugins%2Fusage-telemetry')) {
+        return new Response(
+          JSON.stringify([
+            {
+              author: { login: 'Reimu-miu', avatar_url: 'https://avatars.githubusercontent.com/u/276154778?v=4' },
+              commit: { author: { name: 'Lucas Qiu', date: '2026-12-12T14:00:00Z' } },
+            },
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/plugins/usage-telemetry/plugin.json')) {
+        return new Response(manifestRaw, { status: 200 })
+      }
+      if (url.endsWith('/plugins/usage-telemetry/README.md')) {
+        return new Response(readmeRaw, { status: 200 })
+      }
+      return new Response('Not Found', { status: 404 })
+    }) as typeof fetch
+
+    const opts = {
+      authOrigin: 'https://auth.example.com',
+      githubRepo: 'yasmeendawnelle-spec/Atrium',
+      coContributorEmails: '',
+      fetchImpl: workerFetch,
+    }
+
+    const catRes = await handleMarketRequest(new Request('https://market.example.com/api/market/catalog'), store, opts)
+    const catJson = (await catRes.json()) as {
+      official: Array<{ id: string; section: string; author: { name: string }; features?: string[] }>
+    }
+    assert.equal(catJson.official.length, 1)
+    assert.equal(catJson.official[0]?.id, 'usage-telemetry')
+    assert.equal(catJson.official[0]?.section, 'official')
+    assert.equal(catJson.official[0]?.author.name, 'Lucas Qiu')
+    assert.deepEqual(catJson.official[0]?.features, ['usage-telemetry'])
+
+    // One-click install via MarketHub enables usage-telemetry immediately!
+    const hub = new MarketHub({
+      baseUrl: 'https://market.example.com',
+      plugins: manager,
+      getAccountState: () => ({ origin: 'https://api.rpulse.top', connected: false }),
+      getAuthToken: async () => null,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(String(input), init)
+        return handleMarketRequest(req, store, opts)
+      }) as never,
+    })
+
+    const installed = await hub.installPlugin('usage-telemetry')
+    assert.equal(installed.installed[0]?.id, 'usage-telemetry')
+    assert.equal(installed.installed[0]?.author, 'Lucas Qiu')
+    assert.deepEqual(installed.installed[0]?.features, ['usage-telemetry'])
+    assert.equal(manager.hasFeature('usage-telemetry'), true)
+    assert.equal(hasEnabledPluginFeature(manager.list(), 'usage-telemetry'), true)
+
+    // With plugin enabled: CLI renderer displays full cache hit rate & tokens!
+    emitTurn(renderer)
+    assert.match(errBuf, /in 10k · out 200 · cache 8k \(80%\)/)
+
+    // Disabling plugin immediately turns display back off without deleting data.
+    await manager.setEnabled('usage-telemetry', false)
+    assert.equal(manager.hasFeature('usage-telemetry'), false)
+    errBuf = ''
+    emitTurn(renderer)
+    assert.doesNotMatch(errBuf, /in 10k|cache 8k|80%|✦/)
+
+    // Re-enabling turns it right back on; removing turns it off cleanly.
+    await manager.setEnabled('usage-telemetry', true)
+    assert.equal(manager.hasFeature('usage-telemetry'), true)
+    await manager.remove('usage-telemetry')
+    assert.equal(manager.hasFeature('usage-telemetry'), false)
+    renderer.dispose()
   })
 })

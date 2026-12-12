@@ -1,0 +1,13 @@
+{
+  "id": "usage-telemetry",
+  "name": "usage-telemetry",
+  "displayName": "Usage & Cache Telemetry · 缓存与消耗遥测",
+  "version": "1.0.0",
+  "category": "Telemetry",
+  "tags": ["telemetry", "cache", "tokens", "cost", "official"],
+  "description": "在消息底部、上下文窗口、Side Chat、设置用量看板与 CLI 中开启真实 Token 消耗、提示词缓存命中率、缓存写入、调用轮次、响应速度（tok/s / TTFT / 耗时）与预估 API 费用展示。关闭或卸载后恢复极简界面。",
+  "author": {
+    "name": "Lucas Qiu"
+  },
+  "features": ["usage-telemetry"]
+}

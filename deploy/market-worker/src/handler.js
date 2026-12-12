@@ -80,10 +80,24 @@ function slugify(raw) {
   return clean || 'plugin'
 }
 
+const KNOWN_PLUGIN_FEATURES = new Set(['usage-telemetry'])
+
+function sanitizePluginFeatures(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  for (const item of raw) {
+    if (typeof item === 'string' && KNOWN_PLUGIN_FEATURES.has(item) && !out.includes(item)) {
+      out.push(item)
+    }
+  }
+  return out
+}
+
 export function summarizeBundleFiles(files) {
   const skillSet = new Set()
   const cmdSet = new Set()
   const ruleFiles = []
+  const featureSet = new Set()
   let mcpCount = 0
   let hasHooks = false
   let hasScripts = false
@@ -142,6 +156,9 @@ export function summarizeBundleFiles(files) {
           hasTheme = true
           if (manifest.theme.bootFile) hasBootAnimation = true
         }
+        for (const feat of sanitizePluginFeatures(manifest?.features)) {
+          featureSet.add(feat)
+        }
         if (manifest?.mcpServers && typeof manifest.mcpServers === 'object') {
           mcpCount += Object.keys(manifest.mcpServers).length
         }
@@ -160,6 +177,7 @@ export function summarizeBundleFiles(files) {
     hasScripts,
     hasTheme,
     hasBootAnimation,
+    features: Array.from(featureSet),
     fileCount: files.length,
     totalBytes,
   }
@@ -561,6 +579,7 @@ async function loadRepoOfficialPlugins(store, opts = {}, ghContributors = null) 
           hasScripts: summary.hasScripts,
           ...(summary.hasTheme ? { hasTheme: true } : {}),
           ...(summary.hasBootAnimation ? { hasBootAnimation: true } : {}),
+          ...(summary.features.length > 0 ? { features: summary.features } : {}),
           fileCount: summary.fileCount,
           totalBytes: summary.totalBytes,
           installCount: 0,
@@ -785,6 +804,7 @@ export async function handleMarketRequest(request, store, opts = {}) {
       hasScripts: false,
       hasTheme: Boolean(body.hasTheme),
       hasBootAnimation: Boolean(body.hasBootAnimation),
+      features: sanitizePluginFeatures(body.features),
       fileCount: 0,
       totalBytes: 0,
     }
@@ -870,6 +890,7 @@ export async function handleMarketRequest(request, store, opts = {}) {
       hasScripts: summary.hasScripts,
       ...(summary.hasTheme ? { hasTheme: true } : {}),
       ...(summary.hasBootAnimation ? { hasBootAnimation: true } : {}),
+      ...(summary.features.length > 0 ? { features: summary.features } : {}),
       fileCount: summary.fileCount,
       totalBytes: summary.totalBytes,
       installCount: 0,

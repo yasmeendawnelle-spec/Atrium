@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Activity,
   BadgeCheck,
   Check,
   ClipboardCheck,
@@ -566,6 +567,12 @@ function CuratedPluginCard({
         )}
         {item.mcpCount > 0 && (
           <span className="skill-asset-chip">{t('plugins.mcpCount', { count: item.mcpCount })}</span>
+        )}
+        {item.features?.includes('usage-telemetry') && (
+          <span className="skill-asset-chip plugin-theme-chip">
+            <Activity size={10} />
+            {ft('plugins.telemetryChip')}
+          </span>
         )}
         {item.tags.slice(0, 3).map((tag) => (
           <span key={tag} className="skill-asset-chip">#{tag}</span>

@@ -177,6 +177,9 @@ export function MarketUploadModal({
               ruleFiles: pack.ruleFiles,
               mcpCount: pack.mcpCount,
               hasHooks: pack.hasHooks,
+              ...(pack.hasTheme ? { hasTheme: true } : {}),
+              ...(pack.hasBootAnimation ? { hasBootAnimation: true } : {}),
+              ...(pack.features && pack.features.length > 0 ? { features: pack.features } : {}),
             }
           : {
               repoUrl: repoUrl.trim(),
