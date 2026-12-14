@@ -51,9 +51,19 @@ ipcRenderer.on('app:updater', (_event, payload: UpdateState) => {
   dispatch({ channel: 'updater', payload })
 })
 
-ipcRenderer.on('app:event', (_event, payload: { action: 'open_chat'; conversationId: string } | { action: 'focus_quick_input' }) => {
-  dispatch({ channel: 'app', payload })
-})
+ipcRenderer.on(
+  'app:event',
+  (
+    _event,
+    payload:
+      | { action: 'open_chat'; conversationId: string }
+      | { action: 'focus_quick_input' }
+      | { action: 'new_chat' }
+      | { action: 'open_settings'; section?: 'general' | 'system' },
+  ) => {
+    dispatch({ channel: 'app', payload })
+  },
+)
 
 ipcRenderer.on('app:browser', (_event, payload: BrowserSnapshot) => {
   dispatch({ channel: 'browser', payload })

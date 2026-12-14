@@ -547,6 +547,55 @@ function GeneralSection() {
 
       <div className="settings-group">
         <div className="settings-pane-head">
+          <h3>{ft('desktop.generalGroupTitle')}</h3>
+          <p>{ft('desktop.generalGroupHint')}</p>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-row-meta">
+            <strong>{ft('desktop.closeBehaviorTitle')}</strong>
+            <span>{ft('desktop.closeBehaviorHint')}</span>
+          </div>
+          <div className="seg" role="radiogroup" aria-label={ft('desktop.closeBehaviorTitle')}>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={Boolean(settings.runInBackground)}
+              className={`seg-btn${settings.runInBackground ? ' active' : ''}`}
+              onClick={() => void updateSetting({ runInBackground: true })}
+            >
+              {ft('desktop.closeToTray')}
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!settings.runInBackground}
+              className={`seg-btn${!settings.runInBackground ? ' active' : ''}`}
+              onClick={() => void updateSetting({ runInBackground: false })}
+            >
+              {ft('desktop.closeToQuit')}
+            </button>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-row-meta">
+            <strong>{ft('desktop.openAtLoginTitle')}</strong>
+            <span>{ft('desktop.openAtLoginHint')}</span>
+          </div>
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={Boolean(settings.openAtLogin)}
+              onChange={(e) => void updateSetting({ openAtLogin: e.target.checked })}
+            />
+            <span />
+          </label>
+        </div>
+      </div>
+
+      <div className="settings-group">
+        <div className="settings-pane-head">
           <h3>{t('settings.defaults')}</h3>
         </div>
 
@@ -1976,23 +2025,84 @@ function SystemSection() {
 
       <div className="settings-group">
         <div className="settings-pane-head">
-          <h3>{t('automations.backgroundTitle')}</h3>
-          <p>{t('automations.backgroundHint')}</p>
+          <h3>{ft('desktop.sectionTitle')}</h3>
+          <p>{ft('desktop.sectionHint')}</p>
         </div>
 
         <div className="setting-row">
           <div className="setting-row-meta">
-            <strong>{t('automations.runInBackground')}</strong>
+            <strong>{ft('desktop.closeBehaviorTitle')}</strong>
+            <span>{ft('desktop.closeBehaviorHint')}</span>
+          </div>
+          <div className="seg" role="radiogroup" aria-label={ft('desktop.closeBehaviorTitle')}>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={Boolean(settings.runInBackground)}
+              className={`seg-btn${settings.runInBackground ? ' active' : ''}`}
+              onClick={() => void updateSetting({ runInBackground: true })}
+            >
+              {ft('desktop.closeToTray')}
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!settings.runInBackground}
+              className={`seg-btn${!settings.runInBackground ? ' active' : ''}`}
+              onClick={() => void updateSetting({ runInBackground: false })}
+            >
+              {ft('desktop.closeToQuit')}
+            </button>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-row-meta">
+            <strong>{ft('desktop.showTrayIconTitle')}</strong>
+            <span>{ft('desktop.showTrayIconHint')}</span>
           </div>
           <label className="switch">
             <input
               type="checkbox"
-              checked={Boolean(settings.runInBackground)}
-              onChange={(e) => void updateSetting({ runInBackground: e.target.checked })}
+              checked={Boolean(settings.runInBackground || settings.showTrayIcon)}
+              disabled={Boolean(settings.runInBackground)}
+              onChange={(e) => void updateSetting({ showTrayIcon: e.target.checked })}
             />
             <span />
           </label>
         </div>
+
+        <div className="setting-row">
+          <div className="setting-row-meta">
+            <strong>{ft('desktop.openAtLoginTitle')}</strong>
+            <span>{ft('desktop.openAtLoginHint')}</span>
+          </div>
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={Boolean(settings.openAtLogin)}
+              onChange={(e) => void updateSetting({ openAtLogin: e.target.checked })}
+            />
+            <span />
+          </label>
+        </div>
+
+        {settings.openAtLogin && settings.runInBackground && (
+          <div className="setting-row">
+            <div className="setting-row-meta">
+              <strong>{ft('desktop.startMinimizedTitle')}</strong>
+              <span>{ft('desktop.startMinimizedHint')}</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={Boolean(settings.startMinimized)}
+                onChange={(e) => void updateSetting({ startMinimized: e.target.checked })}
+              />
+              <span />
+            </label>
+          </div>
+        )}
 
         <div className="setting-row">
           <div className="setting-row-meta">
@@ -2009,8 +2119,8 @@ function SystemSection() {
           </label>
         </div>
 
-        <div className="toggle-row">
-          <div className="toggle-copy">
+        <div className="setting-row">
+          <div className="setting-row-meta">
             <strong>{ft('settings.notifyTitle')}</strong>
             <span>{ft('settings.notifyDesc')}</span>
           </div>

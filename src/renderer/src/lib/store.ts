@@ -1015,6 +1015,11 @@ export function handleCoreEvent(event: CoreEvent): void {
     if (event.payload.action === 'open_chat' && event.payload.conversationId) {
       const targetId = event.payload.conversationId
       void import('./chats.ts').then((m) => m.openChat(targetId))
+    } else if (event.payload.action === 'new_chat') {
+      closeSettings()
+      navigate({ view: 'chat', chatId: null })
+    } else if (event.payload.action === 'open_settings') {
+      openSettings(event.payload.section ?? 'system')
     }
   } else if (event.channel === 'artifactApps') {
     setState({ pinnedApps: event.payload })

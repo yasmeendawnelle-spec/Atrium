@@ -2,6 +2,7 @@
 import { BrowserWindow, desktopCapturer, globalShortcut, nativeTheme, screen } from 'electron'
 import { join } from 'node:path'
 import type { ImageAttachment } from '../shared/types.ts'
+import { applyAppWindowIcon, loadAppWindowIcon } from './appIcon.ts'
 
 const QUICK_WIDTH = 620
 const QUICK_MIN_HEIGHT = 82
@@ -30,6 +31,7 @@ export class QuickEntryController {
 
   private create(): BrowserWindow {
     const dark = nativeTheme.shouldUseDarkColors
+    const windowIcon = loadAppWindowIcon()
     const win = new BrowserWindow({
       width: QUICK_WIDTH,
       height: 92,
@@ -39,6 +41,7 @@ export class QuickEntryController {
       skipTaskbar: true,
       show: false,
       title: 'Atrium Quick Entry',
+      ...(windowIcon ? { icon: windowIcon } : {}),
       backgroundColor: dark ? '#242320' : '#f7f5f0',
       webPreferences: {
         preload: join(__dirname, '../preload/index.js'),
@@ -48,6 +51,7 @@ export class QuickEntryController {
         spellcheck: false,
       },
     })
+    applyAppWindowIcon(win)
     win.on('close', (e) => {
       if (!this.win) return
       e.preventDefault()

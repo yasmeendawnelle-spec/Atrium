@@ -277,6 +277,18 @@ async function main(): Promise<void> {
   const turnStartAt = new Map<string, number>()
   let errorTaskbarTimer: ReturnType<typeof setTimeout> | null = null
 
+  const syncDesktopPrefs = () => {
+    const cfg = settings.get()
+    void callHost('app.syncDesktopPrefs', {
+      runInBackground: Boolean(cfg.runInBackground),
+      showTrayIcon: Boolean(cfg.showTrayIcon),
+      openAtLogin: Boolean(cfg.openAtLogin),
+      startMinimized: Boolean(cfg.startMinimized),
+      locale: cfg.locale,
+      quickEntryShortcut: cfg.quickEntryShortcut ?? 'Alt+Space',
+    }).catch(() => undefined)
+  }
+
   const syncKeepAwake = () => {
     const active = activeKeepAwakeRuns.size > 0 && settings.get().keepAwakeWhileRunning !== false
     void callHost('app.setKeepAwake', active).catch(() => undefined)
@@ -573,6 +585,16 @@ async function main(): Promise<void> {
         (settings.get().desktopControlEnabled === true || settings.get().computerUseMode === 'desktop')
       const updated = await settings.update(patch)
       automations.syncBackgroundState()
+      if (
+        patch.runInBackground !== undefined ||
+        patch.showTrayIcon !== undefined ||
+        patch.openAtLogin !== undefined ||
+        patch.startMinimized !== undefined ||
+        patch.locale !== undefined ||
+        patch.quickEntryShortcut !== undefined
+      ) {
+        syncDesktopPrefs()
+      }
       if (patch.keepAwakeWhileRunning !== undefined) syncKeepAwake()
       const nextDesktopOn =
         updated.computerUseEnabled !== false &&
@@ -1245,6 +1267,7 @@ async function main(): Promise<void> {
   await automations.load()
   await platform.load()
   automations.startScheduler()
+  syncDesktopPrefs()
   if (settings.get().quickEntryShortcut) {
     void callHost('app.updateQuickShortcut', settings.get().quickEntryShortcut!).catch(() => undefined)
   }

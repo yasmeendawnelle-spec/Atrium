@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const svgPath = join(rootDir, 'build', 'icon.svg')
 const outPngPath = join(rootDir, 'build', 'icon.png')
+const outIcoPath = join(rootDir, 'build', 'icon.ico')
 const outIcnsPath = join(rootDir, 'build', 'icon.icns')
 
 const require = createRequire(import.meta.url)
@@ -59,7 +60,7 @@ window.renderAtriumIcons = async function () {
     img.onload = resolve;
     img.onerror = () => reject(new Error('Failed to decode SVG icon'));
   });
-  const sizes = [256, 512, 1024];
+  const sizes = [16, 24, 32, 48, 64, 128, 256, 512, 1024];
   const out = {};
   for (const size of sizes) {
     const canvas = document.createElement('canvas');
@@ -75,6 +76,30 @@ window.renderAtriumIcons = async function () {
 </script>
 </body>
 </html>`
+}
+
+function buildIcoBuffer(entries) {
+  const count = entries.length
+  const header = Buffer.alloc(6)
+  header.writeUInt16LE(0, 0)
+  header.writeUInt16LE(1, 2)
+  header.writeUInt16LE(count, 4)
+  const dirEntries = []
+  let offset = 6 + count * 16
+  for (const { size, png } of entries) {
+    const entry = Buffer.alloc(16)
+    entry.writeUInt8(size >= 256 ? 0 : size, 0)
+    entry.writeUInt8(size >= 256 ? 0 : size, 1)
+    entry.writeUInt8(0, 2)
+    entry.writeUInt8(0, 3)
+    entry.writeUInt16LE(1, 4)
+    entry.writeUInt16LE(32, 6)
+    entry.writeUInt32LE(png.length, 8)
+    entry.writeUInt32LE(offset, 12)
+    dirEntries.push(entry)
+    offset += png.length
+  }
+  return Buffer.concat([header, ...dirEntries, ...entries.map((e) => e.png)])
 }
 
 function buildIcnsBuffer(chunks) {
@@ -112,10 +137,13 @@ try {
     },
   })
 
+  const icoSizes = [16, 24, 32, 48, 64, 128, 256]
+  const ico = buildIcoBuffer(icoSizes.map((size) => ({ size, png: readFileSync(join(tempDir, `icon-${size}.png`)) })))
   const png256 = readFileSync(join(tempDir, 'icon-256.png'))
   const png512 = readFileSync(join(tempDir, 'icon-512.png'))
   const png1024 = readFileSync(join(tempDir, 'icon-1024.png'))
 
+  writeFileSync(outIcoPath, ico)
   writeFileSync(outPngPath, png512)
   const icns = buildIcnsBuffer([
     { type: 'ic08', png: png256 },
@@ -123,7 +151,9 @@ try {
     { type: 'ic10', png: png1024 },
   ])
   writeFileSync(outIcnsPath, icns)
-  console.log(`Built ${outPngPath} (512x512, ${png512.length} bytes) and ${outIcnsPath} (${icns.length} bytes)`)
+  console.log(
+    `Built ${outIcoPath} (${ico.length} bytes), ${outPngPath} (512x512, ${png512.length} bytes), and ${outIcnsPath} (${icns.length} bytes)`,
+  )
 } finally {
   rmSync(tempDir, { recursive: true, force: true })
 }

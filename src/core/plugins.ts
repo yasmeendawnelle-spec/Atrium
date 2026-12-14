@@ -742,12 +742,58 @@ export class PluginManager {
 
   async load(): Promise<void> {
     const raw = await readJson<unknown>(this.indexPath(), [])
-    this.plugins = Array.isArray(raw)
-      ? (raw as InstalledPlugin[]).map((p) =>
-          p.requiresUnlock && !p.unlocked ? { ...p, enabled: false } : p,
-        )
-      : []
+    const entries = Array.isArray(raw) ? (raw as InstalledPlugin[]) : []
+    let changed = false
+    const hydrated: InstalledPlugin[] = []
+
+    for (const entry of entries) {
+      let next: InstalledPlugin = { ...entry }
+      // Re-hydrate manifest capabilities (features, requiresUnlock, unlockModels, theme)
+      // from disk so plugins installed on older Atrium versions migrate smoothly on upgrade.
+      const inspected = next.installDir ? await inspectPluginDirectory(next.installDir).catch(() => null) : null
+      if (inspected) {
+        const nextFeatures = inspected.features.length > 0 ? inspected.features : undefined
+        const prevFeatures = next.features?.length ? next.features : undefined
+        if (JSON.stringify(prevFeatures ?? []) !== JSON.stringify(nextFeatures ?? [])) {
+          if (nextFeatures) next.features = nextFeatures
+          else delete next.features
+          changed = true
+        }
+        const nextUnlockModels = inspected.unlockModels.length > 0 ? inspected.unlockModels : undefined
+        const prevUnlockModels = next.unlockModels?.length ? next.unlockModels : undefined
+        if (JSON.stringify(prevUnlockModels ?? []) !== JSON.stringify(nextUnlockModels ?? [])) {
+          if (nextUnlockModels) next.unlockModels = nextUnlockModels
+          else delete next.unlockModels
+          changed = true
+        }
+        if (inspected.requiresUnlock && !next.requiresUnlock) {
+          next.requiresUnlock = true
+          next.unlocked = Boolean(next.unlocked)
+          if (!next.unlocked) next.enabled = false
+          changed = true
+        }
+        if (inspected.hasTheme && !next.hasTheme) {
+          next.hasTheme = true
+          if (inspected.themeName && !next.themeName) next.themeName = inspected.themeName
+          changed = true
+        }
+        if (inspected.hasBootAnimation && !next.hasBootAnimation) {
+          next.hasBootAnimation = true
+          changed = true
+        }
+      }
+      if (next.requiresUnlock && !next.unlocked && next.enabled) {
+        next.enabled = false
+        changed = true
+      }
+      hydrated.push(next)
+    }
+
+    this.plugins = hydrated
     this.invalidateHookCache()
+    if (changed) {
+      await writeJson(this.indexPath(), this.plugins).catch(() => undefined)
+    }
   }
 
   list(): InstalledPlugin[] {

@@ -2,6 +2,7 @@
 import { BrowserWindow, nativeTheme, shell, type WebContents } from 'electron'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { applyAppWindowIcon, loadAppWindowIcon } from './appIcon.ts'
 
 interface SavedAppBounds {
   width: number
@@ -107,7 +108,7 @@ export class ArtifactAppWindowController {
     }
 
     const dark = nativeTheme.shouldUseDarkColors
-    const iconPath = join(__dirname, '../../build/icon.png')
+    const windowIcon = loadAppWindowIcon()
     const saved = this.loadBounds(cleanId)
     const win = new BrowserWindow({
       width: saved.width,
@@ -118,7 +119,7 @@ export class ArtifactAppWindowController {
       show: false,
       title: opts?.title || 'Atrium App',
       alwaysOnTop: Boolean(opts?.alwaysOnTop),
-      ...(existsSync(iconPath) ? { icon: iconPath } : {}),
+      ...(windowIcon ? { icon: windowIcon } : {}),
       autoHideMenuBar: true,
       backgroundColor: dark ? '#181614' : '#faf8f4',
       titleBarStyle: mac ? 'hiddenInset' : win32 ? 'hidden' : 'default',
@@ -135,6 +136,7 @@ export class ArtifactAppWindowController {
         spellcheck: false,
       },
     })
+    applyAppWindowIcon(win)
 
     this.wins.set(cleanId, win)
     let saveTimer: ReturnType<typeof setTimeout> | null = null

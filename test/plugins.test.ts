@@ -1016,6 +1016,47 @@ test('official deepseek-unfiltered plugin enforces password lock, server unlock 
       const afterDisable = settings.getProvider(providerId)!
       assert.equal(isUnfilteredDeepseekModel(afterDisable.model), false)
       assert.equal((afterDisable.models ?? []).some((m) => isUnfilteredDeepseekModel(m)), false)
+
+      // Smooth upgrade migration: a plugin installed on an older Atrium build (missing requiresUnlock/features/unlockModels
+      // and mistakenly saved with enabled: true) is re-hydrated from its on-disk plugin.json on load() and locked safely.
+      const legacyRecord = manager.list().find((x) => x.id === 'deepseek-unfiltered')!
+      await writeFile(
+        join(appDir, 'plugins.json'),
+        JSON.stringify(
+          [
+            {
+              id: legacyRecord.id,
+              name: legacyRecord.name,
+              displayName: legacyRecord.displayName,
+              version: legacyRecord.version,
+              description: legacyRecord.description,
+              author: legacyRecord.author,
+              origin: legacyRecord.origin,
+              originLabel: legacyRecord.originLabel,
+              sourcePath: legacyRecord.sourcePath,
+              installDir: legacyRecord.installDir,
+              enabled: true,
+              installedAt: legacyRecord.installedAt,
+              updatedAt: legacyRecord.updatedAt,
+              skillNames: [],
+              commandNames: [],
+              ruleFiles: [],
+              mcpServerIds: [],
+            },
+          ],
+          null,
+          2,
+        ),
+      )
+      const reloaded = new PluginManager({ dir: appDir, homeDir, mcp: createFakeMcpAdapter() })
+      await reloaded.load()
+      const migrated = reloaded.list().find((x) => x.id === 'deepseek-unfiltered')!
+      assert.equal(migrated.requiresUnlock, true)
+      assert.equal(migrated.unlocked, false)
+      assert.equal(migrated.enabled, false)
+      assert.deepEqual(migrated.features, ['deepseek-unfiltered'])
+      assert.deepEqual(migrated.unlockModels, [...UNFILTERED_DEEPSEEK_MODELS])
+      assert.equal(reloaded.hasFeature('deepseek-unfiltered'), false)
     } finally {
       mockApi.close()
     }

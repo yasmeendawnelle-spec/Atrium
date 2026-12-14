@@ -1389,8 +1389,14 @@ export interface AppSettings {
   allowBypassPermissions?: boolean
   pluginDiscoveryDismissed?: boolean
   seenExternalPluginKeys?: string[]
-  /** Keep core & scheduled automations running in the tray when all windows are closed. */
+  /** Hide to system tray (Windows notification area / macOS menu bar) when closing the main window. */
   runInBackground?: boolean
+  /** Keep the Atrium icon visible in the system tray even while the main window is open. */
+  showTrayIcon?: boolean
+  /** Launch Atrium automatically when signing in to the OS. */
+  openAtLogin?: boolean
+  /** When launched at login with tray enabled, start hidden in the system tray. */
+  startMinimized?: boolean
   /** OS-level sandbox enforcement for agent shell commands ('off' | 'workspace_write' | 'read_only'). */
   shellSandbox?: SandboxMode
   /** Whether sandboxed commands may access the network on Unix sandboxes (macOS/Linux). */

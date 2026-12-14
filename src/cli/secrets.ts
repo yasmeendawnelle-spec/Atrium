@@ -219,6 +219,7 @@ export function createCliHostCall(secretStore: CliSecretStore): HostCall {
       case 'app.focusMain':
       case 'app.notify':
       case 'app.setBackgroundActive':
+      case 'app.syncDesktopPrefs':
       case 'app.setKeepAwake':
       case 'app.setTaskbarState':
       case 'computer.setHud':

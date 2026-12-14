@@ -29,6 +29,7 @@ import { defaultBrowserModeForLocale } from '../shared/browserUrl.ts'
 import type { PickedFileResult } from '../shared/types.ts'
 import type { HostMethods } from '../shared/ipc.ts'
 import { BuiltinBrowserController } from './browser.ts'
+import { applyAppWindowIcon, ATRIUM_APP_USER_MODEL_ID, loadAppTrayIcon, loadAppWindowIcon } from './appIcon.ts'
 import { ArtifactAppWindowController } from './artifactAppWindows.ts'
 import { ComputerController } from './computer.ts'
 import { QuickEntryController } from './quick.ts'
@@ -42,6 +43,12 @@ let quitting = false
 let coreShutdownPromise: Promise<void> | null = null
 let coreShutdownDone = false
 let backgroundActive = false
+let closeToTrayPref = false
+let showTrayIconPref = false
+let openAtLoginPref = false
+let startMinimizedPref = false
+let quickShortcutLabel = 'Alt+Space'
+let trayHideHintShown = false
 let powerSaveBlockerId: number | null = null
 let pinnedTrayApps: Array<{ id: string; title: string; alwaysOnTop?: boolean }> = []
 let tray: Tray | null = null
@@ -70,7 +77,7 @@ const artifactAppWindows = new ArtifactAppWindowController({
   userDataDir: app.getPath('userData'),
   connectWindow: (contents) => connectWindow(contents),
   onAllClosed: () => {
-    if (windows.size === 0 && !backgroundActive && !quitting && process.platform !== 'darwin') {
+    if (windows.size === 0 && !shouldCloseToTray() && !quitting && process.platform !== 'darwin') {
       quitting = true
       app.quit()
     }
@@ -119,9 +126,73 @@ function isMainLocaleZh(): boolean {
   return app.getLocale().toLowerCase().startsWith('zh')
 }
 
+function loadInitialDesktopPrefs(): void {
+  try {
+    const raw = readFileSync(join(app.getPath('userData'), 'settings.json'), 'utf8')
+    const parsed = JSON.parse(raw) as {
+      runInBackground?: unknown
+      showTrayIcon?: unknown
+      openAtLogin?: unknown
+      startMinimized?: unknown
+      quickEntryShortcut?: unknown
+    }
+    closeToTrayPref = Boolean(parsed.runInBackground)
+    showTrayIconPref = Boolean(parsed.showTrayIcon)
+    openAtLoginPref = Boolean(parsed.openAtLogin)
+    startMinimizedPref = Boolean(parsed.startMinimized)
+    if (typeof parsed.quickEntryShortcut === 'string') {
+      quickShortcutLabel = parsed.quickEntryShortcut.trim()
+    }
+  } catch {
+    /* use defaults until settings.json exists */
+  }
+}
+
+function shouldCloseToTray(): boolean {
+  return !quitting && !screenshotRun && (closeToTrayPref || backgroundActive)
+}
+
+function hasVisibleMainWindow(): boolean {
+  return [...windows].some((w) => !w.isDestroyed() && w.isVisible() && !w.isMinimized())
+}
+
+function hasHiddenMainWindow(): boolean {
+  return [...windows].some((w) => !w.isDestroyed() && !w.isVisible())
+}
+
+function hideMainWindowsToTray(): void {
+  for (const win of windows) {
+    if (!win.isDestroyed() && win.isVisible()) {
+      saveWindowBounds(win)
+      win.hide()
+    }
+  }
+  updateTray()
+}
+
+function applyLoginItemSettings(): void {
+  if (screenshotRun || !app.isPackaged) return
+  if (process.platform !== 'win32' && process.platform !== 'darwin') return
+  try {
+    const launchHidden = Boolean(openAtLoginPref && closeToTrayPref && startMinimizedPref)
+    app.setLoginItemSettings({
+      openAtLogin: Boolean(openAtLoginPref),
+      args: launchHidden ? ['--start-minimized'] : [],
+    })
+  } catch {
+    /* ignore OS policy restrictions on login item registration */
+  }
+}
+
 function updateTray(): void {
   if (screenshotRun) return
-  if (!backgroundActive && pinnedTrayApps.length === 0) {
+  const wantTray =
+    closeToTrayPref ||
+    showTrayIconPref ||
+    backgroundActive ||
+    pinnedTrayApps.length > 0 ||
+    hasHiddenMainWindow()
+  if (!wantTray) {
     if (tray) {
       tray.destroy()
       tray = null
@@ -129,13 +200,15 @@ function updateTray(): void {
     return
   }
   if (!tray) {
-    const iconPath = join(__dirname, '../../build/icon.png')
-    const img = existsSync(iconPath) ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 }) : nativeImage.createEmpty()
+    const img = loadAppTrayIcon()
     tray = new Tray(img)
     tray.setToolTip('Atrium')
     tray.on('click', () => focusOrCreateWindow())
+    tray.on('double-click', () => focusOrCreateWindow())
   }
   const zh = isMainLocaleZh()
+  const visible = hasVisibleMainWindow()
+  const shortcutSuffix = quickShortcutLabel ? ` (${quickShortcutLabel})` : ''
   const appItems: Electron.MenuItemConstructorOptions[] =
     pinnedTrayApps.length > 0
       ? [
@@ -151,9 +224,39 @@ function updateTray(): void {
       : []
   tray.setContextMenu(
     Menu.buildFromTemplate([
-      { label: zh ? '打开 Atrium' : 'Open Atrium', click: () => focusOrCreateWindow() },
+      visible
+        ? {
+            label: zh ? '隐藏到系统托盘' : 'Hide to System Tray',
+            click: () => hideMainWindowsToTray(),
+          }
+        : {
+            label: zh ? '打开 Atrium' : 'Open Atrium',
+            click: () => focusOrCreateWindow(),
+          },
+      {
+        label: zh ? '新建对话' : 'New Chat',
+        click: () => {
+          focusOrCreateWindow((win) => {
+            if (!win.isDestroyed()) win.webContents.send('app:event', { action: 'new_chat' })
+          })
+        },
+      },
+      {
+        label: `${zh ? '全局快捷浮窗' : 'Quick Entry'}${shortcutSuffix}`,
+        click: () => quickEntry.toggle(),
+      },
       ...appItems,
       { type: 'separator' },
+      {
+        label: zh ? '设置…' : 'Settings…',
+        click: () => {
+          focusOrCreateWindow((win) => {
+            if (!win.isDestroyed()) {
+              win.webContents.send('app:event', { action: 'open_settings', section: 'system' })
+            }
+          })
+        },
+      },
       {
         label: zh ? '退出 Atrium' : 'Quit Atrium',
         click: () => {
@@ -249,7 +352,12 @@ const hostMethods: { [M in keyof HostMethods]: (...args: Parameters<HostMethods[
     const openWindows = [...windows].filter((w) => !w.isDestroyed())
     const anyFocused = openWindows.some((w) => !w.isMinimized() && w.isFocused())
     if (opts.onlyWhenUnfocused && anyFocused) return
-    const n = new Notification({ title: opts.title, body: opts.body })
+    const notifIcon = loadAppWindowIcon()
+    const n = new Notification({
+      title: opts.title,
+      body: opts.body,
+      ...(notifIcon ? { icon: notifIcon } : {}),
+    })
     n.on('click', () => {
       focusOrCreateWindow((win) => {
         if (opts.conversationId && !win.isDestroyed()) {
@@ -278,6 +386,17 @@ const hostMethods: { [M in keyof HostMethods]: (...args: Parameters<HostMethods[
   },
   'app.setBackgroundActive': async (active) => {
     backgroundActive = Boolean(active)
+    updateTray()
+  },
+  'app.syncDesktopPrefs': async (prefs) => {
+    closeToTrayPref = Boolean(prefs.runInBackground)
+    showTrayIconPref = Boolean(prefs.showTrayIcon)
+    openAtLoginPref = Boolean(prefs.openAtLogin)
+    startMinimizedPref = Boolean(prefs.startMinimized)
+    if (typeof prefs.quickEntryShortcut === 'string') {
+      quickShortcutLabel = prefs.quickEntryShortcut.trim()
+    }
+    applyLoginItemSettings()
     updateTray()
   },
   'app.setTaskbarState': async (state) => {
@@ -505,9 +624,9 @@ function saveWindowBounds(win: BrowserWindow): void {
   }
 }
 
-function createWindow(): void {
+function createWindow(opts?: { startHidden?: boolean }): void {
   const dark = nativeTheme.shouldUseDarkColors
-  const iconPath = join(__dirname, '../../build/icon.png')
+  const windowIcon = loadAppWindowIcon()
   const saved = loadWindowBounds()
   const offset = windows.size > 0 && saved.x !== undefined && saved.y !== undefined ? windows.size * 26 : 0
   const win = new BrowserWindow({
@@ -518,7 +637,7 @@ function createWindow(): void {
     minHeight: 600,
     show: false,
     title: 'Atrium',
-    ...(existsSync(iconPath) ? { icon: iconPath } : {}),
+    ...(windowIcon ? { icon: windowIcon } : {}),
     autoHideMenuBar: true,
     backgroundColor: dark ? '#1e1e1b' : '#faf8f4',
     titleBarStyle: mac ? 'hiddenInset' : win32 ? 'hidden' : 'default',
@@ -535,6 +654,7 @@ function createWindow(): void {
       spellcheck: false,
     },
   })
+  applyAppWindowIcon(win)
   windows.add(win)
   builtinBrowser.setHostWindow(win)
   let saveTimer: ReturnType<typeof setTimeout> | null = null
@@ -546,6 +666,8 @@ function createWindow(): void {
   win.on('move', queueSave)
   win.on('maximize', () => saveWindowBounds(win))
   win.on('unmaximize', () => saveWindowBounds(win))
+  win.on('show', () => updateTray())
+  win.on('hide', () => updateTray())
   win.on('focus', () => {
     try {
       win.flashFrame(false)
@@ -555,19 +677,47 @@ function createWindow(): void {
     builtinBrowser.setHostWindow(win)
     if (!screenshotRun) updater?.checkOnFocus()
   })
-  win.on('close', () => {
+  win.on('close', (event) => {
     if (saveTimer) clearTimeout(saveTimer)
     saveWindowBounds(win)
+    const openMainWindows = [...windows].filter((w) => !w.isDestroyed())
+    if (!quitting && shouldCloseToTray() && openMainWindows.length <= 1) {
+      event.preventDefault()
+      win.hide()
+      updateTray()
+      if (!trayHideHintShown && process.platform !== 'darwin' && Notification.isSupported()) {
+        trayHideHintShown = true
+        const zh = isMainLocaleZh()
+        const notifIcon = loadAppWindowIcon()
+        try {
+          new Notification({
+            title: zh ? 'Atrium 已最小化到系统托盘' : 'Atrium is still running in the system tray',
+            body: zh
+              ? '点击右下角隐藏图标中的 Atrium 即可随时恢复，右键可彻底退出。'
+              : 'Click the Atrium tray icon anytime to restore, or right-click to quit.',
+            ...(notifIcon ? { icon: notifIcon } : {}),
+            silent: true,
+          }).show()
+        } catch {
+          /* ignore notification failure */
+        }
+      }
+    }
   })
   win.on('closed', () => {
     windows.delete(win)
     builtinBrowser.setHostWindow([...windows].find((w) => !w.isDestroyed()) ?? null)
-    if (windows.size === 0 && artifactAppWindows.openCount() === 0 && !backgroundActive && !quitting && process.platform !== 'darwin') {
+    updateTray()
+    if (windows.size === 0 && artifactAppWindows.openCount() === 0 && !shouldCloseToTray() && !quitting && process.platform !== 'darwin') {
       quitting = true
       app.quit()
     }
   })
   win.once('ready-to-show', () => {
+    if (opts?.startHidden && !screenshotRun) {
+      updateTray()
+      return
+    }
     if (saved.maximized && !screenshotRun) win.maximize()
     win.show()
     if (screenshotRun) void runScreenshots(win)
@@ -981,11 +1131,12 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.whenReady().then(() => {
-    if (win32) app.setAppUserModelId('com.atrium.app')
+    if (win32) app.setAppUserModelId(ATRIUM_APP_USER_MODEL_ID)
+    loadInitialDesktopPrefs()
     installMacApplicationMenu()
     if (mac && isDev) {
-      const devIcon = join(__dirname, '../../build/icon.png')
-      if (existsSync(devIcon)) app.dock?.setIcon(devIcon)
+      const dockIcon = loadAppWindowIcon()
+      if (dockIcon) app.dock?.setIcon(dockIcon)
     }
     void builtinBrowser.setMode(defaultBrowserModeForLocale(app.getLocale()), { navigateIfHome: false })
     protocol.handle('atrium-artifact', (request) => {
@@ -1002,14 +1153,17 @@ if (!app.requestSingleInstanceLock()) {
     })
     startCore()
     if (!screenshotRun) ensureUpdater().startSchedule()
-    createWindow()
+    const launchedMinimized =
+      !screenshotRun && closeToTrayPref && process.argv.includes('--start-minimized')
+    updateTray()
+    createWindow({ startHidden: launchedMinimized })
     app.on('activate', () => {
-      if (windows.size === 0) createWindow()
+      focusOrCreateWindow()
     })
   })
 
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin' && !backgroundActive && artifactAppWindows.openCount() === 0) app.quit()
+    if (process.platform !== 'darwin' && !shouldCloseToTray() && artifactAppWindows.openCount() === 0) app.quit()
   })
 
   // Give the core a moment to stop MCP servers, so no child processes are orphaned.

@@ -22,7 +22,7 @@ import { selectOption } from './select.ts'
 import { formatCompactTokens, renderFramedCard } from './ui.ts'
 import { createTerminalViewport } from './viewport.ts'
 
-export const CLI_VERSION = process.env.ATRIUM_CLI_VERSION || '1.3.0'
+export const CLI_VERSION = process.env.ATRIUM_CLI_VERSION || '1.3.1'
 
 export interface CliIo {
   stdin?: NodeJS.ReadableStream

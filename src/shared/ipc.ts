@@ -642,6 +642,14 @@ export interface HostMethods {
     attention?: 'info' | 'approval' | 'error'
   }) => void
   'app.setBackgroundActive': (active: boolean) => void
+  'app.syncDesktopPrefs': (prefs: {
+    runInBackground: boolean
+    showTrayIcon: boolean
+    openAtLogin: boolean
+    startMinimized: boolean
+    locale?: 'system' | 'zh' | 'en'
+    quickEntryShortcut?: string
+  }) => void
   'app.setKeepAwake': (active: boolean) => void
   'app.setTaskbarState': (state: { mode: 'none' | 'busy' | 'approval' | 'error'; badgeCount?: number }) => void
   'app.updateQuickShortcut': (shortcut: string) => { ok: boolean; error?: string }
@@ -674,7 +682,14 @@ export type CoreEvent =
   | { channel: 'browser'; payload: BrowserSnapshot }
   | { channel: 'preview'; payload: PreviewEvent }
   | { channel: 'account'; payload: RelayPulseAccountState }
-  | { channel: 'app'; payload: { action: 'open_chat'; conversationId: string } | { action: 'focus_quick_input' } }
+  | {
+      channel: 'app'
+      payload:
+        | { action: 'open_chat'; conversationId: string }
+        | { action: 'focus_quick_input' }
+        | { action: 'new_chat' }
+        | { action: 'open_settings'; section?: 'general' | 'system' }
+    }
   /** Sent by main when application auto-update state changes. */
   | { channel: 'updater'; payload: UpdateState }
   | { channel: 'platform'; payload: PlatformEvent }
