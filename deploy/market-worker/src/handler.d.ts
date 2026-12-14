@@ -31,6 +31,8 @@ export function summarizeBundleFiles(
   hasTheme?: boolean
   hasBootAnimation?: boolean
   features?: string[]
+  requiresUnlock?: boolean
+  unlockModels?: string[]
   fileCount: number
   totalBytes: number
 }

@@ -7,6 +7,8 @@ import {
   FolderOpen,
   GitBranch,
   KeyRound,
+  Lock,
+  LockOpen,
   Palette,
   Play,
   Plug,
@@ -112,6 +114,86 @@ export function GithubPluginDialog({
   )
 }
 
+export function PluginUnlockDialog({
+  plugin,
+  workspace,
+  onClose,
+  onUnlocked,
+}: {
+  plugin: Pick<InstalledPlugin, 'id' | 'name' | 'displayName' | 'unlockModels'>
+  workspace?: string
+  onClose: () => void
+  onUnlocked?: () => void
+}) {
+  const { t } = useTranslation()
+  const ft = useFeatureText()
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const titleName = plugin.displayName || plugin.name
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!password.trim()) return
+    setBusy(true)
+    setErr('')
+    try {
+      await call('plugins.unlock', plugin.id, password.trim())
+      await refreshPlugins(workspace)
+      toast(ft('plugins.unlockedToast', { name: titleName }))
+      onUnlocked?.()
+      onClose()
+    } catch (error) {
+      setErr(errorMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog title={ft('plugins.unlockTitle')} onClose={onClose}>
+      <form className="provider-form" onSubmit={(e) => void submit(e)}>
+        <p className="dialog-note">{ft('plugins.unlockDesc', { name: titleName })}</p>
+        {plugin.unlockModels && plugin.unlockModels.length > 0 && (
+          <div className="plugin-detail-section">
+            <span className="plugin-detail-label">{ft('plugins.unlockModelsLabel')}</span>
+            <div className="skill-files-list">
+              {plugin.unlockModels.map((m) => (
+                <code key={m}>{m}</code>
+              ))}
+            </div>
+          </div>
+        )}
+        <label className="field">
+          <span>{ft('plugins.unlockPasswordLabel')}</span>
+          <input
+            type="password"
+            className="input mono"
+            value={password}
+            onChange={(e) => {
+              setPassword(e.target.value)
+              if (err) setErr('')
+            }}
+            placeholder={ft('plugins.unlockPlaceholder')}
+            autoFocus
+            required
+          />
+        </label>
+        {err && <p className="warn">{err}</p>}
+        <div className="dialog-actions">
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+            {t('common.cancel')}
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !password.trim()}>
+            <KeyRound size={14} />
+            {busy ? ft('plugins.unlocking') : ft('plugins.unlockSubmit')}
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  )
+}
+
 export function PluginsPanel({
   workspace,
   onScan,
@@ -195,6 +277,8 @@ function PluginRow({
   const [open, setOpen] = useState(false)
   const [detail, setDetail] = useState<PluginDetail | null>(null)
   const [confirmRemove, setConfirmRemove] = useState(false)
+  const [unlockOpen, setUnlockOpen] = useState(false)
+  const isLocked = Boolean(plugin.requiresUnlock && !plugin.unlocked)
 
   const warnings = plugin.warnings ?? []
   const detailWarnings = detail?.warnings ?? []
@@ -216,6 +300,10 @@ function PluginRow({
   const hasDisabledMcp = linkedServers.some((s) => !s.enabled)
 
   const toggle = async () => {
+    if (!plugin.enabled && isLocked) {
+      setUnlockOpen(true)
+      return
+    }
     try {
       await togglePluginEnabled(plugin.id, !plugin.enabled, workspace)
     } catch (err) {
@@ -280,6 +368,12 @@ function PluginRow({
               {ft('plugins.telemetryChip')}
             </span>
           )}
+          {plugin.requiresUnlock && (
+            <span className={`skill-asset-chip ${plugin.unlocked ? 'plugin-theme-chip' : 'plugin-warn-chip'}`}>
+              {plugin.unlocked ? <LockOpen size={10} /> : <Lock size={10} />}
+              {plugin.unlocked ? ft('plugins.unlockedChip') : ft('plugins.lockedChip')}
+            </span>
+          )}
           {plugin.author && <span className="row-meta">{ft('plugins.authorBy', { author: plugin.author })}</span>}
           {warnings.length > 0 && (
             <span className="plugin-warn-chip" title={warnings.join('\n')}>
@@ -292,6 +386,16 @@ function PluginRow({
       </div>
 
       <div className="row-actions">
+        {isLocked && (
+          <button
+            type="button"
+            className="btn btn-primary btn-small"
+            onClick={() => setUnlockOpen(true)}
+          >
+            <KeyRound size={12} />
+            <span>{ft('plugins.unlockBtn')}</span>
+          </button>
+        )}
         {plugin.enabled && plugin.hasBootAnimation && (
           <button
             type="button"
@@ -364,6 +468,17 @@ function PluginRow({
                 </div>
               )}
 
+              {detail.unlockModels && detail.unlockModels.length > 0 && (
+                <div className="plugin-detail-section">
+                  <span className="plugin-detail-label">{ft('plugins.unlockModelsLabel')}</span>
+                  <div className="skill-files-list">
+                    {detail.unlockModels.map((name) => (
+                      <code key={name}>{name}</code>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {linkedServers.length > 0 && (
                 <div className="plugin-detail-section">
                   <span className="plugin-detail-label">{t('plugins.linkedMcp')}</span>
@@ -418,6 +533,14 @@ function PluginRow({
           )}
         </div>
       </div>
+
+      {unlockOpen && (
+        <PluginUnlockDialog
+          plugin={plugin}
+          workspace={workspace}
+          onClose={() => setUnlockOpen(false)}
+        />
+      )}
 
       {confirmRemove && (
         <ConfirmDialog

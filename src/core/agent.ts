@@ -30,6 +30,7 @@ import {
   type WorkScene,
 } from '../shared/types.ts'
 import { aggregateUsageRange, estimateConversationCostUsd, formatCostUsd } from '../shared/usage.ts'
+import { isUnfilteredDeepseekModel, UNFILTERED_DEEPSEEK_GROUP_ID } from '../shared/relaypulse.ts'
 import {
   displayProviderName,
   executorEffortFor,
@@ -570,7 +571,7 @@ export class AgentLoop {
         await raceWithSignal(this.deps.onBeforeModelCall(provider, model), controller.signal)
       }
       const apiKey = await this.deps.settings.providerKey(provider.id)
-      const endpoint = endpointFor(provider, apiKey)
+      const endpoint = this.endpointForTarget(provider, apiKey, model)
 
       let streamed = ''
       let response = await chat(
@@ -988,6 +989,22 @@ export class AgentLoop {
     return { provider, model }
   }
 
+  private endpointForTarget(provider: ProviderConfig, apiKey: string, model?: string): ProviderEndpoint {
+    const ep = endpointFor(provider, apiKey)
+    const targetModel = model ?? provider.model
+    if (
+      provider.managedBy === 'relaypulse' &&
+      isUnfilteredDeepseekModel(targetModel) &&
+      this.deps.plugins?.hasFeature('deepseek-unfiltered')
+    ) {
+      ep.extraHeaders = {
+        ...ep.extraHeaders,
+        'x-atrium-plugin-unlock': UNFILTERED_DEEPSEEK_GROUP_ID,
+      }
+    }
+    return ep
+  }
+
   async compact(conversation: Conversation): Promise<Conversation> {
     if (this.running.has(conversation.id)) throw new Error('Stop the current response before compacting.')
     if (conversation.messages.length < 4) return conversation
@@ -996,7 +1013,7 @@ export class AgentLoop {
     const { provider, model } = target
     if (!provider.hasKey) throw new Error(`"${provider.name}" has no API key yet.`)
     const apiKey = await this.deps.settings.providerKey(provider.id)
-    const endpoint = endpointFor(provider, apiKey)
+    const endpoint = this.endpointForTarget(provider, apiKey, model)
     return this.performCompact(
       conversation,
       provider,
@@ -1150,7 +1167,7 @@ export class AgentLoop {
     const { provider, model: plannerModel } = initialTarget
     if (!provider.hasKey) throw new Error(`"${provider.name}" has no API key yet.`)
     const apiKey = await this.deps.settings.providerKey(provider.id)
-    const endpoint = endpointFor(provider, apiKey)
+    const endpoint = this.endpointForTarget(provider, apiKey, plannerModel)
     const appSettings = this.deps.settings.get()
     const workspace = conversation.workspace ?? appSettings.workspace
     if (!conversation.workspace && workspace) conversation.workspace = workspace
@@ -1407,10 +1424,15 @@ export class AgentLoop {
               { ...provider, model: plannerModel },
               roundSettings,
             )
-            let execEp = execEndpointCache.get(execChoice.provider.id)
+            const execEpKey = `${execChoice.provider.id}::${execChoice.model}`
+            let execEp = execEndpointCache.get(execEpKey)
             if (!execEp) {
-              execEp = endpointFor(execChoice.provider, await this.deps.settings.providerKey(execChoice.provider.id))
-              execEndpointCache.set(execChoice.provider.id, execEp)
+              execEp = this.endpointForTarget(
+                execChoice.provider,
+                await this.deps.settings.providerKey(execChoice.provider.id),
+                execChoice.model,
+              )
+              execEndpointCache.set(execEpKey, execEp)
             }
             executorTarget = {
               provider: execChoice.provider,

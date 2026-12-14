@@ -1702,13 +1702,53 @@ export async function handlePluginCommand(
   const findTarget = (q: string) =>
     installed.find((p) => p.id === q || p.name.toLowerCase() === q.toLowerCase() || (p.displayName ?? '').toLowerCase() === q.toLowerCase())
 
+  const unlockTarget = async (target: (typeof installed)[number], rawPwd?: string) => {
+    let pwd = (rawPwd ?? '').trim()
+    if (!pwd) {
+      if (!isTty) {
+        stderr.write('Usage: /plugin unlock <name|id> <password>\n')
+        return
+      }
+      pwd = (await ask(`Official unlock password for "${target.displayName || target.name}": `)).trim()
+      if (!pwd) return
+    }
+    const spinner = createSpinner({ stream: stderr, palette, enabled: isTty })
+    spinner.start(`Verifying unlock password for ${target.displayName || target.name}...`)
+    try {
+      const res = await runtime.account.unlockPlugin(target.id, pwd)
+      await runtime.plugins.markUnlocked(target.id, true)
+      await runtime.account.syncUnlockedPluginModels(runtime.plugins.hasFeature('deepseek-unfiltered'), res.models).catch(() => undefined)
+      spinner.succeed(
+        `Unlocked "${target.displayName || target.name}" (${res.models.join(', ')})`,
+      )
+    } catch (err) {
+      spinner.fail(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  if (sub === 'unlock') {
+    const [targetName, ...pwdParts] = rest.split(/\s+/).filter(Boolean)
+    const t = targetName ? findTarget(targetName) : undefined
+    if (!t) {
+      stdout.write(`Plugin "${targetName || '(none)'}" not found.\n`)
+      return
+    }
+    await unlockTarget(t, pwdParts.join(' '))
+    return
+  }
+
   if (sub === 'enable' || sub === 'disable') {
     const t = rest ? findTarget(rest) : undefined
     if (!t) {
       stdout.write(`Plugin "${rest || '(none)'}" not found.\n`)
       return
     }
+    if (sub === 'enable' && t.requiresUnlock && !t.unlocked) {
+      await unlockTarget(t)
+      return
+    }
     await runtime.plugins.setEnabled(t.id, sub === 'enable')
+    await runtime.account.syncUnlockedPluginModels(runtime.plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
     stdout.write(`Plugin "${t.displayName || t.name}" ${sub === 'enable' ? 'enabled' : 'disabled'}.\n`)
     return
   }
@@ -1720,6 +1760,7 @@ export async function handlePluginCommand(
       return
     }
     await runtime.plugins.remove(t.id)
+    await runtime.account.syncUnlockedPluginModels(runtime.plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
     stdout.write(`Removed plugin "${t.displayName || t.name}".\n`)
     return
   }
@@ -1730,8 +1771,9 @@ export async function handlePluginCommand(
       return
     }
     for (const p of installed) {
+      const lockState = p.requiresUnlock ? (p.unlocked ? ', unlocked' : ', locked') : ''
       stdout.write(
-        `  - ${p.displayName || p.name} [${p.enabled ? 'on' : 'off'}, ${p.originLabel}] ${p.skillNames.length} skills · id=${p.id}\n`,
+        `  - ${p.displayName || p.name} [${p.enabled ? 'on' : 'off'}${lockState}, ${p.originLabel}] ${p.skillNames.length} skills · id=${p.id}\n`,
       )
     }
     return
@@ -1743,7 +1785,7 @@ export async function handlePluginCommand(
     options: [
       ...installed.map((p) => ({
         value: p.id,
-        label: `${p.enabled ? '●' : '○'} ${p.displayName || p.name}`,
+        label: `${p.enabled ? '●' : '○'} ${p.displayName || p.name}${p.requiresUnlock && !p.unlocked ? ' [locked]' : ''}`,
         hint: `${p.originLabel} · ${p.skillNames.length} skills · ${p.mcpServerIds.length} MCP`,
       })),
       { value: '__discover__', label: '+ Discover Claude Code / Codex / Workspace plugins', hint: 'Scan local configs' },
@@ -1766,21 +1808,28 @@ export async function handlePluginCommand(
 
   const target = installed.find((p) => p.id === pickedId)
   if (!target) return
-  const action = await selectOption<'toggle' | 'remove'>({
+  const needsUnlock = Boolean(target.requiresUnlock && !target.unlocked)
+  const action = await selectOption<'unlock' | 'toggle' | 'remove'>({
     title: `Plugin "${target.displayName || target.name}"`,
     options: [
-      { value: 'toggle', label: target.enabled ? 'Disable plugin' : 'Enable plugin' },
+      ...(needsUnlock
+        ? [{ value: 'unlock' as const, label: 'Unlock & enable with official password' }]
+        : [{ value: 'toggle' as const, label: target.enabled ? 'Disable plugin' : 'Enable plugin' }]),
       { value: 'remove', label: 'Uninstall plugin' },
     ],
     palette,
     stdin,
     stdout,
   })
-  if (action === 'toggle') {
+  if (action === 'unlock') {
+    await unlockTarget(target)
+  } else if (action === 'toggle') {
     await runtime.plugins.setEnabled(target.id, !target.enabled)
+    await runtime.account.syncUnlockedPluginModels(runtime.plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
     stdout.write(`Plugin "${target.displayName || target.name}" -> ${!target.enabled ? 'enabled' : 'disabled'}.\n`)
   } else if (action === 'remove') {
     await runtime.plugins.remove(target.id)
+    await runtime.account.syncUnlockedPluginModels(runtime.plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
     stdout.write(`Removed plugin "${target.displayName || target.name}".\n`)
   }
 }
@@ -2018,6 +2067,7 @@ Commands:
   import <path-or-github-url> Import a plugin from a local directory or GitHub URL
   enable <name|id>            Enable an installed plugin
   disable <name|id>           Disable an installed plugin
+  unlock <name|id> <password> Unlock & enable a password-gated official plugin
   remove <name|id>            Uninstall a plugin
 `)
     return 0
@@ -2034,7 +2084,8 @@ Commands:
       return 0
     }
     for (const p of list) {
-      stdout.write(`- ${p.displayName || p.name} [${p.enabled ? 'enabled' : 'disabled'}, ${p.originLabel}] id=${p.id}\n`)
+      const lockState = p.requiresUnlock ? (p.unlocked ? ', unlocked' : ', locked') : ''
+      stdout.write(`- ${p.displayName || p.name} [${p.enabled ? 'enabled' : 'disabled'}${lockState}, ${p.originLabel}] id=${p.id}\n`)
     }
     return 0
   }
@@ -2092,14 +2143,33 @@ Commands:
     return 1
   }
 
+  if (sub === 'unlock') {
+    const password = subArgs.slice(2).join(' ').trim()
+    if (!password) {
+      stderr.write('Usage: atrium plugin unlock <name|id> <password>\n')
+      return 2
+    }
+    const res = await runtime.account.unlockPlugin(found.id, password)
+    const updated = await runtime.plugins.markUnlocked(found.id, true)
+    await runtime.account.syncUnlockedPluginModels(runtime.plugins.hasFeature('deepseek-unfiltered'), res.models).catch(() => undefined)
+    if (json) {
+      stdout.write(`${JSON.stringify({ plugin: updated, unlockedGroups: res.unlockedGroups, models: res.models }, null, 2)}\n`)
+      return 0
+    }
+    stdout.write(`Unlocked "${updated.displayName || updated.name}" (${res.models.join(', ')}).\n`)
+    return 0
+  }
+
   if (sub === 'enable' || sub === 'disable') {
     await runtime.plugins.setEnabled(found.id, sub === 'enable')
+    await runtime.account.syncUnlockedPluginModels(runtime.plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
     stdout.write(`Plugin "${found.displayName || found.name}" ${sub === 'enable' ? 'enabled' : 'disabled'}.\n`)
     return 0
   }
 
   if (sub === 'remove' || sub === 'rm' || sub === 'uninstall') {
     await runtime.plugins.remove(found.id)
+    await runtime.account.syncUnlockedPluginModels(runtime.plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
     stdout.write(`Removed plugin "${found.displayName || found.name}".\n`)
     return 0
   }

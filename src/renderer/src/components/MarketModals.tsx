@@ -180,6 +180,8 @@ export function MarketUploadModal({
               ...(pack.hasTheme ? { hasTheme: true } : {}),
               ...(pack.hasBootAnimation ? { hasBootAnimation: true } : {}),
               ...(pack.features && pack.features.length > 0 ? { features: pack.features } : {}),
+              ...(pack.requiresUnlock ? { requiresUnlock: true } : {}),
+              ...(pack.unlockModels && pack.unlockModels.length > 0 ? { unlockModels: pack.unlockModels } : {}),
             }
           : {
               repoUrl: repoUrl.trim(),
@@ -833,6 +835,12 @@ export function MarketPluginDetailModal({
           {p.mcpCount > 0 && (
             <span className="skill-asset-chip">{t('plugins.mcpCount', { count: p.mcpCount })}</span>
           )}
+          {p.requiresUnlock && (
+            <span className="skill-asset-chip plugin-warn-chip">{ft('plugins.lockedChip')}</span>
+          )}
+          {p.unlockModels?.map((m) => (
+            <span key={m} className="skill-asset-chip">{m}</span>
+          ))}
         </div>
 
         {detail?.files && detail.files.length > 0 && (

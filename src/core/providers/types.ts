@@ -57,6 +57,8 @@ export interface ProviderEndpoint {
   apiKey: string
   /** First-party api.anthropic.com only. Third-party proxies reject Anthropic-only fields. */
   anthropicDirect?: boolean
+  /** Optional extra request headers (e.g. official plugin unlock context). */
+  extraHeaders?: Record<string, string>
 }
 
 export interface ProviderAdapter {

@@ -166,6 +166,11 @@ type WireMessage =
 
 function headers(endpoint: ProviderEndpoint): Record<string, string> {
   const h: Record<string, string> = { 'content-type': 'application/json' }
+  if (endpoint.extraHeaders) {
+    for (const [k, v] of Object.entries(endpoint.extraHeaders)) {
+      if (k && v) h[k] = v
+    }
+  }
   if (endpoint.apiKey) h.authorization = `Bearer ${endpoint.apiKey}`
   return h
 }

@@ -8,6 +8,7 @@ import {
   ExternalLink,
   FileText,
   GitBranch,
+  Lock,
   Package,
   Search,
   ShieldCheck,
@@ -18,6 +19,7 @@ import {
 import { useTranslation } from 'react-i18next'
 import type {
   InstallOption,
+  InstalledPlugin,
   MarketCatalogResult,
   MarketExternalHit,
   MarketExternalSource,
@@ -39,6 +41,7 @@ import {
   PluginAvatarIcon,
 } from '../components/MarketModals.tsx'
 import { OptionList } from '../components/OptionList.tsx'
+import { PluginUnlockDialog } from '../components/PluginsPanel.tsx'
 import { ServerWizard } from '../components/ServerWizard.tsx'
 import type { WizardState } from './ConnectionsView.tsx'
 
@@ -101,6 +104,7 @@ export function MarketView() {
   const [githubModalUrl, setGithubModalUrl] = useState<string | null>(null)
   const [detailPlugin, setDetailPlugin] = useState<MarketPluginListing | null>(null)
   const [installingId, setInstallingId] = useState<string | null>(null)
+  const [unlockTarget, setUnlockTarget] = useState<InstalledPlugin | null>(null)
   const [wizard, setWizard] = useState<WizardState | null>(null)
 
   const loadStorefront = async () => {
@@ -176,13 +180,27 @@ export function MarketView() {
   }
 
   const handleInstallListing = async (item: MarketPluginListing) => {
+    const existingInstalled = installedPlugins.find(
+      (p) =>
+        p.id.toLowerCase() === item.id.toLowerCase() ||
+        p.sourcePath.toLowerCase() === `atrium-market:${item.id.toLowerCase()}`,
+    )
+    if (existingInstalled?.requiresUnlock && !existingInstalled.unlocked) {
+      setDetailPlugin(null)
+      setUnlockTarget(existingInstalled)
+      return
+    }
     setInstallingId(item.id)
     try {
       const res = await call('market.installPlugin', item.id)
       await refreshPlugins(workspace)
-      const installedName = res.installed[0]?.displayName || res.installed[0]?.name || item.displayName || item.name
+      const installedPlugin = res.installed[0]
+      const installedName = installedPlugin?.displayName || installedPlugin?.name || item.displayName || item.name
       toast(ft('marketHub.installedToast', { name: installedName }))
       setDetailPlugin(null)
+      if (installedPlugin?.requiresUnlock && !installedPlugin.unlocked) {
+        setUnlockTarget(installedPlugin)
+      }
       void loadStorefront()
     } catch (err) {
       toast(errorMessage(err), 'error')
@@ -491,6 +509,13 @@ export function MarketView() {
           onClose={() => setGithubModalUrl(null)}
         />
       )}
+      {unlockTarget && (
+        <PluginUnlockDialog
+          plugin={unlockTarget}
+          workspace={workspace}
+          onClose={() => setUnlockTarget(null)}
+        />
+      )}
       {wizard && (
         <ServerWizard
           title={wizard.title}
@@ -572,6 +597,12 @@ function CuratedPluginCard({
           <span className="skill-asset-chip plugin-theme-chip">
             <Activity size={10} />
             {ft('plugins.telemetryChip')}
+          </span>
+        )}
+        {item.requiresUnlock && (
+          <span className="skill-asset-chip plugin-warn-chip">
+            <Lock size={10} />
+            {ft('plugins.lockedChip')}
           </span>
         )}
         {item.tags.slice(0, 3).map((tag) => (

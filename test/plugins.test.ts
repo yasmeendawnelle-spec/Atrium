@@ -2,12 +2,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { hasEnabledPluginFeature, type McpServerConfig } from '../src/shared/types.ts'
+import {
+  getDefaultKeyGroupForModel,
+  isModelEligibleForCategorySubscription,
+  isUnfilteredDeepseekModel,
+  UNFILTERED_DEEPSEEK_GROUP_ID,
+  UNFILTERED_DEEPSEEK_MODELS,
+} from '../src/shared/relaypulse.ts'
 import { createRenderer } from '../src/cli/render.ts'
+import { RelayPulseAccountManager } from '../src/core/account.ts'
 import { MarketHub } from '../src/core/market.ts'
 import {
   inspectGithubTreeForPlugin,
@@ -18,6 +27,8 @@ import {
 } from '../src/core/plugins.ts'
 import { handleMarketRequest, type MarketObjectStore } from '../deploy/market-worker/src/handler.js'
 import { systemPrompt } from '../src/core/prompt.ts'
+import { bindSecrets } from '../src/core/secrets.ts'
+import { SettingsStore } from '../src/core/settings.ts'
 import { SkillsManager } from '../src/core/tools/skills.ts'
 
 async function withTempDirs(fn: (dirs: { appDir: string; homeDir: string; workspace: string; outside: string }) => Promise<void>) {
@@ -760,5 +771,253 @@ test('Official Usage & Cache Telemetry plugin (by Lucas Qiu) gates telemetry dis
     await manager.remove('usage-telemetry')
     assert.equal(manager.hasFeature('usage-telemetry'), false)
     renderer.dispose()
+  })
+})
+
+test('official deepseek-unfiltered plugin enforces password lock, server unlock & model sync', async () => {
+  await withTempDirs(async ({ appDir, homeDir }) => {
+    const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+    const pluginDir = join(repoRoot, 'plugins', 'deepseek-unfiltered')
+    const manifestRaw = await readFile(join(pluginDir, 'plugin.json'), 'utf8')
+    const readmeRaw = await readFile(join(pluginDir, 'README.md'), 'utf8')
+
+    // Zero hardcoded upstream keys, passwords, or private upstream endpoints inside public plugin files
+    assert.equal(/sk-[a-zA-Z0-9]{20,}/.test(manifestRaw + readmeRaw), false)
+    assert.equal(/https?:\/\//i.test(manifestRaw), false)
+
+    const inspected = await inspectPluginDirectory(pluginDir)
+    assert.ok(inspected)
+    assert.equal(inspected.id, 'deepseek-unfiltered')
+    assert.equal(inspected.author, 'Lucas Qiu')
+    assert.equal(inspected.requiresUnlock, true)
+    assert.deepEqual(inspected.features, ['deepseek-unfiltered'])
+    assert.deepEqual(inspected.unlockModels, [...UNFILTERED_DEEPSEEK_MODELS])
+
+    // Shared model helpers isolate abliterated models from regular subscriptions
+    assert.equal(isUnfilteredDeepseekModel('deepseek-v4.1-flash-abliterated'), true)
+    assert.equal(isUnfilteredDeepseekModel('deepseek-v4.1-flash-abliterated-fast'), true)
+    assert.equal(isUnfilteredDeepseekModel('deepseek-v4.1-flash'), false)
+    assert.equal(getDefaultKeyGroupForModel('deepseek-v4.1-flash-abliterated'), UNFILTERED_DEEPSEEK_GROUP_ID)
+    assert.equal(isModelEligibleForCategorySubscription('deepseek-v4.1-flash-abliterated', 'deepseek-unfiltered'), false)
+    assert.equal(isModelEligibleForCategorySubscription('deepseek-v4.1-flash-abliterated', 'deepseek'), false)
+
+    // Market Worker exposes deepseek-unfiltered in Official Plugins with Lucas Qiu metadata + requiresUnlock
+    const kv = new Map<string, string>()
+    const store: MarketObjectStore = {
+      async getJson(k) {
+        const raw = kv.get(k)
+        return raw ? JSON.parse(raw) : null
+      },
+      async putJson(k, v) {
+        kv.set(k, JSON.stringify(v))
+      },
+      async delete(k) {
+        kv.delete(k)
+      },
+    }
+    const workerFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/contributors')) {
+        return new Response(
+          JSON.stringify([{ login: 'Reimu-miu', avatar_url: 'https://avatars.githubusercontent.com/u/276154778?v=4' }]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/git/trees/main?recursive=1')) {
+        return new Response(
+          JSON.stringify({
+            tree: [
+              { path: 'plugins/deepseek-unfiltered/plugin.json', type: 'blob', size: manifestRaw.length },
+              { path: 'plugins/deepseek-unfiltered/README.md', type: 'blob', size: readmeRaw.length },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/commits?path=plugins%2Fdeepseek-unfiltered')) {
+        return new Response(
+          JSON.stringify([
+            {
+              author: { login: 'Reimu-miu', avatar_url: 'https://avatars.githubusercontent.com/u/276154778?v=4' },
+              commit: { author: { name: 'Lucas Qiu', date: '2026-12-14T12:00:00Z' } },
+            },
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/plugins/deepseek-unfiltered/plugin.json')) return new Response(manifestRaw, { status: 200 })
+      if (url.endsWith('/plugins/deepseek-unfiltered/README.md')) return new Response(readmeRaw, { status: 200 })
+      return new Response('Not Found', { status: 404 })
+    }) as typeof fetch
+
+    const opts = {
+      authOrigin: 'https://auth.example.com',
+      githubRepo: 'yasmeendawnelle-spec/Atrium',
+      coContributorEmails: '',
+      fetchImpl: workerFetch,
+    }
+
+    const catRes = await handleMarketRequest(new Request('https://market.example.com/api/market/catalog'), store, opts)
+    const catJson = (await catRes.json()) as {
+      official: Array<{
+        id: string
+        section: string
+        author: { name: string }
+        features?: string[]
+        requiresUnlock?: boolean
+        unlockModels?: string[]
+      }>
+    }
+    assert.equal(catJson.official.length, 1)
+    assert.equal(catJson.official[0]?.id, 'deepseek-unfiltered')
+    assert.equal(catJson.official[0]?.author.name, 'Lucas Qiu')
+    assert.equal(catJson.official[0]?.requiresUnlock, true)
+    assert.deepEqual(catJson.official[0]?.features, ['deepseek-unfiltered'])
+    assert.deepEqual(catJson.official[0]?.unlockModels, [...UNFILTERED_DEEPSEEK_MODELS])
+
+    // Installing via MarketHub starts LOCKED (enabled=false, unlocked=false)
+    const manager = new PluginManager({ dir: appDir, homeDir, mcp: createFakeMcpAdapter() })
+    await manager.load()
+    const hub = new MarketHub({
+      baseUrl: 'https://market.example.com',
+      plugins: manager,
+      getAccountState: () => ({ origin: 'https://api.rpulse.top', connected: false }),
+      getAuthToken: async () => null,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(String(input), init)
+        return handleMarketRequest(req, store, opts)
+      }) as never,
+    })
+
+    const installed = await hub.installPlugin('deepseek-unfiltered')
+    const p = installed.installed[0]!
+    assert.equal(p.requiresUnlock, true)
+    assert.equal(p.unlocked, false)
+    assert.equal(p.enabled, false)
+    assert.equal(manager.hasFeature('deepseek-unfiltered'), false)
+    assert.equal(hasEnabledPluginFeature(manager.list(), 'deepseek-unfiltered'), false)
+
+    // Cannot enable before unlocking
+    await assert.rejects(() => manager.setEnabled('deepseek-unfiltered', true), /解锁密码/)
+
+    // Mock Atrium Cloud server to verify password validation + model injection/removal
+    const secretMap = new Map<string, string>()
+    bindSecrets((async (method: string, ...args: unknown[]) => {
+      if (method === 'secrets.get') return secretMap.get(String(args[0])) ?? null
+      if (method === 'secrets.set') {
+        const k = String(args[0])
+        const v = args[1] as string | null
+        if (v === null) secretMap.delete(k)
+        else secretMap.set(k, v)
+        return
+      }
+      return null
+    }) as never)
+
+    const mockApi = createServer((req, res) => {
+      const url = req.url ?? '/'
+      let rawBody = ''
+      req.on('data', (chunk) => {
+        rawBody += String(chunk)
+      })
+      req.on('end', () => {
+        res.setHeader('content-type', 'application/json')
+        if (url === '/api/auth/password-login' && req.method === 'POST') {
+          res.writeHead(200)
+          res.end(
+            JSON.stringify({
+              success: true,
+              token: 'rps-test-session',
+              user: {
+                email: 'tester@gmail.com',
+                apiKey: 'sk-test-atrium-key',
+                balance_cny: 10,
+                group: 'gpt-pro',
+                unlocked_groups: [],
+              },
+            }),
+          )
+          return
+        }
+        if (url === '/v1/models') {
+          res.writeHead(200)
+          res.end(JSON.stringify({ data: [{ id: 'gpt-6.2' }, { id: 'deepseek-v4.1-flash' }] }))
+          return
+        }
+        if (url === '/api/user/keys/default' && req.method === 'PATCH') {
+          res.writeHead(200)
+          res.end(JSON.stringify({ success: true, item: { group: 'gpt-pro' } }))
+          return
+        }
+        if (url === '/api/plugins/unlock' && req.method === 'POST') {
+          const parsed = JSON.parse(rawBody || '{}') as { plugin_id?: string; password?: string }
+          if (parsed.password !== 'secret-ds-pass-2026') {
+            res.writeHead(403)
+            res.end(JSON.stringify({ error: '解锁密码不正确，请检查后重试。' }))
+            return
+          }
+          res.writeHead(200)
+          res.end(
+            JSON.stringify({
+              success: true,
+              group: 'deepseek-unfiltered',
+              unlocked_groups: ['deepseek-unfiltered'],
+              models: [...UNFILTERED_DEEPSEEK_MODELS],
+            }),
+          )
+          return
+        }
+        res.writeHead(404)
+        res.end(JSON.stringify({ error: 'not found' }))
+      })
+    })
+    await new Promise<void>((resolveListen) => mockApi.listen(0, '127.0.0.1', () => resolveListen()))
+    const port = (mockApi.address() as { port: number }).port
+
+    try {
+      const settings = new SettingsStore(appDir)
+      await settings.load()
+      const account = new RelayPulseAccountManager({
+        dir: appDir,
+        settings,
+        openExternal: async () => undefined,
+        onChange: () => undefined,
+        isFeatureEnabled: (f) => manager.hasFeature(f),
+      })
+      await account.load()
+      await account.setOrigin(`http://127.0.0.1:${port}`)
+      await account.loginEmail({ email: 'tester@gmail.com', password: 'pw' })
+
+      // Locked: abliterated models must NOT appear on managed Atrium Cloud provider
+      const initialModels = settings.listProviders().find((pr) => pr.managedBy === 'relaypulse')?.models ?? []
+      assert.equal(initialModels.some((m) => isUnfilteredDeepseekModel(m)), false)
+
+      // Wrong password rejected cleanly
+      await assert.rejects(() => account.unlockPlugin('deepseek-unfiltered', 'wrong-pass'), /不正确/)
+      assert.equal(manager.hasFeature('deepseek-unfiltered'), false)
+
+      // Correct password unlocks server-side + marks plugin unlocked + injects abliterated models
+      const unlocked = await account.unlockPlugin('deepseek-unfiltered', 'secret-ds-pass-2026')
+      assert.deepEqual(unlocked.unlockedGroups, ['deepseek-unfiltered'])
+      const marked = await manager.markUnlocked('deepseek-unfiltered', true)
+      assert.equal(marked.unlocked, true)
+      assert.equal(marked.enabled, true)
+      assert.equal(manager.hasFeature('deepseek-unfiltered'), true)
+
+      const afterUnlockModels = settings.listProviders().find((pr) => pr.managedBy === 'relaypulse')?.models ?? []
+      assert.ok(afterUnlockModels.includes('deepseek-v4.1-flash-abliterated'))
+      assert.ok(afterUnlockModels.includes('deepseek-v4.1-flash-abliterated-fast'))
+
+      // Switching default model to abliterated and then disabling plugin cleans it back out
+      const providerId = settings.listProviders().find((pr) => pr.managedBy === 'relaypulse')!.id
+      await settings.selectProviderModel(providerId, 'deepseek-v4.1-flash-abliterated')
+      await manager.setEnabled('deepseek-unfiltered', false)
+      await account.syncUnlockedPluginModels(manager.hasFeature('deepseek-unfiltered'))
+      const afterDisable = settings.getProvider(providerId)!
+      assert.equal(isUnfilteredDeepseekModel(afterDisable.model), false)
+      assert.equal((afterDisable.models ?? []).some((m) => isUnfilteredDeepseekModel(m)), false)
+    } finally {
+      mockApi.close()
+    }
   })
 })

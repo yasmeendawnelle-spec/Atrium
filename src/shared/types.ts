@@ -89,6 +89,7 @@ export interface RelayPulseAccountState {
   todayUsedCny?: number
   todayCalls?: number
   keyGroup?: string
+  unlockedGroups?: string[]
   subscription?: RelayPulseSubscriptionInfo | null
   subscriptions?: Partial<Record<SubscriptionCategory, CategorySubscriptionInfo>>
   sessionExpiresAt?: number
@@ -908,6 +909,8 @@ export interface MarketPluginListing {
   hasTheme?: boolean
   hasBootAnimation?: boolean
   features?: PluginFeatureId[]
+  requiresUnlock?: boolean
+  unlockModels?: string[]
   fileCount: number
   totalBytes: number
   installCount: number
@@ -962,6 +965,8 @@ export interface MarketLocalPackPreview {
   hasTheme?: boolean
   hasBootAnimation?: boolean
   features?: PluginFeatureId[]
+  requiresUnlock?: boolean
+  unlockModels?: string[]
   fileCount: number
   totalBytes: number
   warnings: string[]
@@ -987,6 +992,8 @@ export interface MarketSubmitRequest {
   hasTheme?: boolean
   hasBootAnimation?: boolean
   features?: PluginFeatureId[]
+  requiresUnlock?: boolean
+  unlockModels?: string[]
 }
 
 export interface MarketReviewDecisionRequest {
@@ -1189,15 +1196,16 @@ export interface ActivePluginThemePayload {
   effects?: PluginThemeEffects
 }
 
-export type PluginFeatureId = 'usage-telemetry'
+export type PluginFeatureId = 'usage-telemetry' | 'deepseek-unfiltered'
 
 export const PLUGIN_FEATURE_USAGE_TELEMETRY: PluginFeatureId = 'usage-telemetry'
+export const PLUGIN_FEATURE_DEEPSEEK_UNFILTERED: PluginFeatureId = 'deepseek-unfiltered'
 
 export function normalizePluginFeatures(raw: unknown): PluginFeatureId[] {
   if (!Array.isArray(raw)) return []
   const out: PluginFeatureId[] = []
   for (const item of raw) {
-    if (item === 'usage-telemetry' && !out.includes(item)) {
+    if ((item === 'usage-telemetry' || item === 'deepseek-unfiltered') && !out.includes(item)) {
       out.push(item)
     }
   }
@@ -1205,13 +1213,14 @@ export function normalizePluginFeatures(raw: unknown): PluginFeatureId[] {
 }
 
 export function hasEnabledPluginFeature(
-  plugins: ReadonlyArray<Pick<InstalledPlugin, 'id' | 'enabled' | 'features'>> | undefined,
+  plugins: ReadonlyArray<Pick<InstalledPlugin, 'id' | 'enabled' | 'features' | 'requiresUnlock' | 'unlocked'>> | undefined,
   feature: PluginFeatureId,
 ): boolean {
   if (!plugins || plugins.length === 0) return false
   return plugins.some(
     (p) =>
       p.enabled &&
+      (!p.requiresUnlock || p.unlocked === true) &&
       (Boolean(p.features?.includes(feature)) ||
         (feature === 'usage-telemetry' && p.id.toLowerCase() === 'usage-telemetry')),
   )
@@ -1240,6 +1249,8 @@ export interface PluginCandidate {
   hasBootAnimation?: boolean
   themeName?: string
   features?: PluginFeatureId[]
+  requiresUnlock?: boolean
+  unlockModels?: string[]
   warnings: string[]
   alreadyImported: boolean
   importedPluginId?: string
@@ -1270,6 +1281,9 @@ export interface InstalledPlugin {
   hasBootAnimation?: boolean
   themeName?: string
   features?: PluginFeatureId[]
+  requiresUnlock?: boolean
+  unlocked?: boolean
+  unlockModels?: string[]
   warnings?: string[]
 }
 

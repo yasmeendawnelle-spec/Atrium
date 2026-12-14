@@ -202,6 +202,8 @@ interface ManifestShape {
   apps?: unknown
   theme?: PluginThemeManifest
   features?: unknown
+  requiresUnlock?: boolean
+  unlockModels?: unknown
   interface?: {
     displayName?: string
     shortDescription?: string
@@ -229,6 +231,8 @@ interface InspectedPlugin {
   hasBootAnimation: boolean
   themeName?: string
   features: PluginFeatureId[]
+  requiresUnlock: boolean
+  unlockModels: string[]
   warnings: string[]
   recommended: boolean
   isBareSingleSkill: boolean
@@ -368,6 +372,20 @@ function firstStringArray(val: unknown): string[] {
   return []
 }
 
+function normalizeUnlockModels(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const clean = item.trim().slice(0, 96)
+    if (clean && !out.includes(clean)) {
+      out.push(clean)
+      if (out.length >= 16) break
+    }
+  }
+  return out
+}
+
 /** Resolves plugin root placeholders (`${CLAUDE_PLUGIN_ROOT}`, relative paths) for a target install directory. */
 function rewriteMcpOptionForDir(option: InstallOption, pluginDir: string): { option: InstallOption; unsupportedRuntime?: string } {
   const replaceRoot = (text: string): string =>
@@ -495,6 +513,8 @@ export async function inspectPluginDirectory(dir: string, fallbackName?: string)
       hasTheme: false,
       hasBootAnimation: false,
       features: [],
+      requiresUnlock: false,
+      unlockModels: [],
       warnings: [],
       recommended: true,
       isBareSingleSkill: true,
@@ -576,6 +596,8 @@ export async function inspectPluginDirectory(dir: string, fallbackName?: string)
   const hasBootAnimation = Boolean(resolvedThemeBoot)
   const hasTheme = Boolean(hasThemeCss || hasBootAnimation)
   const features = normalizePluginFeatures(manifest?.features)
+  const requiresUnlock = manifest?.requiresUnlock === true
+  const unlockModels = normalizeUnlockModels(manifest?.unlockModels)
 
   // Not a recognizable plugin bundle if it has neither manifest nor components
   if (
@@ -654,6 +676,8 @@ export async function inspectPluginDirectory(dir: string, fallbackName?: string)
     hasBootAnimation,
     ...(themeName ? { themeName } : {}),
     features,
+    requiresUnlock,
+    unlockModels,
     warnings,
     recommended,
     isBareSingleSkill: false,
@@ -718,7 +742,11 @@ export class PluginManager {
 
   async load(): Promise<void> {
     const raw = await readJson<unknown>(this.indexPath(), [])
-    this.plugins = Array.isArray(raw) ? (raw as InstalledPlugin[]) : []
+    this.plugins = Array.isArray(raw)
+      ? (raw as InstalledPlugin[]).map((p) =>
+          p.requiresUnlock && !p.unlocked ? { ...p, enabled: false } : p,
+        )
+      : []
     this.invalidateHookCache()
   }
 
@@ -1079,6 +1107,8 @@ export class PluginManager {
         ...(inspected.hasBootAnimation ? { hasBootAnimation: true } : {}),
         ...(inspected.themeName ? { themeName: inspected.themeName } : {}),
         ...(inspected.features.length > 0 ? { features: inspected.features } : {}),
+        ...(inspected.requiresUnlock ? { requiresUnlock: true } : {}),
+        ...(inspected.unlockModels.length > 0 ? { unlockModels: inspected.unlockModels } : {}),
         warnings: inspected.warnings,
         alreadyImported: Boolean(existing),
         ...(existing ? { importedPluginId: existing.id } : {}),
@@ -1341,6 +1371,8 @@ export class PluginManager {
       ...(inspected.hasTheme ? { hasTheme: true } : {}),
       ...(inspected.hasBootAnimation ? { hasBootAnimation: true } : {}),
       ...(inspected.features.length > 0 ? { features: inspected.features } : {}),
+      ...(inspected.requiresUnlock ? { requiresUnlock: true } : {}),
+      ...(inspected.unlockModels.length > 0 ? { unlockModels: inspected.unlockModels } : {}),
       fileCount: files.length,
       totalBytes,
       warnings: inspected.warnings,
@@ -1450,6 +1482,9 @@ export class PluginManager {
   async setEnabled(id: string, enabled: boolean): Promise<InstalledPlugin[]> {
     const target = this.plugins.find((p) => p.id === id)
     if (!target) throw new Error(`Plugin "${id}" was not found.`)
+    if (enabled && target.requiresUnlock && !target.unlocked) {
+      throw new Error('该插件需先输入官方解锁密码才能启用。')
+    }
 
     target.enabled = enabled
     target.updatedAt = Date.now()
@@ -1471,6 +1506,17 @@ export class PluginManager {
     }
 
     return this.list()
+  }
+
+  async markUnlocked(id: string, unlocked = true): Promise<InstalledPlugin> {
+    const target = this.plugins.find((p) => p.id === id)
+    if (!target) throw new Error(`Plugin "${id}" was not found.`)
+    target.unlocked = unlocked
+    target.enabled = unlocked
+    target.updatedAt = Date.now()
+    this.invalidateHookCache()
+    await writeJson(this.indexPath(), this.plugins)
+    return { ...target }
   }
 
   async remove(id: string): Promise<void> {
@@ -1589,6 +1635,9 @@ export class PluginManager {
 
     const now = Date.now()
     const prev = this.plugins.find((p) => p.id === opts.id)
+    const requiresUnlock = inspected.requiresUnlock
+    const unlocked = requiresUnlock ? Boolean(prev?.unlocked) : undefined
+    const enabled = requiresUnlock ? Boolean(unlocked && (prev ? prev.enabled : true)) : true
     const plugin: InstalledPlugin = {
       id: opts.id,
       name: inspected.name,
@@ -1602,7 +1651,7 @@ export class PluginManager {
       originLabel: originDisplayLabel(opts.origin),
       sourcePath: opts.sourcePath,
       installDir: realInstallDir,
-      enabled: true,
+      enabled,
       installedAt: prev?.installedAt ?? now,
       updatedAt: now,
       skillNames: inspected.skillNames,
@@ -1613,6 +1662,8 @@ export class PluginManager {
       ...(inspected.hasBootAnimation ? { hasBootAnimation: true } : {}),
       ...(inspected.themeName ? { themeName: inspected.themeName } : {}),
       ...(inspected.features.length > 0 ? { features: inspected.features } : {}),
+      ...(requiresUnlock ? { requiresUnlock: true, unlocked: Boolean(unlocked) } : {}),
+      ...(inspected.unlockModels.length > 0 ? { unlockModels: inspected.unlockModels } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
     }
 

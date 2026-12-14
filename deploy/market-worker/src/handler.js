@@ -80,7 +80,7 @@ function slugify(raw) {
   return clean || 'plugin'
 }
 
-const KNOWN_PLUGIN_FEATURES = new Set(['usage-telemetry'])
+const KNOWN_PLUGIN_FEATURES = new Set(['usage-telemetry', 'deepseek-unfiltered'])
 
 function sanitizePluginFeatures(raw) {
   if (!Array.isArray(raw)) return []
@@ -93,16 +93,32 @@ function sanitizePluginFeatures(raw) {
   return out
 }
 
+function sanitizeUnlockModels(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const clean = item.trim().slice(0, 96)
+    if (clean && !out.includes(clean)) {
+      out.push(clean)
+      if (out.length >= 16) break
+    }
+  }
+  return out
+}
+
 export function summarizeBundleFiles(files) {
   const skillSet = new Set()
   const cmdSet = new Set()
   const ruleFiles = []
   const featureSet = new Set()
+  const unlockModelSet = new Set()
   let mcpCount = 0
   let hasHooks = false
   let hasScripts = false
   let hasTheme = false
   let hasBootAnimation = false
+  let requiresUnlock = false
   let totalBytes = 0
 
   for (const file of files) {
@@ -159,6 +175,12 @@ export function summarizeBundleFiles(files) {
         for (const feat of sanitizePluginFeatures(manifest?.features)) {
           featureSet.add(feat)
         }
+        if (manifest?.requiresUnlock === true) {
+          requiresUnlock = true
+        }
+        for (const modelId of sanitizeUnlockModels(manifest?.unlockModels)) {
+          unlockModelSet.add(modelId)
+        }
         if (manifest?.mcpServers && typeof manifest.mcpServers === 'object') {
           mcpCount += Object.keys(manifest.mcpServers).length
         }
@@ -178,6 +200,8 @@ export function summarizeBundleFiles(files) {
     hasTheme,
     hasBootAnimation,
     features: Array.from(featureSet),
+    requiresUnlock,
+    unlockModels: Array.from(unlockModelSet),
     fileCount: files.length,
     totalBytes,
   }
@@ -580,6 +604,8 @@ async function loadRepoOfficialPlugins(store, opts = {}, ghContributors = null) 
           ...(summary.hasTheme ? { hasTheme: true } : {}),
           ...(summary.hasBootAnimation ? { hasBootAnimation: true } : {}),
           ...(summary.features.length > 0 ? { features: summary.features } : {}),
+          ...(summary.requiresUnlock ? { requiresUnlock: true } : {}),
+          ...(summary.unlockModels.length > 0 ? { unlockModels: summary.unlockModels } : {}),
           fileCount: summary.fileCount,
           totalBytes: summary.totalBytes,
           installCount: 0,
@@ -805,6 +831,8 @@ export async function handleMarketRequest(request, store, opts = {}) {
       hasTheme: Boolean(body.hasTheme),
       hasBootAnimation: Boolean(body.hasBootAnimation),
       features: sanitizePluginFeatures(body.features),
+      requiresUnlock: Boolean(body.requiresUnlock),
+      unlockModels: sanitizeUnlockModels(body.unlockModels),
       fileCount: 0,
       totalBytes: 0,
     }
@@ -891,6 +919,8 @@ export async function handleMarketRequest(request, store, opts = {}) {
       ...(summary.hasTheme ? { hasTheme: true } : {}),
       ...(summary.hasBootAnimation ? { hasBootAnimation: true } : {}),
       ...(summary.features.length > 0 ? { features: summary.features } : {}),
+      ...(summary.requiresUnlock ? { requiresUnlock: true } : {}),
+      ...(summary.unlockModels?.length > 0 ? { unlockModels: summary.unlockModels } : {}),
       fileCount: summary.fileCount,
       totalBytes: summary.totalBytes,
       installCount: 0,

@@ -157,6 +157,7 @@ export class CliRuntime {
         void this.settings.update({ disabledSkills })
       },
     })
+    this.account.setFeatureChecker((feature) => this.plugins.hasFeature(feature))
     this.skills = new SkillsManager({
       appDir: this.homeDir,
       getDisabled: () => this.settings.get().disabledSkills ?? [],
@@ -315,6 +316,9 @@ export class CliRuntime {
         lazyStdio: cfg.mcpLazyLoad !== false,
       }),
     ])
+    if (this.account.isConnected()) {
+      await this.account.syncUnlockedPluginModels(this.plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
+    }
     this.initialized = true
   }
 

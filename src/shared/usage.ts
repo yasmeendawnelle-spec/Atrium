@@ -78,6 +78,9 @@ function lookupModelRate(model?: string): ModelRateCard | null {
   }
   // DeepSeek family
   if (m.includes('deepseek')) {
+    if (m.includes('abliterated')) {
+      return { in: 3.2, out: 12.8, cacheRead: 0.064, cacheWrite: 3.2 }
+    }
     if (m.includes('r1') || m.includes('reasoner')) {
       return { in: 0.55, out: 2.19, cacheRead: 0.14, cacheWrite: 0.55 }
     }

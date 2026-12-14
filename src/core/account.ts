@@ -12,12 +12,16 @@ import {
   getNextMondayUtcIso,
   isModelEligibleForCategorySubscription,
   isStagingOrigin,
+  isUnfilteredDeepseekModel,
   isValidAvatarValue,
   RELAYPULSE_DEFAULT_ORIGIN,
   RELAYPULSE_PROD_ORIGIN,
+  UNFILTERED_DEEPSEEK_GROUP_ID,
+  UNFILTERED_DEEPSEEK_MODELS,
 } from '../shared/relaypulse.ts'
 import type {
   CategorySubscriptionInfo,
+  PluginFeatureId,
   RechargeCreateOrderRequest,
   RechargeOrderInfo,
   RechargeOrderStatusResult,
@@ -58,6 +62,7 @@ interface PersistedAccount {
   todayUsedCny?: number
   todayCalls?: number
   keyGroup?: string
+  unlockedGroups?: string[]
   subscription?: RelayPulseSubscriptionInfo | null
   subscriptions?: Partial<Record<SubscriptionCategory, CategorySubscriptionInfo>>
   sessionExpiresAt?: number
@@ -82,6 +87,7 @@ interface PortalUserPayload {
   today_calls?: number
   group?: string
   key_group?: string
+  unlocked_groups?: string[]
   subscription?: {
     tier?: string
     name?: string
@@ -93,6 +99,17 @@ interface PortalUserPayload {
     expires_at_formatted?: string | null
   } | null
   subscriptions?: Partial<Record<SubscriptionCategory, Partial<CategorySubscriptionInfo>>>
+}
+
+function normalizeUnlockedGroups(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const clean = item.trim().toLowerCase()
+    if (clean && !out.includes(clean)) out.push(clean)
+  }
+  return out
 }
 
 function sanitizeUpstreamMessage(text: string): string {
@@ -235,6 +252,7 @@ export class RelayPulseAccountManager {
   private openExternal: (url: string) => Promise<void>
   private focusApp?: () => Promise<void>
   private onChange: (state: RelayPulseAccountState) => void
+  private isFeatureEnabled?: (feature: PluginFeatureId) => boolean
   private state: PersistedAccount = { origin: RELAYPULSE_DEFAULT_ORIGIN, connected: false }
 
   constructor(opts: {
@@ -243,12 +261,22 @@ export class RelayPulseAccountManager {
     openExternal: (url: string) => Promise<void>
     focusApp?: () => Promise<void>
     onChange: (state: RelayPulseAccountState) => void
+    isFeatureEnabled?: (feature: PluginFeatureId) => boolean
   }) {
     this.dir = opts.dir
     this.settings = opts.settings
     this.openExternal = opts.openExternal
     this.focusApp = opts.focusApp
     this.onChange = opts.onChange
+    this.isFeatureEnabled = opts.isFeatureEnabled
+  }
+
+  setFeatureChecker(fn: (feature: PluginFeatureId) => boolean): void {
+    this.isFeatureEnabled = fn
+  }
+
+  private isUnfilteredDeepseekActive(): boolean {
+    return Boolean(this.isFeatureEnabled?.('deepseek-unfiltered'))
   }
 
   private filePath(): string {
@@ -285,6 +313,7 @@ export class RelayPulseAccountManager {
       todayUsedCny: saved.todayUsedCny,
       todayCalls: saved.todayCalls,
       keyGroup: saved.keyGroup,
+      unlockedGroups: normalizeUnlockedGroups(saved.unlockedGroups),
       subscription: saved.subscription ?? null,
       subscriptions: normalizeCategorySubscriptionsMap(saved.subscriptions),
       sessionExpiresAt: saved.sessionExpiresAt,
@@ -669,6 +698,10 @@ export class RelayPulseAccountManager {
       todayUsedCny: user.today_used_cny ?? this.state.todayUsedCny,
       todayCalls: user.today_calls ?? this.state.todayCalls,
       keyGroup: user.key_group || user.group || this.state.keyGroup || CATEGORY_DEFAULT_KEY_GROUPS.gpt,
+      unlockedGroups:
+        user.unlocked_groups !== undefined
+          ? normalizeUnlockedGroups(user.unlocked_groups)
+          : (this.state.unlockedGroups ?? []),
       subscription: mapSubscription(user.subscription),
       subscriptions: mergedSubs,
       sessionExpiresAt: sessionExpiresAt ?? this.state.sessionExpiresAt,
@@ -768,9 +801,13 @@ export class RelayPulseAccountManager {
       (this.state.providerId && this.settings.getProvider(this.state.providerId)) ||
       this.settings.listProviders().find((p) => p.managedBy === 'relaypulse')
 
-    const models = sweepAllCategories
+    const rawModels = sweepAllCategories
       ? await this.fetchAllDefaultCategoryModels(apiKey, existing?.model)
       : await this.fetchModelsWithKey(apiKey)
+    const unfilteredActive = this.isUnfilteredDeepseekActive()
+    const models = unfilteredActive
+      ? Array.from(new Set([...rawModels, ...UNFILTERED_DEEPSEEK_MODELS]))
+      : rawModels.filter((m) => !isUnfilteredDeepseekModel(m))
     this.state.availableModels = models
 
     const fetchedSet = new Set(models)
@@ -805,20 +842,31 @@ export class RelayPulseAccountManager {
       }
     }
 
+    if (unfilteredActive) {
+      for (const m of UNFILTERED_DEEPSEEK_MODELS) {
+        if (!nextModels.includes(m)) nextModels = [...nextModels, m]
+      }
+    } else {
+      nextModels = nextModels.filter((m) => !isUnfilteredDeepseekModel(m))
+    }
+
     // Preserve the user's selected model during non-destructive refreshes (unless an explicit
     // key-group switch replaced models, or the old model belonged to the fetched category and was
     // retired/cleaned up as stale).
     const existingModel = existing?.model?.trim() || ''
+    const existingBlockedUnfiltered = !unfilteredActive && isUnfilteredDeepseekModel(existingModel)
     const existingCat = existingModel ? classifyModelSubscriptionCategory(existingModel) : null
     const canKeepExistingModel =
       Boolean(existingModel) &&
+      !existingBlockedUnfiltered &&
       !replaceModels &&
       (nextModels.length === 0 ||
         nextModels.includes(existingModel) ||
         !existingCat ||
         !fetchedCategories.has(existingCat))
     const defaultModel =
-      (canKeepExistingModel || (existingModel && (nextModels.length === 0 || nextModels.includes(existingModel)))
+      (!existingBlockedUnfiltered &&
+      (canKeepExistingModel || (existingModel && (nextModels.length === 0 || nextModels.includes(existingModel))))
         ? existingModel
         : '') ||
       nextModels.find((m) => m.includes('gpt-6') || m.includes('gpt-5') || m.includes('claude')) ||
@@ -867,6 +915,7 @@ export class RelayPulseAccountManager {
         special_balance_usd?: number
         group?: string
         has_password?: boolean
+        unlocked_groups?: string[]
         subscription?: PortalUserPayload['subscription']
       }>(`/api/user/usage?key=${encodeURIComponent(apiKey)}`)
       if (status === 200) {
@@ -876,6 +925,10 @@ export class RelayPulseAccountManager {
           specialBalanceUsd: data.special_balance_usd ?? this.state.specialBalanceUsd,
           keyGroup: data.group || this.state.keyGroup,
           hasPassword: data.has_password !== undefined ? Boolean(data.has_password) : this.state.hasPassword,
+          unlockedGroups:
+            data.unlocked_groups !== undefined
+              ? normalizeUnlockedGroups(data.unlocked_groups)
+              : (this.state.unlockedGroups ?? []),
           subscription: data.subscription !== undefined ? mapSubscription(data.subscription) : this.state.subscription,
           subscriptions: normalizeCategorySubscriptionsMap(this.state.subscriptions),
           lastSyncedAt: Date.now(),
@@ -1147,8 +1200,125 @@ export class RelayPulseAccountManager {
     return this.getState()
   }
 
+  async unlockPlugin(
+    pluginId: string,
+    password: string,
+  ): Promise<{
+    ok: boolean
+    group: string
+    unlockedGroups: string[]
+    models: string[]
+    state: RelayPulseAccountState
+  }> {
+    if (!this.isConnected()) {
+      throw new Error('请先登录 Atrium 账号后再解锁该官方插件。')
+    }
+    const cleanPwd = String(password || '').trim()
+    if (!cleanPwd) {
+      throw new Error('请输入官方解锁密码。')
+    }
+    const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
+    const apiKey = await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))
+    const primaryAuth = token || apiKey
+    if (!primaryAuth) {
+      throw new Error('请先登录 Atrium 账号后再解锁该官方插件。')
+    }
+
+    type UnlockResp = {
+      ok?: boolean
+      success?: boolean
+      group?: string
+      unlocked_groups?: string[]
+      models?: string[]
+    }
+    let res = await this.requestJson<UnlockResp>('/api/plugins/unlock', {
+      method: 'POST',
+      body: { pluginId, plugin_id: pluginId, password: cleanPwd },
+      token: primaryAuth,
+    })
+    if (res.status === 401 && token && apiKey && primaryAuth === token) {
+      this.state.sessionValid = false
+      res = await this.requestJson<UnlockResp>('/api/plugins/unlock', {
+        method: 'POST',
+        body: { pluginId, plugin_id: pluginId, password: cleanPwd },
+        token: apiKey,
+      })
+    }
+
+    if (res.status >= 400 || res.data.success === false || res.data.ok === false) {
+      throw new Error(sanitizeUpstreamMessage(res.data.error || res.data.message || `解锁失败 (${res.status})`))
+    }
+
+    const group = String(res.data.group || UNFILTERED_DEEPSEEK_GROUP_ID).trim().toLowerCase()
+    const nextGroups = normalizeUnlockedGroups([
+      ...(this.state.unlockedGroups ?? []),
+      ...(Array.isArray(res.data.unlocked_groups) ? res.data.unlocked_groups : []),
+      group,
+    ])
+    const resolvedModels = Array.isArray(res.data.models) && res.data.models.length > 0
+      ? res.data.models.map((m) => String(m || '').trim()).filter(Boolean)
+      : [...UNFILTERED_DEEPSEEK_MODELS]
+
+    this.state.unlockedGroups = nextGroups
+    await this.syncUnlockedPluginModels(true, resolvedModels)
+    await this.persist()
+    return {
+      ok: true,
+      group,
+      unlockedGroups: nextGroups,
+      models: resolvedModels,
+      state: this.getState(),
+    }
+  }
+
+  async syncUnlockedPluginModels(
+    enabledUnfiltered: boolean,
+    extraModels?: readonly string[],
+  ): Promise<boolean> {
+    const existing =
+      (this.state.providerId && this.settings.getProvider(this.state.providerId)) ||
+      this.settings.listProviders().find((p) => p.managedBy === 'relaypulse')
+    if (!existing) return false
+
+    const targetModels =
+      extraModels && extraModels.length > 0 ? [...extraModels] : [...UNFILTERED_DEEPSEEK_MODELS]
+    const currentModels = existing.models && existing.models.length > 0 ? [...existing.models] : [existing.model]
+
+    let nextModels: string[]
+    let nextActiveModel: string | undefined = existing.model
+    if (enabledUnfiltered) {
+      nextModels = [...currentModels]
+      for (const m of targetModels) {
+        if (!nextModels.includes(m)) nextModels.push(m)
+      }
+    } else {
+      nextModels = currentModels.filter((m) => !isUnfilteredDeepseekModel(m))
+      if (isUnfilteredDeepseekModel(existing.model)) {
+        nextActiveModel =
+          nextModels.find((m) => m.includes('gpt-6') || m.includes('gpt-5') || m.includes('claude')) ||
+          nextModels[0] ||
+          'gpt-5.4'
+        if (!nextModels.includes(nextActiveModel)) {
+          nextModels = [nextActiveModel, ...nextModels]
+        }
+      }
+    }
+
+    const sameList =
+      nextModels.length === currentModels.length && nextModels.every((m, idx) => m === currentModels[idx])
+    if (sameList && nextActiveModel === existing.model) return false
+
+    await this.settings.setProviderModels(existing.id, nextModels, nextActiveModel)
+    this.state.availableModels = nextModels
+    await this.persist()
+    return true
+  }
+
   async ensureKeyGroupForModel(modelId: string): Promise<boolean> {
     if (!this.isConnected()) return false
+    // Unfiltered DeepSeek uses the per-request plugin unlock header + server-side account unlock
+    // check so switching to/from abliterated models never disturbs the user's main key group.
+    if (isUnfilteredDeepseekModel(modelId)) return false
     const targetGroup = getDefaultKeyGroupForModel(modelId)
     if (!targetGroup || this.state.keyGroup === targetGroup) return false
     const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))

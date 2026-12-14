@@ -44,6 +44,22 @@ export interface RelayPulseGroupOption {
   label: string
 }
 
+export const UNFILTERED_DEEPSEEK_GROUP_ID = 'deepseek-unfiltered'
+export const UNFILTERED_DEEPSEEK_MODELS = [
+  'deepseek-v4.1-flash-abliterated',
+  'deepseek-v4.1-flash-abliterated-fast',
+] as const
+
+export function isUnfilteredDeepseekModel(modelId?: string | null): boolean {
+  const m = (modelId || '').trim().toLowerCase()
+  if (!m) return false
+  return (
+    m === 'deepseek-v4.1-flash-abliterated' ||
+    m === 'deepseek-v4.1-flash-abliterated-fast' ||
+    m.includes('abliterated')
+  )
+}
+
 export const RELAYPULSE_KEY_GROUPS: readonly RelayPulseGroupOption[] = [
   { id: 'gpt', label: 'GPT 官Key 0.35x (gpt)' },
   { id: 'gpt-040', label: 'GPT 官Key 0.40x (gpt-040)' },
@@ -63,6 +79,7 @@ export const RELAYPULSE_KEY_GROUPS: readonly RelayPulseGroupOption[] = [
   { id: 'grok-special', label: 'Grok 特惠 0.20x (grok-special)' },
   { id: 'deepseek', label: 'DeepSeek 0.20x (deepseek)' },
   { id: 'deepseek-max', label: 'DeepSeek 满血满速 0.30x (deepseek-max)' },
+  { id: 'deepseek-unfiltered', label: '无审查 DeepSeek 专线 1.60x (deepseek-unfiltered)' },
   { id: 'deepseek-bailian-1017', label: '百炼 DeepSeek 1017 (deepseek-bailian-1017)' },
   { id: 'zhipu', label: '智谱 GLM 0.15x (zhipu)' },
   { id: 'kimi', label: 'Kimi 0.20x (kimi)' },
@@ -106,6 +123,7 @@ export function getDefaultKeyGroupForCategory(category: SubscriptionCategory): s
 }
 
 export function getDefaultKeyGroupForModel(modelId: string): string | null {
+  if (isUnfilteredDeepseekModel(modelId)) return UNFILTERED_DEEPSEEK_GROUP_ID
   const category = classifyModelSubscriptionCategory(modelId)
   return category ? CATEGORY_DEFAULT_KEY_GROUPS[category] : null
 }
@@ -385,8 +403,8 @@ export function isModelEligibleForCategorySubscription(
 ): boolean {
   const m = modelId.trim().toLowerCase()
   const g = (keyGroup || '').trim().toLowerCase()
-  if (g.endsWith('-external') || g === 'gemini-official') return false
-  if (m.includes('gemini4argon') || m.endsWith('-external')) return false
+  if (g.endsWith('-external') || g === 'gemini-official' || g === UNFILTERED_DEEPSEEK_GROUP_ID) return false
+  if (m.includes('gemini4argon') || m.endsWith('-external') || isUnfilteredDeepseekModel(m)) return false
   return classifyModelSubscriptionCategory(modelId, keyGroup) !== null
 }
 
@@ -441,7 +459,9 @@ export function estimateModelUsageCostUsd(
       inRate = 0.9; outRate = 5.4; cacheRate = 0.09; writeRate = 0.9
     }
   } else if (cat === 'deepseek') {
-    if (m.includes('v4-pro') || m.includes('reasoner') || m.includes('-r1')) {
+    if (m.includes('abliterated')) {
+      inRate = 3.2; outRate = 12.8; cacheRate = 0.064; writeRate = 3.2
+    } else if (m.includes('v4-pro') || m.includes('reasoner') || m.includes('-r1')) {
       inRate = 4.5; outRate = 12.0; cacheRate = 0.12; writeRate = 4.5
     } else if (m.includes('v4.1')) {
       inRate = 1.5; outRate = 4.2; cacheRate = 0.02; writeRate = 0.02

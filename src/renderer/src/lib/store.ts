@@ -1401,18 +1401,22 @@ export function replayPluginBoot(): void {
 
 export async function refreshPlugins(workspace?: string): Promise<InstalledPlugin[]> {
   const ws = workspace ?? getState().settings?.workspace
-  const [plugins, skills, servers, statuses, activePluginTheme] = await Promise.all([
+  const [plugins, skills, servers, statuses, activePluginTheme, providers, account] = await Promise.all([
     call('plugins.list').catch(() => [] as InstalledPlugin[]),
     call('skills.list', ws).catch(() => [] as SkillInfo[]),
     call('mcp.list').catch(() => [] as McpServerConfig[]),
     call('mcp.status').catch(() => [] as McpServerStatus[]),
     call('plugins.activeTheme').catch(() => null),
+    call('providers.list').catch(() => null),
+    call('account.state').catch(() => null),
   ])
   setState({
     plugins,
     skills,
     servers,
     activePluginTheme,
+    ...(providers ? { providers } : {}),
+    ...(account ? { account } : {}),
     statuses: Object.fromEntries(statuses.map((st) => [st.id, st])),
   })
   return plugins

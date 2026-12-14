@@ -233,6 +233,7 @@ async function main(): Promise<void> {
       void settings.update({ disabledSkills })
     },
   })
+  account.setFeatureChecker((feature) => plugins.hasFeature(feature))
   const marketHub = new MarketHub({
     getAuthToken: () => account.getSessionToken(),
     getAccountState: () => account.getState(),
@@ -685,7 +686,11 @@ async function main(): Promise<void> {
     'market.reviewQueue': () => marketHub.reviewQueue(),
     'market.reviewDecision': (id, req) => marketHub.reviewDecision(id, req),
     'market.deleteSubmission': (id) => marketHub.deleteSubmission(id),
-    'market.installPlugin': (id) => marketHub.installPlugin(id),
+    'market.installPlugin': async (id) => {
+      const res = await marketHub.installPlugin(id)
+      await account.syncUnlockedPluginModels(plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
+      return res
+    },
     'system.runtimes': () => detectRuntimes(),
     'chats.list': () => chats.list(),
     'chats.get': (id) => chats.get(id),
@@ -1104,8 +1109,27 @@ async function main(): Promise<void> {
     'plugins.importLocal': (sourcePaths) => plugins.importLocal(sourcePaths),
     'plugins.importFolder': (folderPath) => plugins.importFolder(folderPath),
     'plugins.importGithub': (repoUrl) => plugins.importGithub(repoUrl),
-    'plugins.setEnabled': (id, enabled) => plugins.setEnabled(id, enabled),
-    'plugins.remove': (id) => plugins.remove(id),
+    'plugins.setEnabled': async (id, enabled) => {
+      const list = await plugins.setEnabled(id, enabled)
+      await account.syncUnlockedPluginModels(plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
+      return list
+    },
+    'plugins.unlock': async (id, password) => {
+      const existing = plugins.list().find((p) => p.id === id)
+      if (!existing) throw new Error(`Plugin "${id}" was not found.`)
+      const res = await account.unlockPlugin(id, password)
+      const updated = await plugins.markUnlocked(id, true)
+      await account.syncUnlockedPluginModels(plugins.hasFeature('deepseek-unfiltered'), res.models).catch(() => undefined)
+      return {
+        plugin: updated,
+        unlockedGroups: res.unlockedGroups,
+        models: res.models,
+      }
+    },
+    'plugins.remove': async (id) => {
+      await plugins.remove(id)
+      await account.syncUnlockedPluginModels(plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
+    },
     'plugins.activeTheme': () => plugins.getActiveTheme(),
     'sandbox.info': () => detectSandboxCapabilities(),
     'memory.list': (workspace) => memory.list(workspace),
@@ -1202,6 +1226,9 @@ async function main(): Promise<void> {
   }
   // Load saved plugins, MCP servers, memory, and scheduled automations before windows attach.
   await plugins.load()
+  if (account.isConnected()) {
+    await account.syncUnlockedPluginModels(plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
+  }
   await mcp.load({ lazyStdio: settings.get().mcpLazyLoad !== false })
   await memory.load()
   await artifactApps.load()

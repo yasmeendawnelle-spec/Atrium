@@ -303,6 +303,10 @@ export interface CoreMethods {
   'plugins.importFolder': (folderPath: string) => PluginImportResult
   'plugins.importGithub': (repoUrl: string) => PluginImportResult
   'plugins.setEnabled': (id: string, enabled: boolean) => InstalledPlugin[]
+  'plugins.unlock': (
+    id: string,
+    password: string,
+  ) => { plugin: InstalledPlugin; unlockedGroups: string[]; models: string[] }
   'plugins.remove': (id: string) => void
   'plugins.activeTheme': () => ActivePluginThemePayload | null
   'sandbox.info': () => SandboxCapabilities
