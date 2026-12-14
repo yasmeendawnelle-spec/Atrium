@@ -2,10 +2,10 @@
   "id": "deepseek-unfiltered",
   "name": "deepseek-unfiltered",
   "displayName": "Unfiltered DeepSeek · 无审查 DeepSeek",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "category": "Models",
   "tags": ["deepseek", "unfiltered", "abliterated", "atrium-cloud", "official"],
-  "description": "解锁 Atrium Cloud 中受密码保护的「无审查 DeepSeek」专属锁定分组（deepseek-v4.1-flash-abliterated 与极速版 deepseek-v4.1-flash-abliterated-fast，1.60x 倍率），直接消耗 Atrium Cloud 余额。启用需输入官方解锁密码（服务端校验）。",
+  "description": "解锁 Atrium Cloud 中受密码保护的「无审查 DeepSeek」专属锁定分组（deepseek-v4.1-flash-abliterated 与极速版 deepseek-v4.1-flash-abliterated-fast），直接消耗 Atrium Cloud 余额，额度消耗可能会高于审查版 DeepSeek。启用需输入官方解锁密码（服务端校验）。",
   "author": {
     "name": "Lucas Qiu"
   },

@@ -79,7 +79,7 @@ export const RELAYPULSE_KEY_GROUPS: readonly RelayPulseGroupOption[] = [
   { id: 'grok-special', label: 'Grok 特惠 0.20x (grok-special)' },
   { id: 'deepseek', label: 'DeepSeek 0.20x (deepseek)' },
   { id: 'deepseek-max', label: 'DeepSeek 满血满速 0.30x (deepseek-max)' },
-  { id: 'deepseek-unfiltered', label: '无审查 DeepSeek 专线 1.60x (deepseek-unfiltered)' },
+  { id: 'deepseek-unfiltered', label: '无审查 DeepSeek 专线 (deepseek-unfiltered)' },
   { id: 'deepseek-bailian-1017', label: '百炼 DeepSeek 1017 (deepseek-bailian-1017)' },
   { id: 'zhipu', label: '智谱 GLM 0.15x (zhipu)' },
   { id: 'kimi', label: 'Kimi 0.20x (kimi)' },
