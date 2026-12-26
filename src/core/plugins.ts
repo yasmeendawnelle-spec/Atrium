@@ -6,7 +6,11 @@ import { access, cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } f
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import {
+  checkPluginAppVersion,
+  extractPluginAppVersionBounds,
+  filterPluginFeaturesForTrust,
   hasEnabledPluginFeature,
+  normalizeAppVersion,
   normalizePluginFeatures,
   type ActivePluginThemePayload,
   type InstalledPlugin,
@@ -14,6 +18,7 @@ import {
   type MarketBundleFile,
   type MarketLocalPackPreview,
   type McpServerConfig,
+  type PluginAppVersionBounds,
   type PluginBootConfig,
   type PluginBootPalette,
   type PluginCandidate,
@@ -25,12 +30,25 @@ import {
   type PluginThemeManifest,
 } from '../shared/types.ts'
 import { configsFromMarkdown, parseConfigText } from './mcp/parse.ts'
-import { normalizeHooksConfig, type PluginHookSource } from './hooks.ts'
+import { ALL_HOOK_EVENTS, normalizeHooksConfig, type PluginHookSource } from './hooks.ts'
+import { tr } from './locale.ts'
 import { describeNetworkError, netFetch } from './net.ts'
 import { newId, readJson, writeJson } from './store.ts'
 import { parseSkillMarkdown, type PluginSkillSource } from './tools/skills.ts'
 import type { PluginAgentSource } from './tools/customAgents.ts'
 import { resolveInsideReal } from './tools/workspace.ts'
+
+/** Password-gated official plugins published from this repository's plugins/ folder. */
+const OFFICIAL_UNLOCK_PLUGIN_IDS = new Set(['deepseek-unfiltered'])
+
+function isLegacyOfficialMarketInstall(p: InstalledPlugin): boolean {
+  return (
+    p.official === undefined &&
+    p.origin === 'atrium' &&
+    p.sourcePath === `atrium-market:${p.id}` &&
+    OFFICIAL_UNLOCK_PLUGIN_IDS.has(p.id)
+  )
+}
 
 const MAX_PLUGIN_FILE_BYTES = 20 * 1024 * 1024
 const MAX_RULE_FILE_BYTES = 16 * 1024
@@ -191,6 +209,11 @@ interface ManifestShape {
   id?: string
   displayName?: string
   version?: string
+  minAppVersion?: string
+  maxAppVersion?: string
+  minAtriumVersion?: string
+  maxAtriumVersion?: string
+  engines?: { atrium?: string }
   description?: string
   author?: string | { name?: string; email?: string; url?: string }
   homepage?: string
@@ -217,6 +240,8 @@ interface InspectedPlugin {
   name: string
   displayName?: string
   version?: string
+  minAppVersion?: string
+  maxAppVersion?: string
   description: string
   author?: string
   homepage?: string
@@ -249,6 +274,8 @@ export interface PluginMcpAdapter {
 export interface PluginDeps {
   dir: string
   homeDir?: string
+  /** Current running Atrium version (e.g. "1.3.2"), used to enforce plugin minAppVersion/maxAppVersion gates. */
+  appVersion?: string
   mcp: PluginMcpAdapter
   getDisabledSkills?: () => string[]
   setDisabledSkills?: (names: string[]) => void
@@ -598,6 +625,7 @@ export async function inspectPluginDirectory(dir: string, fallbackName?: string)
   const features = normalizePluginFeatures(manifest?.features)
   const requiresUnlock = manifest?.requiresUnlock === true
   const unlockModels = normalizeUnlockModels(manifest?.unlockModels)
+  const { minAppVersion, maxAppVersion } = extractPluginAppVersionBounds(manifest as Record<string, unknown> | null)
 
   // Not a recognizable plugin bundle if it has neither manifest nor components
   if (
@@ -662,6 +690,8 @@ export async function inspectPluginDirectory(dir: string, fallbackName?: string)
     name: rawName,
     displayName,
     version: manifest?.version?.trim() || undefined,
+    ...(minAppVersion ? { minAppVersion } : {}),
+    ...(maxAppVersion ? { maxAppVersion } : {}),
     description,
     author,
     homepage,
@@ -740,6 +770,60 @@ export class PluginManager {
     return this.deps.homeDir ?? process.env.ATRIUM_PLUGIN_HOME ?? homedir()
   }
 
+  currentAppVersion(): string | undefined {
+    return normalizeAppVersion(this.deps.appVersion)
+  }
+
+  private formatAppVersionError(bounds: PluginAppVersionBounds, pluginLabel: string): string | null {
+    const check = checkPluginAppVersion(bounds, this.deps.appVersion)
+    if (check.compatible) return null
+    if (check.reason === 'too_old' && check.minAppVersion) {
+      return tr(
+        `插件「${pluginLabel}」需要 Atrium v${check.minAppVersion} 及以上版本（当前为 v${check.currentVersion}），请先更新 Atrium 后再安装或启用。`,
+        `Plugin "${pluginLabel}" requires Atrium v${check.minAppVersion} or higher (current: v${check.currentVersion}). Please update Atrium first.`,
+      )
+    }
+    if (check.reason === 'too_new' && check.maxAppVersion) {
+      return tr(
+        `插件「${pluginLabel}」最高仅兼容 Atrium v${check.maxAppVersion}（当前为 v${check.currentVersion}）。`,
+        `Plugin "${pluginLabel}" supports up to Atrium v${check.maxAppVersion} (current: v${check.currentVersion}).`,
+      )
+    }
+    return tr(
+      `插件「${pluginLabel}」与当前 Atrium 版本不兼容。`,
+      `Plugin "${pluginLabel}" is not compatible with the current Atrium version.`,
+    )
+  }
+
+  assertAppVersionCompatible(bounds: PluginAppVersionBounds, pluginLabel: string): void {
+    const msg = this.formatAppVersionError(bounds, pluginLabel)
+    if (msg) throw new Error(msg)
+  }
+
+  private isAppVersionIncompatible(bounds: PluginAppVersionBounds): boolean {
+    return !checkPluginAppVersion(bounds, this.deps.appVersion).compatible
+  }
+
+  private isRuntimeUsable(plugin: InstalledPlugin): boolean {
+    if (!plugin.enabled) return false
+    if (plugin.requiresUnlock && !plugin.unlocked) return false
+    if (this.isAppVersionIncompatible(plugin)) return false
+    return true
+  }
+
+  private decoratePlugin(plugin: InstalledPlugin): InstalledPlugin {
+    const incompatible = this.isAppVersionIncompatible(plugin)
+    if (!incompatible) {
+      const { appVersionIncompatible: _ignored, ...rest } = plugin
+      return rest
+    }
+    return {
+      ...plugin,
+      enabled: false,
+      appVersionIncompatible: true,
+    }
+  }
+
   async load(): Promise<void> {
     const raw = await readJson<unknown>(this.indexPath(), [])
     const entries = Array.isArray(raw) ? (raw as InstalledPlugin[]) : []
@@ -748,28 +832,42 @@ export class PluginManager {
 
     for (const entry of entries) {
       let next: InstalledPlugin = { ...entry }
+      // Records written before the `official` flag existed: an Atrium Marketplace install of a known
+      // official password-gated plugin keeps working after the upgrade.
+      if (isLegacyOfficialMarketInstall(next)) {
+        next.official = true
+        changed = true
+      }
+      const official = next.official === true
       // Re-hydrate manifest capabilities (features, requiresUnlock, unlockModels, theme)
       // from disk so plugins installed on older Atrium versions migrate smoothly on upgrade.
       const inspected = next.installDir ? await inspectPluginDirectory(next.installDir).catch(() => null) : null
       if (inspected) {
-        const nextFeatures = inspected.features.length > 0 ? inspected.features : undefined
+        const trustedFeatures = filterPluginFeaturesForTrust(inspected.features, official)
+        const nextFeatures = trustedFeatures.length > 0 ? trustedFeatures : undefined
         const prevFeatures = next.features?.length ? next.features : undefined
         if (JSON.stringify(prevFeatures ?? []) !== JSON.stringify(nextFeatures ?? [])) {
           if (nextFeatures) next.features = nextFeatures
           else delete next.features
           changed = true
         }
-        const nextUnlockModels = inspected.unlockModels.length > 0 ? inspected.unlockModels : undefined
+        const trustedUnlockModels = official ? inspected.unlockModels : []
+        const nextUnlockModels = trustedUnlockModels.length > 0 ? trustedUnlockModels : undefined
         const prevUnlockModels = next.unlockModels?.length ? next.unlockModels : undefined
         if (JSON.stringify(prevUnlockModels ?? []) !== JSON.stringify(nextUnlockModels ?? [])) {
           if (nextUnlockModels) next.unlockModels = nextUnlockModels
           else delete next.unlockModels
           changed = true
         }
-        if (inspected.requiresUnlock && !next.requiresUnlock) {
+        if (official && inspected.requiresUnlock && !next.requiresUnlock) {
           next.requiresUnlock = true
           next.unlocked = Boolean(next.unlocked)
           if (!next.unlocked) next.enabled = false
+          changed = true
+        }
+        if (!official && (next.requiresUnlock || next.unlocked !== undefined)) {
+          delete next.requiresUnlock
+          delete next.unlocked
           changed = true
         }
         if (inspected.hasTheme && !next.hasTheme) {
@@ -779,6 +877,16 @@ export class PluginManager {
         }
         if (inspected.hasBootAnimation && !next.hasBootAnimation) {
           next.hasBootAnimation = true
+          changed = true
+        }
+        if (inspected.minAppVersion !== next.minAppVersion) {
+          if (inspected.minAppVersion) next.minAppVersion = inspected.minAppVersion
+          else delete next.minAppVersion
+          changed = true
+        }
+        if (inspected.maxAppVersion !== next.maxAppVersion) {
+          if (inspected.maxAppVersion) next.maxAppVersion = inspected.maxAppVersion
+          else delete next.maxAppVersion
           changed = true
         }
       }
@@ -797,23 +905,24 @@ export class PluginManager {
   }
 
   list(): InstalledPlugin[] {
-    return this.plugins.map((p) => ({ ...p }))
+    return this.plugins.map((p) => this.decoratePlugin(p))
   }
 
   hasFeature(feature: PluginFeatureId): boolean {
-    return hasEnabledPluginFeature(this.plugins, feature)
+    return hasEnabledPluginFeature(this.list(), feature)
   }
 
   async get(id: string): Promise<PluginDetail | null> {
     const found = this.plugins.find((p) => p.id === id)
     if (!found) return null
+    const decorated = this.decoratePlugin(found)
     const files = await listPluginFiles(found.installDir)
     const readme =
       (await readTextIfExists(join(found.installDir, 'README.md'))) ??
       (await readTextIfExists(join(found.installDir, 'readme.md'))) ??
       undefined
     return {
-      ...found,
+      ...decorated,
       files,
       ...(readme ? { readme: readme.slice(0, 24_000) } : {}),
     }
@@ -823,7 +932,7 @@ export class PluginManager {
   async activeSkillSources(): Promise<PluginSkillSource[]> {
     const out: PluginSkillSource[] = []
     for (const plugin of this.plugins) {
-      if (!plugin.enabled) continue
+      if (!this.isRuntimeUsable(plugin)) continue
       const realDir = await realpath(plugin.installDir).catch(() => null)
       if (!realDir) continue
 
@@ -867,7 +976,7 @@ export class PluginManager {
   async activeAgentSources(): Promise<PluginAgentSource[]> {
     const out: PluginAgentSource[] = []
     for (const plugin of this.plugins) {
-      if (!plugin.enabled) continue
+      if (!this.isRuntimeUsable(plugin)) continue
       const realDir = await realpath(plugin.installDir).catch(() => null)
       if (!realDir) continue
       const agentsDir = await resolveSafeSubdir(realDir, 'agents')
@@ -886,7 +995,7 @@ export class PluginManager {
     const chunks: string[] = []
     let used = 0
     for (const plugin of this.plugins) {
-      if (!plugin.enabled || plugin.ruleFiles.length === 0) continue
+      if (!this.isRuntimeUsable(plugin) || plugin.ruleFiles.length === 0) continue
       const realDir = await realpath(plugin.installDir).catch(() => null)
       if (!realDir) continue
       for (const rel of plugin.ruleFiles) {
@@ -907,7 +1016,7 @@ export class PluginManager {
   /** Returns the active enabled plugin theme CSS (sanitized) and declarative boot config, if any. */
   async getActiveTheme(): Promise<ActivePluginThemePayload | null> {
     for (const plugin of this.plugins) {
-      if (!plugin.enabled) continue
+      if (!this.isRuntimeUsable(plugin)) continue
       const realDir = await realpath(plugin.installDir).catch(() => null)
       if (!realDir) continue
 
@@ -985,7 +1094,7 @@ export class PluginManager {
     const watchedSet = new Set<string>()
     const out: PluginHookSource[] = []
     for (const plugin of this.plugins) {
-      if (!plugin.enabled) continue
+      if (!this.isRuntimeUsable(plugin)) continue
       const realDir = await realpath(plugin.installDir).catch(() => null)
       if (!realDir) continue
 
@@ -1029,7 +1138,7 @@ export class PluginManager {
       }
 
       const hooks = normalizeHooksConfig(mergedRaw)
-      if (!hooks.PreToolUse && !hooks.PostToolUse && !hooks.Stop) continue
+      if (!ALL_HOOK_EVENTS.some((ev) => Boolean(hooks[ev]?.length))) continue
       out.push({
         pluginId: plugin.id,
         pluginName: plugin.displayName || plugin.name,
@@ -1130,12 +1239,17 @@ export class PluginManager {
         (p) => normPath(p.sourcePath) === normPath(src.path) || (p.origin === src.origin && p.id === inspected.id),
       )
 
+      const versionErr = this.formatAppVersionError(inspected, inspected.displayName || inspected.name)
+      const candWarnings = versionErr ? [versionErr, ...inspected.warnings] : inspected.warnings
+
       candidates.push({
         key: originIdKey,
         id: inspected.id,
         name: inspected.name,
         displayName: inspected.displayName,
         version: inspected.version ?? src.versionHint,
+        ...(inspected.minAppVersion ? { minAppVersion: inspected.minAppVersion } : {}),
+        ...(inspected.maxAppVersion ? { maxAppVersion: inspected.maxAppVersion } : {}),
         description: inspected.description,
         author: inspected.author,
         homepage: inspected.homepage,
@@ -1155,10 +1269,10 @@ export class PluginManager {
         ...(inspected.features.length > 0 ? { features: inspected.features } : {}),
         ...(inspected.requiresUnlock ? { requiresUnlock: true } : {}),
         ...(inspected.unlockModels.length > 0 ? { unlockModels: inspected.unlockModels } : {}),
-        warnings: inspected.warnings,
+        warnings: candWarnings,
         alreadyImported: Boolean(existing),
         ...(existing ? { importedPluginId: existing.id } : {}),
-        recommended: inspected.recommended,
+        recommended: inspected.recommended && !versionErr,
       })
     }
 
@@ -1204,14 +1318,19 @@ export class PluginManager {
 
     for (const rawPath of sourcePaths) {
       const origin = originByPath.get(normPath(rawPath)) ?? this.inferOriginFromPath(rawPath)
-      const res = await this.installFromDirectory(rawPath, origin)
-      if (!res) {
+      try {
+        const res = await this.installFromDirectory(rawPath, origin)
+        if (!res) {
+          skipped.push(rawPath)
+          continue
+        }
+        installed.push(res.plugin)
+        createdMcpServers.push(...res.createdMcpServers)
+        warnings.push(...res.warnings)
+      } catch (err) {
         skipped.push(rawPath)
-        continue
+        warnings.push(err instanceof Error ? err.message : String(err))
       }
-      installed.push(res.plugin)
-      createdMcpServers.push(...res.createdMcpServers)
-      warnings.push(...res.warnings)
     }
 
     return { installed, skipped, createdMcpServers, warnings }
@@ -1232,8 +1351,11 @@ export class PluginManager {
     }
   }
 
-  /** Fetches a GitHub plugin repository (or subpath) over the GitHub API and installs it into Atrium. */
-  async importGithub(repoUrl: string): Promise<PluginImportResult> {
+  /**
+   * Fetches a GitHub plugin repository (or subpath) over the GitHub API and installs it into Atrium.
+   * `official` is set only by the Marketplace for a listing in its Official section.
+   */
+  async importGithub(repoUrl: string, opts?: { official?: boolean }): Promise<PluginImportResult> {
     const parsed = parseGithubUrl(repoUrl)
     if (!parsed) throw new Error('That does not look like a valid GitHub repository URL.')
 
@@ -1290,6 +1412,7 @@ export class PluginManager {
       if (!inspected) {
         throw new Error(`Repository ${owner}/${repo} did not yield a runnable plugin structure.`)
       }
+      this.assertAppVersionCompatible(inspected, inspected.displayName || inspected.name)
 
       const canonicalId = this.allocateId(inspected.id, repoUrl)
       const destDir = join(this.pluginsRootDir(), canonicalId)
@@ -1321,6 +1444,7 @@ export class PluginManager {
         destDir,
         sourcePath: repoUrl.trim(),
         origin: 'github',
+        official: opts?.official === true,
       })
       return {
         installed: [finalized.plugin],
@@ -1407,6 +1531,8 @@ export class PluginManager {
       name: inspected.name,
       ...(inspected.displayName ? { displayName: inspected.displayName } : {}),
       version: inspected.version || '1.0.0',
+      ...(inspected.minAppVersion ? { minAppVersion: inspected.minAppVersion } : {}),
+      ...(inspected.maxAppVersion ? { maxAppVersion: inspected.maxAppVersion } : {}),
       description: inspected.description,
       skillNames: inspected.skillNames,
       commandNames: inspected.commandNames,
@@ -1432,15 +1558,23 @@ export class PluginManager {
     name: string
     displayName?: string
     version?: string
+    minAppVersion?: string
+    maxAppVersion?: string
     description: string
     author?: string
     repository?: string
     files: MarketBundleFile[]
     sourceRef: string
+    /** The listing came from the Marketplace's Official section. */
+    official?: boolean
   }): Promise<PluginImportResult> {
     if (!Array.isArray(opts.files) || opts.files.length === 0) {
       throw new Error('Marketplace plugin bundle has no files to install.')
     }
+    this.assertAppVersionCompatible(
+      { minAppVersion: opts.minAppVersion, maxAppVersion: opts.maxAppVersion },
+      opts.displayName || opts.name,
+    )
     const tempId = `${slugifyPluginId(opts.id || opts.name)}-${newId('tmp').slice(-6)}`
     const stageDir = join(this.pluginsRootDir(), `.stage-${tempId}`)
     await rm(stageDir, { recursive: true, force: true })
@@ -1469,6 +1603,12 @@ export class PluginManager {
       if (!inspected) {
         throw new Error('Downloaded Marketplace bundle does not form a valid Atrium plugin.')
       }
+      const effectiveMinAppVersion = inspected.minAppVersion ?? normalizeAppVersion(opts.minAppVersion)
+      const effectiveMaxAppVersion = inspected.maxAppVersion ?? normalizeAppVersion(opts.maxAppVersion)
+      this.assertAppVersionCompatible(
+        { minAppVersion: effectiveMinAppVersion, maxAppVersion: effectiveMaxAppVersion },
+        inspected.displayName || opts.displayName || inspected.name || opts.name,
+      )
 
       const canonicalId = this.allocateId(slugifyPluginId(opts.id || inspected.id), opts.sourceRef)
       const destDir = join(this.pluginsRootDir(), canonicalId)
@@ -1489,6 +1629,8 @@ export class PluginManager {
           name: opts.name || inspected.name,
           ...(opts.displayName ? { displayName: opts.displayName } : {}),
           ...(opts.version ? { version: opts.version } : {}),
+          ...(effectiveMinAppVersion ? { minAppVersion: effectiveMinAppVersion } : {}),
+          ...(effectiveMaxAppVersion ? { maxAppVersion: effectiveMaxAppVersion } : {}),
           description: opts.description || inspected.description || '',
           ...(opts.author ? { author: opts.author } : {}),
           ...(opts.repository ? { repository: opts.repository } : {}),
@@ -1501,6 +1643,8 @@ export class PluginManager {
             name: opts.name || inspected.name,
             ...(opts.displayName ? { displayName: opts.displayName } : {}),
             ...(opts.version ? { version: opts.version } : {}),
+            ...(effectiveMinAppVersion ? { minAppVersion: effectiveMinAppVersion } : {}),
+            ...(effectiveMaxAppVersion ? { maxAppVersion: effectiveMaxAppVersion } : {}),
             description: opts.description || inspected.description || '',
             ...(opts.author ? { author: opts.author } : {}),
             ...(opts.repository ? { repository: opts.repository } : {}),
@@ -1513,6 +1657,9 @@ export class PluginManager {
         destDir,
         sourcePath: opts.sourceRef,
         origin: 'atrium',
+        official: opts.official === true,
+        minAppVersion: effectiveMinAppVersion,
+        maxAppVersion: effectiveMaxAppVersion,
       })
       return {
         installed: [finalized.plugin],
@@ -1528,8 +1675,13 @@ export class PluginManager {
   async setEnabled(id: string, enabled: boolean): Promise<InstalledPlugin[]> {
     const target = this.plugins.find((p) => p.id === id)
     if (!target) throw new Error(`Plugin "${id}" was not found.`)
+    if (enabled) {
+      this.assertAppVersionCompatible(target, target.displayName || target.name)
+    }
     if (enabled && target.requiresUnlock && !target.unlocked) {
-      throw new Error('该插件需先输入官方解锁密码才能启用。')
+      throw new Error(
+        tr('该插件需先输入官方解锁密码才能启用。', 'Enter the official unlock password before you enable this plugin.'),
+      )
     }
 
     target.enabled = enabled
@@ -1557,12 +1709,16 @@ export class PluginManager {
   async markUnlocked(id: string, unlocked = true): Promise<InstalledPlugin> {
     const target = this.plugins.find((p) => p.id === id)
     if (!target) throw new Error(`Plugin "${id}" was not found.`)
+    if (!target.requiresUnlock) throw new Error(`Plugin "${id}" does not use an unlock password.`)
+    if (unlocked) {
+      this.assertAppVersionCompatible(target, target.displayName || target.name)
+    }
     target.unlocked = unlocked
     target.enabled = unlocked
     target.updatedAt = Date.now()
     this.invalidateHookCache()
     await writeJson(this.indexPath(), this.plugins)
-    return { ...target }
+    return this.decoratePlugin(target)
   }
 
   async remove(id: string): Promise<void> {
@@ -1615,6 +1771,7 @@ export class PluginManager {
   ): Promise<{ plugin: InstalledPlugin; createdMcpServers: McpServerConfig[]; warnings: string[] } | null> {
     const inspected = await inspectPluginDirectory(sourceDir)
     if (!inspected) return null
+    this.assertAppVersionCompatible(inspected, inspected.displayName || inspected.name)
 
     const realSrc = await realpath(sourceDir)
     const id = this.allocateId(inspected.id, realSrc)
@@ -1650,6 +1807,9 @@ export class PluginManager {
     destDir: string
     sourcePath: string
     origin: PluginOrigin
+    official?: boolean
+    minAppVersion?: string
+    maxAppVersion?: string
   }): Promise<{ plugin: InstalledPlugin; createdMcpServers: McpServerConfig[]; warnings: string[] }> {
     const realInstallDir = await realpath(opts.destDir).catch(() => resolve(opts.destDir))
     const inspected = await inspectPluginDirectory(realInstallDir)
@@ -1681,14 +1841,23 @@ export class PluginManager {
 
     const now = Date.now()
     const prev = this.plugins.find((p) => p.id === opts.id)
-    const requiresUnlock = inspected.requiresUnlock
+    // Password unlocks and the features behind them belong to official Marketplace plugins only;
+    // the same manifest keys in a community, GitHub or local plugin are ignored.
+    const official = opts.official === true
+    const features = filterPluginFeaturesForTrust(inspected.features, official)
+    const unlockModels = official ? inspected.unlockModels : []
+    const requiresUnlock = official && inspected.requiresUnlock
     const unlocked = requiresUnlock ? Boolean(prev?.unlocked) : undefined
     const enabled = requiresUnlock ? Boolean(unlocked && (prev ? prev.enabled : true)) : true
+    const minAppVersion = inspected.minAppVersion ?? normalizeAppVersion(opts.minAppVersion)
+    const maxAppVersion = inspected.maxAppVersion ?? normalizeAppVersion(opts.maxAppVersion)
     const plugin: InstalledPlugin = {
       id: opts.id,
       name: inspected.name,
       ...(inspected.displayName ? { displayName: inspected.displayName } : {}),
       ...(inspected.version ? { version: inspected.version } : {}),
+      ...(minAppVersion ? { minAppVersion } : {}),
+      ...(maxAppVersion ? { maxAppVersion } : {}),
       description: inspected.description,
       ...(inspected.author ? { author: inspected.author } : {}),
       ...(inspected.homepage ? { homepage: inspected.homepage } : {}),
@@ -1707,9 +1876,10 @@ export class PluginManager {
       ...(inspected.hasTheme ? { hasTheme: true } : {}),
       ...(inspected.hasBootAnimation ? { hasBootAnimation: true } : {}),
       ...(inspected.themeName ? { themeName: inspected.themeName } : {}),
-      ...(inspected.features.length > 0 ? { features: inspected.features } : {}),
+      ...(features.length > 0 ? { features } : {}),
       ...(requiresUnlock ? { requiresUnlock: true, unlocked: Boolean(unlocked) } : {}),
-      ...(inspected.unlockModels.length > 0 ? { unlockModels: inspected.unlockModels } : {}),
+      ...(unlockModels.length > 0 ? { unlockModels } : {}),
+      ...(official ? { official: true } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
     }
 
@@ -1774,6 +1944,8 @@ export async function inspectGithubTreeForPlugin(
   name: string
   displayName?: string
   version?: string
+  minAppVersion?: string
+  maxAppVersion?: string
   description: string
   skillNames: string[]
   commandNames: string[]
@@ -1821,10 +1993,13 @@ export async function inspectGithubTreeForPlugin(
   }
 
   const fallbackName = basename(repoUrl.trim().replace(/\/$/, '').replace(/\.git$/, '')) || 'plugin'
+  const { minAppVersion, maxAppVersion } = extractPluginAppVersionBounds(manifest as Record<string, unknown> | null)
   return {
     name: (manifest?.name || manifest?.id || fallbackName).trim(),
     displayName: (manifest?.displayName || manifest?.interface?.displayName)?.trim() || undefined,
     version: manifest?.version?.trim() || undefined,
+    ...(minAppVersion ? { minAppVersion } : {}),
+    ...(maxAppVersion ? { maxAppVersion } : {}),
     description: (manifest?.description || manifest?.interface?.shortDescription || '').trim(),
     skillNames,
     commandNames,

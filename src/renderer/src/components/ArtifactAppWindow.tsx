@@ -1,7 +1,9 @@
 // Standalone desktop window shell for a Pinned Artifact Micro-App (#app=<id>).
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Database, MessageSquare, Pin, PinOff, RotateCw, Sparkles, Trash2 } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
 import type { PinnedArtifactApp } from '@shared/types.ts'
+import { applyLocale } from '../i18n.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
 import type { ParsedArtifact } from '../lib/artifacts.ts'
 import { useFeatureText } from '../locales/features.ts'
@@ -14,9 +16,11 @@ function formatBytes(bytes: number): string {
 }
 
 export function ArtifactAppWindow({ appId }: { appId: string }) {
+  const { t } = useTranslation()
   const ft = useFeatureText()
   const dark = useIsDarkTheme()
   const [app, setApp] = useState<PinnedArtifactApp | null>(null)
+  const [themePref, setThemePref] = useState<'system' | 'light' | 'dark'>('system')
   const [loading, setLoading] = useState(true)
   const [reloadNonce, setReloadNonce] = useState(1)
   const [aiBusy, setAiBusy] = useState(false)
@@ -29,6 +33,18 @@ export function ArtifactAppWindow({ appId }: { appId: string }) {
     }, 2200)
   }, [])
 
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-color-scheme: dark)')
+    const applyTheme = () => {
+      const isDark = themePref === 'dark' || (themePref === 'system' && media.matches)
+      document.documentElement.dataset.theme = isDark ? 'dark' : 'light'
+      shell.setTitleBarTheme(isDark)
+    }
+    applyTheme()
+    media.addEventListener('change', applyTheme)
+    return () => media.removeEventListener('change', applyTheme)
+  }, [themePref])
+
   const loadApp = useCallback(async () => {
     try {
       const [settings, fetched] = await Promise.all([
@@ -36,10 +52,8 @@ export function ArtifactAppWindow({ appId }: { appId: string }) {
         call('artifactApps.get', appId),
       ])
       if (settings) {
-        const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-        const isDark = settings.theme === 'dark' || ((settings.theme ?? 'system') === 'system' && prefersDark)
-        document.documentElement.dataset.theme = isDark ? 'dark' : 'light'
-        shell.setTitleBarTheme(isDark)
+        setThemePref(settings.theme ?? 'system')
+        applyLocale(settings.locale)
       }
       setApp(fetched)
       if (fetched) {
@@ -57,6 +71,20 @@ export function ArtifactAppWindow({ appId }: { appId: string }) {
         const updated = ev.payload.find((x) => x.id === appId) ?? null
         setApp(updated)
         if (updated) document.title = `${updated.title} — Atrium App`
+      } else if (ev.channel === 'artifactAppStorage' && ev.payload.appId === appId) {
+        const { storageKeysCount, storageBytes } = ev.payload
+        setApp((cur) =>
+          cur
+            ? {
+                ...cur,
+                storageKeysCount,
+                storageBytes,
+              }
+            : cur,
+        )
+      } else if (ev.channel === 'settings') {
+        setThemePref(ev.payload.theme ?? 'system')
+        applyLocale(ev.payload.locale)
       } else if (ev.channel === 'core') {
         void loadApp()
       }
@@ -182,7 +210,7 @@ export function ArtifactAppWindow({ appId }: { appId: string }) {
 
       <main className="microapp-stage">
         {loading ? (
-          <div className="artifact-loading">Loading…</div>
+          <div className="artifact-loading">{t('common.loading')}</div>
         ) : !parsedArtifact || !app ? (
           <div className="artifact-loading">{ft('apps.notFound')}</div>
         ) : (

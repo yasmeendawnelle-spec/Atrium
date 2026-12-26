@@ -41,6 +41,9 @@ export class McpManager {
   private standbyIds = new Set<string>()
   private inFlightConnects = new Map<string, Promise<void>>()
   private cacheWriteChain: Promise<void> = Promise.resolve()
+  private toolIndex = new Map<string, McpTool>()
+  private cachedTools: McpTool[] = []
+  private toolIndexDirty = true
   private readonly dir: string
   private readonly onStatus: (status: McpServerStatus) => void
   private readonly openExternal?: (url: string) => Promise<void>
@@ -85,6 +88,7 @@ export class McpManager {
     this.configs = Array.isArray(configs) ? configs : []
     this.cache = cached && typeof cached === 'object' && !Array.isArray(cached) ? cached : {}
     this.standbyIds.clear()
+    this.invalidateToolIndex()
     if (opts?.connect === false) return
     this.connectEnabled({ lazyStdio: opts?.lazyStdio })
   }
@@ -97,6 +101,7 @@ export class McpManager {
       const cached = this.cache[config.id]
       if ((useLazy || config.lazy) && config.transport === 'stdio' && cached && cached.tools.length > 0) {
         this.standbyIds.add(config.id)
+        this.invalidateToolIndex()
         this.onStatus(this.statusOf(config.id))
       } else {
         void this.connect(config)
@@ -117,7 +122,13 @@ export class McpManager {
     return this.configs.map((c) => this.statusOf(c.id))
   }
 
-  tools(): McpTool[] {
+  private invalidateToolIndex(): void {
+    this.toolIndexDirty = true
+  }
+
+  private ensureToolIndex(): void {
+    if (!this.toolIndexDirty) return
+    const nextMap = new Map<string, McpTool>()
     const out: McpTool[] = []
     for (const config of this.configs) {
       if (!config.enabled) continue
@@ -125,10 +136,24 @@ export class McpManager {
       if (st.state !== 'connected') continue
       const sortedTools = [...st.tools].sort((a, b) => a.name.localeCompare(b.name))
       for (const tool of sortedTools) {
-        out.push({ serverId: config.id, serverName: config.name, tool, exposedName: expose(config.id, tool.name) })
+        const entry: McpTool = {
+          serverId: config.id,
+          serverName: config.name,
+          tool,
+          exposedName: expose(config.id, tool.name),
+        }
+        out.push(entry)
+        nextMap.set(entry.exposedName, entry)
       }
     }
-    return out
+    this.toolIndex = nextMap
+    this.cachedTools = out
+    this.toolIndexDirty = false
+  }
+
+  tools(): McpTool[] {
+    this.ensureToolIndex()
+    return [...this.cachedTools]
   }
 
   resources(): Array<McpResourceInfo & { serverId: string; serverName: string }> {
@@ -196,7 +221,8 @@ export class McpManager {
   }
 
   findTool(exposedName: string): McpTool | undefined {
-    return this.tools().find((t) => t.exposedName === exposedName)
+    this.ensureToolIndex()
+    return this.toolIndex.get(exposedName)
   }
 
   async callTool(exposedName: string, args: Record<string, unknown>, signal: AbortSignal) {
@@ -215,6 +241,7 @@ export class McpManager {
     const config: McpServerConfig = { ...draft, id, enabled: draft.enabled ?? existing?.enabled ?? true }
     await this.storeSecrets(config)
     this.configs = [...this.configs.filter((c) => c.id !== id), config]
+    this.invalidateToolIndex()
     await writeJson(this.path(), this.configs)
     if (opts?.connect !== false) {
       if (config.enabled) void this.connect(config)
@@ -237,12 +264,14 @@ export class McpManager {
       await this.persistCache().catch(() => undefined)
     }
     this.configs = this.configs.filter((c) => c.id !== id)
+    this.invalidateToolIndex()
     await writeJson(this.path(), this.configs)
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<McpServerStatus> {
     const config = this.require(id)
     config.enabled = enabled
+    this.invalidateToolIndex()
     await writeJson(this.path(), this.configs)
     if (enabled) await this.connect(config)
     else {
@@ -313,6 +342,7 @@ export class McpManager {
     await this.cacheWriteChain.catch(() => undefined)
     await Promise.all([...this.clients.values()].map((c) => c.close()))
     this.clients.clear()
+    this.invalidateToolIndex()
   }
 
   private require(id: string): McpServerConfig {
@@ -347,14 +377,17 @@ export class McpManager {
       if (this.captureCache(config.id, client)) {
         void this.persistCache().catch(() => undefined)
       }
+      this.invalidateToolIndex()
       this.onStatus(client.status)
     })
     this.clients.set(config.id, client)
+    this.invalidateToolIndex()
     this.onStatus(client.status)
     await client.connect()
     if (this.captureCache(config.id, client)) {
       await this.persistCache().catch(() => undefined)
     }
+    this.invalidateToolIndex()
     this.onStatus(client.status)
   }
 
@@ -362,6 +395,7 @@ export class McpManager {
     const client = this.clients.get(id)
     if (!client) return
     this.clients.delete(id)
+    this.invalidateToolIndex()
     await client.close()
     this.onStatus({ id, state: 'off', tools: [], resources: [], prompts: [] })
   }

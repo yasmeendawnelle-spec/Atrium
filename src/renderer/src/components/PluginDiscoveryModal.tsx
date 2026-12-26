@@ -1,7 +1,11 @@
 import { useState } from 'react'
 import { AlertTriangle, FolderOpen, KeyRound, Package, Sparkles } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import type { PluginCandidate } from '@shared/types.ts'
+import {
+  checkPluginAppVersion,
+  formatPluginAppVersionRequirement,
+  type PluginCandidate,
+} from '@shared/types.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
 import {
   acknowledgeDiscoveredPlugins,
@@ -11,6 +15,7 @@ import {
   toast,
   useStore,
 } from '../lib/store.ts'
+import { useFeatureText } from '../locales/features.ts'
 import { Dialog } from './Dialog.tsx'
 import { GithubPluginDialog, pluginOriginLabel } from './PluginsPanel.tsx'
 
@@ -39,10 +44,12 @@ function PluginDiscoveryDialog({
   onClose: () => void
 }) {
   const { t } = useTranslation()
+  const ft = useFeatureText()
+  const appVersion = useStore((s) => s.appVersion || s.update?.currentVersion || '')
   const [selected, setSelected] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = {}
     for (const item of discovered) {
-      if (!item.alreadyImported && item.recommended) {
+      if (!item.alreadyImported && item.recommended && checkPluginAppVersion(item, appVersion).compatible) {
         init[item.sourcePath] = true
       }
     }
@@ -66,7 +73,9 @@ function PluginDiscoveryDialog({
   const selectRecommended = () => {
     const next: Record<string, boolean> = {}
     for (const item of discovered) {
-      if (!item.alreadyImported && item.recommended) next[item.sourcePath] = true
+      if (!item.alreadyImported && item.recommended && checkPluginAppVersion(item, appVersion).compatible) {
+        next[item.sourcePath] = true
+      }
     }
     setSelected(next)
   }
@@ -167,8 +176,10 @@ function PluginDiscoveryDialog({
       ) : (
         <ul className="plugin-modal-list">
           {visible.map((c) => {
+            const compat = checkPluginAppVersion(c, appVersion)
+            const reqLabel = formatPluginAppVersionRequirement(c)
             const checked = !!selected[c.sourcePath]
-            const disabled = c.alreadyImported || importing
+            const disabled = c.alreadyImported || importing || !compat.compatible
             const hasSecrets = c.mcpProposals.some((m) =>
               m.option.inputs.some((i) => i.required && !i.defaultValue),
             )
@@ -197,6 +208,14 @@ function PluginDiscoveryDialog({
                     </div>
                     {c.description && <p className="plugin-discover-desc">{c.description}</p>}
                     <div className="plugin-meta-chips">
+                      {reqLabel && (
+                        <span className={`skill-asset-chip${compat.compatible ? '' : ' plugin-warn-chip'}`}>
+                          {!compat.compatible && <AlertTriangle size={10} />}
+                          {compat.compatible
+                            ? ft('plugins.appVersionChip', { req: reqLabel })
+                            : ft('plugins.appVersionIncompatibleChip', { req: reqLabel })}
+                        </span>
+                      )}
                       {c.skillNames.length > 0 && (
                         <span className="skill-asset-chip">{t('plugins.skillsCount', { count: c.skillNames.length })}</span>
                       )}

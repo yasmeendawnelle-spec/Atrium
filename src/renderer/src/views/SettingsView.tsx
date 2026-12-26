@@ -8,9 +8,11 @@ import {
   Briefcase,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Code2,
   Copy,
+  Cpu,
   Download,
   FileJson,
   FileText,
@@ -36,7 +38,8 @@ import {
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { defaultBrowserModeForLocale } from '@shared/browserUrl.ts'
-import { groupModelsByVendor } from '@shared/relaypulse.ts'
+import { displayProviderName } from '@shared/orchestrator.ts'
+import { groupModelsByVendor, type ModelVendorGroup } from '@shared/relaypulse.ts'
 import {
   CONTEXT_WINDOW_PRESETS,
   hasEnabledPluginFeature,
@@ -55,6 +58,8 @@ import type {
   RuntimeInfo,
   SandboxMode,
   SceneUsageBreakdown,
+  SkydiveMode,
+  SpeechEngineStatus,
   TranscriptViewMode,
   TranscriptWidth,
   UsageSummary,
@@ -682,8 +687,10 @@ function GeneralSection() {
 
 function ModelsSection() {
   const { t } = useTranslation()
+  const ft = useFeatureText()
   const settings = useStore((s) => s.settings)!
   const providers = useStore((s) => s.providers)
+  const skydiveEnabled = useStore((s) => hasEnabledPluginFeature(s.plugins, 'live'))
   const [editing, setEditing] = useState<ProviderConfig | 'new' | null>(null)
   const [removingProvider, setRemovingProvider] = useState<ProviderConfig | null>(null)
   const [catalogProvider, setCatalogProvider] = useState<ProviderConfig | null>(null)
@@ -862,6 +869,16 @@ function ModelsSection() {
           )
         })}
       </ul>
+
+      {skydiveEnabled && (
+        <div className="settings-group">
+          <div className="settings-pane-head">
+            <h3>{ft('skydive.modelSettingTitle')}</h3>
+            <p>{ft('skydive.modelSettingDesc')}</p>
+          </div>
+          <LiveModelSelectorRow />
+        </div>
+      )}
 
       {editing && (
         <Dialog title={editing === 'new' ? t('settings.addModel') : formatProviderName(editing, t)} onClose={() => setEditing(null)}>
@@ -1955,27 +1972,316 @@ function ImportExportSection() {
   )
 }
 
+function LiveModelSelectorRow() {
+  const { t } = useTranslation()
+  const ft = useFeatureText()
+  const settings = useStore((s) => s.settings)!
+  const providers = useStore((s) => s.providers)
+  const skydive = useStore((s) => s.skydive)
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [selectedTab, setSelectedTab] = useState<string>('__all__')
+  const searchRef = useRef<HTMLInputElement>(null)
+
+  const activeMainProvider = providers.find((p) => p.id === settings.activeProviderId) ?? providers[0]
+  const pinnedProvider = settings.skydiveProviderId
+    ? providers.find((p) => p.id === settings.skydiveProviderId)
+    : undefined
+  const pinnedModels = useMemo(
+    () => (pinnedProvider ? Array.from(new Set([pinnedProvider.model, ...(pinnedProvider.models ?? [])].filter(Boolean))) : []),
+    [pinnedProvider],
+  )
+  const pinnedModelValid = Boolean(
+    pinnedProvider &&
+      settings.skydiveModel &&
+      (pinnedModels.length === 0 || pinnedModels.includes(settings.skydiveModel)),
+  )
+  const isFollowingMain = !pinnedProvider
+  const liveProvider = pinnedProvider ?? activeMainProvider
+  const liveModel =
+    (pinnedProvider ? (pinnedModelValid ? settings.skydiveModel : pinnedProvider.model) : activeMainProvider?.model) ?? ''
+
+  const catalog = useMemo(() => {
+    return providers
+      .map((p) => {
+        const models = Array.from(new Set([p.model, ...(p.models ?? [])].map((m) => m.trim()).filter(Boolean)))
+        return {
+          provider: p,
+          label: displayProviderName(p),
+          protocolLabel:
+            p.managedBy === 'relaypulse'
+              ? 'Cloud'
+              : p.protocol === 'anthropic'
+                ? 'Anthropic'
+                : p.protocol === 'responses'
+                  ? 'Responses'
+                  : 'OpenAI',
+          models,
+          vendorGroups: groupModelsByVendor(models),
+        }
+      })
+      .filter((entry) => entry.models.length > 0)
+  }, [providers])
+
+  useEffect(() => {
+    if (selectedTab !== '__all__' && !catalog.some((e) => e.provider.id === selectedTab)) {
+      setSelectedTab('__all__')
+    }
+  }, [catalog, selectedTab])
+
+  const filteredCatalog = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    const out: Array<{
+      provider: ProviderConfig
+      label: string
+      protocolLabel: string
+      totalCount: number
+      vendorGroups: ModelVendorGroup[]
+    }> = []
+    for (const entry of catalog) {
+      if (selectedTab !== '__all__' && entry.provider.id !== selectedTab) continue
+      const pMatch = q ? entry.label.toLowerCase().includes(q) || entry.protocolLabel.toLowerCase().includes(q) : false
+      const nextVendors: ModelVendorGroup[] = []
+      let count = 0
+      for (const vg of entry.vendorGroups) {
+        const vMatch = q ? vg.label.toLowerCase().includes(q) : false
+        const matched = vg.models.filter((m) => !q || pMatch || vMatch || m.toLowerCase().includes(q))
+        if (matched.length > 0) {
+          nextVendors.push({ ...vg, models: matched })
+          count += matched.length
+        }
+      }
+      if (nextVendors.length > 0) {
+        out.push({
+          provider: entry.provider,
+          label: entry.label,
+          protocolLabel: entry.protocolLabel,
+          totalCount: count,
+          vendorGroups: nextVendors,
+        })
+      }
+    }
+    return out
+  }, [catalog, query, selectedTab])
+
+  const selectModel = async (providerId: string | null, model: string | null) => {
+    try {
+      setOpen(false)
+      setQuery('')
+      if (!providerId || !model) {
+        await updateSetting({ skydiveProviderId: '', skydiveModel: '' })
+        if (skydive.conversationId && activeMainProvider) {
+          await call('chats.setModel', skydive.conversationId, activeMainProvider.id, activeMainProvider.model).catch(
+            () => undefined,
+          )
+        }
+        toast(ft('skydive.modelSavedToast'))
+        return
+      }
+      await updateSetting({ skydiveProviderId: providerId, skydiveModel: model })
+      if (skydive.conversationId) {
+        await call('chats.setModel', skydive.conversationId, providerId, model).catch(() => undefined)
+      }
+      toast(ft('skydive.modelSavedToast'))
+    } catch (err) {
+      toast(errorMessage(err), 'error')
+    }
+  }
+
+  return (
+    <div className="setting-row">
+      <div className="setting-row-meta">
+        <strong>{ft('skydive.modelSettingTitle')}</strong>
+        <span>
+          {isFollowingMain
+            ? ft('skydive.modelFollowMain', {
+                model: liveProvider ? `${displayProviderName(liveProvider)} · ${liveModel}` : '—',
+              })
+            : `${liveProvider ? displayProviderName(liveProvider) : ''} · ${liveModel}`}
+        </span>
+      </div>
+      <div className="live-settings-model-picker">
+        <button
+          type="button"
+          className={`live-model-trigger${open ? ' open' : ''}${!isFollowingMain ? ' pinned' : ''}`}
+          onClick={() => {
+            setOpen((prev) => {
+              const next = !prev
+              if (next) {
+                setQuery('')
+                requestAnimationFrame(() => searchRef.current?.focus())
+              }
+              return next
+            })
+          }}
+          aria-expanded={open}
+        >
+          <Cpu size={12} className="live-model-trigger-ico" />
+          {liveProvider && <span className="live-model-trigger-prov">{displayProviderName(liveProvider)}</span>}
+          <span className="live-model-trigger-name mono">{liveModel || '—'}</span>
+          {!isFollowingMain && <span className="live-model-trigger-dot" title={ft('skydive.modelPinnedTag')} />}
+          <ChevronDown size={12} className={`live-model-trigger-chev${open ? ' open' : ''}`} />
+        </button>
+
+        {open && (
+          <div className="live-model-drawer live-settings-model-drawer" role="listbox" aria-label={ft('skydive.modelPickerTitle')}>
+            <div className="live-model-search-row">
+              <Search size={13} className="live-model-search-ico" />
+              <input
+                ref={searchRef}
+                type="text"
+                className="live-model-search-input"
+                value={query}
+                placeholder={ft('skydive.modelSearchPlaceholder')}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              {query && (
+                <button
+                  type="button"
+                  className="skydive-ico-btn"
+                  onClick={() => {
+                    setQuery('')
+                    searchRef.current?.focus()
+                  }}
+                  aria-label={t('common.clear')}
+                >
+                  <X size={12} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="skydive-ico-btn"
+                onClick={() => setOpen(false)}
+                aria-label={t('common.close')}
+              >
+                <X size={13} />
+              </button>
+            </div>
+
+            {catalog.length > 1 && (
+              <div className="live-model-tabs" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedTab === '__all__'}
+                  className={`live-model-tab${selectedTab === '__all__' ? ' active' : ''}`}
+                  onClick={() => setSelectedTab('__all__')}
+                >
+                  <span>{ft('skydive.modelAllProviders')}</span>
+                </button>
+                {catalog.map((entry) => (
+                  <button
+                    key={entry.provider.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={selectedTab === entry.provider.id}
+                    className={`live-model-tab${selectedTab === entry.provider.id ? ' active' : ''}`}
+                    onClick={() => setSelectedTab(entry.provider.id)}
+                  >
+                    <span className="live-model-tab-name">{entry.label}</span>
+                    <span className="live-model-tab-count">{entry.models.length}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="live-model-list">
+              {selectedTab === '__all__' && !query.trim() && (
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={isFollowingMain}
+                  className={`live-model-item live-model-follow${isFollowingMain ? ' selected' : ''}`}
+                  onClick={() => void selectModel(null, null)}
+                >
+                  <div className="live-model-item-main">
+                    <span className="live-model-item-name">{ft('skydive.modelFollowMainShort')}</span>
+                    {activeMainProvider && (
+                      <span className="live-model-item-sub mono">
+                        {displayProviderName(activeMainProvider)} · {activeMainProvider.model}
+                      </span>
+                    )}
+                  </div>
+                  {isFollowingMain && <Check size={13} className="live-model-check" />}
+                </button>
+              )}
+
+              {catalog.length === 0 ? (
+                <div className="live-model-empty">{ft('skydive.modelNoProviders')}</div>
+              ) : filteredCatalog.length === 0 ? (
+                <div className="live-model-empty">{ft('skydive.modelNoMatches')}</div>
+              ) : (
+                filteredCatalog.map((pg) => (
+                  <div key={pg.provider.id} className="live-model-group">
+                    <div className="live-model-group-head">
+                      <span className="live-model-group-name">{pg.label}</span>
+                      <span className="live-model-group-proto">{pg.protocolLabel}</span>
+                      <span className="live-model-group-count">{pg.totalCount}</span>
+                    </div>
+                    {pg.vendorGroups.map((vg) => (
+                      <div key={`${pg.provider.id}:${vg.id}`} className="live-model-vendor">
+                        {pg.vendorGroups.length > 1 && <div className="live-model-vendor-head">{vg.label}</div>}
+                        {vg.models.map((m) => {
+                          const isSelected = !isFollowingMain && pinnedProvider?.id === pg.provider.id && liveModel === m
+                          return (
+                            <button
+                              key={`${pg.provider.id}::${m}`}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              className={`live-model-item${isSelected ? ' selected' : ''}`}
+                              onClick={() => void selectModel(pg.provider.id, m)}
+                            >
+                              <span className="live-model-item-id mono">{m}</span>
+                              {isSelected && <Check size={13} className="live-model-check" />}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function SystemSection() {
   const { t } = useTranslation()
   const ft = useFeatureText()
   const settings = useStore((s) => s.settings)!
+  const providers = useStore((s) => s.providers)
+  const skydiveEnabled = useStore((s) => hasEnabledPluginFeature(s.plugins, 'live'))
   const [proxyUrl, setProxyUrl] = useState(settings.proxyUrl ?? '')
   const [shortcutInput, setShortcutInput] = useState(settings.quickEntryShortcut ?? 'Alt+Space')
+  const [skydiveShortcutInput, setSkydiveShortcutInput] = useState(
+    settings.skydiveShortcut ?? 'CommandOrControl+Shift+Space',
+  )
   const [voiceUrl, setVoiceUrl] = useState(settings.voiceEndpoint ?? '')
   const [voiceModel, setVoiceModel] = useState(settings.voiceModel ?? 'whisper-1')
   const [voiceKey, setVoiceKey] = useState('')
   const [hasSpeechKey, setHasSpeechKey] = useState(false)
+  const [speechStatus, setSpeechStatus] = useState<SpeechEngineStatus | null>(null)
 
   useEffect(() => {
     setProxyUrl(settings.proxyUrl ?? '')
     setShortcutInput(settings.quickEntryShortcut ?? 'Alt+Space')
+    setSkydiveShortcutInput(settings.skydiveShortcut ?? 'CommandOrControl+Shift+Space')
     setVoiceUrl(settings.voiceEndpoint ?? '')
     setVoiceModel(settings.voiceModel ?? 'whisper-1')
-  }, [settings.proxyUrl, settings.quickEntryShortcut, settings.voiceEndpoint, settings.voiceModel])
+  }, [settings.proxyUrl, settings.quickEntryShortcut, settings.skydiveShortcut, settings.voiceEndpoint, settings.voiceModel])
 
   useEffect(() => {
     void call('speech.hasKey').then((r) => setHasSpeechKey(r.hasKey)).catch(() => undefined)
   }, [])
+
+  useEffect(() => {
+    void call('speech.status').then(setSpeechStatus).catch(() => undefined)
+  }, [settings.voiceMode, settings.voiceEndpoint, settings.voiceModel, hasSpeechKey, providers.length])
 
   return (
     <div className="settings-pane">
@@ -2163,7 +2469,123 @@ function SystemSection() {
             </button>
           </div>
         </div>
+
       </div>
+
+      {skydiveEnabled && (
+        <div className="settings-group">
+          <div className="settings-pane-head">
+            <h3>{ft('skydive.settingsTitle')}</h3>
+            <p>{ft('skydive.settingsHint')}</p>
+          </div>
+
+          <LiveModelSelectorRow />
+
+          <div className="setting-row">
+            <div className="setting-row-meta">
+              <strong>{ft('skydive.modeLabel')}</strong>
+              <span>
+                {(settings.skydiveMode ?? 'collaborate') === 'guide'
+                  ? ft('skydive.modeGuideHint')
+                  : ft('skydive.modeCollaborateHint')}
+              </span>
+            </div>
+            <div className="seg" role="radiogroup" aria-label={ft('skydive.modeLabel')}>
+              {(['collaborate', 'guide'] as const).map((m) => {
+                const activeMode: SkydiveMode = settings.skydiveMode === 'guide' ? 'guide' : 'collaborate'
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    role="radio"
+                    aria-checked={activeMode === m}
+                    className={`seg-btn${activeMode === m ? ' active' : ''}`}
+                    onClick={() =>
+                      void call('skydive.setMode', m)
+                        .then((st) => setState({ skydive: st }))
+                        .catch((err) => toast(errorMessage(err), 'error'))
+                    }
+                  >
+                    {m === 'guide' ? ft('skydive.modeGuide') : ft('skydive.modeCollaborate')}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-meta">
+              <strong>{ft('skydive.shortcutLabel')}</strong>
+              <span>{ft('skydive.shortcutHint')}</span>
+            </div>
+            <div className="row-actions">
+              <input
+                type="text"
+                className="input mono settings-code-input"
+                value={skydiveShortcutInput}
+                placeholder="CommandOrControl+Shift+Space"
+                onChange={(e) => setSkydiveShortcutInput(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-small"
+                onClick={() =>
+                  void updateSetting({ skydiveShortcut: skydiveShortcutInput.trim() }).then(() =>
+                    toast(ft('skydive.shortcutSaved')),
+                  )
+                }
+              >
+                {t('common.save')}
+              </button>
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-meta">
+              <strong>{ft('skydive.voiceAutoSendTitle')}</strong>
+              <span>{ft('skydive.voiceAutoSendDesc')}</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={settings.skydiveVoiceAutoSend !== false}
+                onChange={(e) => void updateSetting({ skydiveVoiceAutoSend: e.target.checked })}
+              />
+              <span />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-meta">
+              <strong>{ft('skydive.ttsTitle')}</strong>
+              <span>{ft('skydive.ttsDesc')}</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={Boolean(settings.skydiveTtsEnabled)}
+                onChange={(e) => void updateSetting({ skydiveTtsEnabled: e.target.checked })}
+              />
+              <span />
+            </label>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-meta">
+              <strong>{ft('skydive.somTitle')}</strong>
+              <span>{ft('skydive.somDesc')}</span>
+            </div>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={settings.skydiveSomOverlay !== false}
+                onChange={(e) => void updateSetting({ skydiveSomOverlay: e.target.checked })}
+              />
+              <span />
+            </label>
+          </div>
+        </div>
+      )}
 
       <div className="settings-group">
         <div className="settings-pane-head">
@@ -2182,11 +2604,33 @@ function SystemSection() {
             options={[
               { value: 'auto', label: t('voice.modes.auto') },
               { value: 'whisper', label: t('voice.modes.whisper') },
+              { value: 'multimodal', label: t('voice.modes.multimodal') },
               { value: 'system', label: t('voice.modes.system') },
             ]}
             onChange={(val) => void updateSetting({ voiceMode: val as VoiceMode })}
           />
         </div>
+
+        {speechStatus && (
+          <div className="setting-row">
+            <div className="setting-row-meta">
+              <strong>{t('voice.activeEngineLabel')}</strong>
+              <span className="mono">
+                {speechStatus.resolvedBackend === 'whisper'
+                  ? t('voice.activeEngineWhisper', {
+                      target: [speechStatus.providerName, speechStatus.model].filter(Boolean).join(' · ') || 'whisper-1',
+                    })
+                  : speechStatus.resolvedBackend === 'multimodal'
+                    ? t('voice.activeEngineCloud', {
+                        target: [speechStatus.providerName, speechStatus.model].filter(Boolean).join(' · '),
+                      })
+                    : speechStatus.resolvedBackend === 'windows-speech'
+                      ? t('voice.activeEngineSystem')
+                      : t('voice.activeEngineNone')}
+              </span>
+            </div>
+          </div>
+        )}
 
         <div className="setting-row">
           <div className="setting-row-meta">

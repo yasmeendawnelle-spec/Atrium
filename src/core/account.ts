@@ -1,16 +1,15 @@
 // Atrium official account lifecycle, OAuth loopback login, and managed provider sync.
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import QRCode from 'qrcode'
 import {
   CATEGORY_DEFAULT_KEY_GROUPS,
   classifyModelSubscriptionCategory,
-  estimateModelUsageCostUsd,
   getCategoryPlan,
   getCategoryPlanById,
   getDefaultKeyGroupForModel,
   getNextMondayUtcIso,
-  isModelEligibleForCategorySubscription,
   isStagingOrigin,
   isUnfilteredDeepseekModel,
   isValidAvatarValue,
@@ -18,6 +17,7 @@ import {
   RELAYPULSE_PROD_ORIGIN,
   UNFILTERED_DEEPSEEK_GROUP_ID,
   UNFILTERED_DEEPSEEK_MODELS,
+  USER_SUBSCRIPTIONS_PAUSED,
 } from '../shared/relaypulse.ts'
 import type {
   CategorySubscriptionInfo,
@@ -32,6 +32,7 @@ import type {
   SubscriptionTierLevel,
   TokenUsage,
 } from '../shared/types.ts'
+import { tr } from './locale.ts'
 import { netFetch } from './net.ts'
 import { renderAtriumOAuthPage } from './oauth_page.ts'
 import { getSecret, secretKey, setSecret } from './secrets.ts'
@@ -72,6 +73,19 @@ interface PersistedAccount {
   lastSyncedAt?: number
 }
 
+interface RawServerCategorySubscription extends Partial<CategorySubscriptionInfo> {
+  plan_id?: string
+  price_cny?: number
+  remaining_percent?: number
+  used_percent?: number
+  days_remaining?: number | null
+  cycle_reset_at?: string | number
+  starts_at?: string | number
+  expires_at?: string | number
+  expires_at_formatted?: string | null
+  preferred_key_group?: string
+}
+
 interface PortalUserPayload {
   email?: string
   display_name?: string
@@ -98,7 +112,7 @@ interface PortalUserPayload {
     days_remaining?: number | null
     expires_at_formatted?: string | null
   } | null
-  subscriptions?: Partial<Record<SubscriptionCategory, Partial<CategorySubscriptionInfo>>>
+  subscriptions?: Partial<Record<SubscriptionCategory, RawServerCategorySubscription>>
 }
 
 function normalizeUnlockedGroups(raw: unknown): string[] {
@@ -119,6 +133,31 @@ function sanitizeUpstreamMessage(text: string): string {
     .replace(/RelayPulse/gi, 'Atrium')
 }
 
+// Messages thrown from more than one place.
+function notSignedInMessage(): string {
+  return tr('尚未登录 Atrium 账号', 'You are not signed in to an Atrium account.')
+}
+
+function sessionExpiredForPasswordMessage(): string {
+  return tr('会话已过期，请先重新验证登录再设置密码', 'Your session has expired. Sign in again before you set a password.')
+}
+
+function sessionExpiredForGroupMessage(): string {
+  return tr('会话已过期，请重新登录账号后再切换分组', 'Your session has expired. Sign in again before you switch key groups.')
+}
+
+function signInBeforeTopUpMessage(): string {
+  return tr('请先登录 Atrium 账号后再充值', 'Sign in to your Atrium account before you top up.')
+}
+
+function signInBeforeUnlockMessage(): string {
+  return tr('请先登录 Atrium 账号后再解锁该官方插件。', 'Sign in to your Atrium account before you unlock this official plugin.')
+}
+
+function orderNumberRequiredMessage(): string {
+  return tr('订单号不能为空', 'The order number is required.')
+}
+
 function normalizeOrigin(raw?: string): string {
   const clean = (raw || '').trim().replace(/\/+$/, '')
   if (!clean) return RELAYPULSE_DEFAULT_ORIGIN
@@ -135,7 +174,7 @@ function mapSubscription(raw: PortalUserPayload['subscription']): RelayPulseSubs
   if (!raw || !raw.active) return null
   return {
     tier: String(raw.tier || ''),
-    name: String(raw.name || '月度订阅'),
+    name: String(raw.name || tr('月度订阅', 'Monthly plan')),
     status: String(raw.status || 'active'),
     active: Boolean(raw.active),
     remainingPercent: Number(raw.remaining_percent ?? 100),
@@ -151,68 +190,76 @@ function formatDateYmd(iso: string): string {
   return new Date(ms).toISOString().slice(0, 10)
 }
 
+function toIsoTimestamp(raw: string | number | undefined, fallbackIso: string): string {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return new Date(raw).toISOString()
+  if (typeof raw === 'string' && raw.trim()) {
+    if (/^\d+$/.test(raw.trim())) return new Date(Number(raw.trim())).toISOString()
+    const ms = Date.parse(raw)
+    if (Number.isFinite(ms)) return new Date(ms).toISOString()
+  }
+  return fallbackIso
+}
+
 function normalizeCategorySubscription(
-  raw: Partial<CategorySubscriptionInfo> | undefined,
+  raw: RawServerCategorySubscription | undefined,
   nowMs = Date.now(),
 ): CategorySubscriptionInfo | null {
   if (!raw) return null
+  const rawPlanId = raw.planId || raw.plan_id
   const plan =
-    (raw.planId ? getCategoryPlanById(raw.planId) : undefined) ||
+    (rawPlanId ? getCategoryPlanById(rawPlanId) : undefined) ||
     (raw.category && raw.level ? getCategoryPlan(raw.category, raw.level) : undefined)
   if (!plan) return null
 
-  const startedAt = raw.startedAt && Number.isFinite(Date.parse(raw.startedAt))
-    ? raw.startedAt
-    : new Date(nowMs).toISOString()
-  const expiresAt = raw.expiresAt && Number.isFinite(Date.parse(raw.expiresAt))
-    ? raw.expiresAt
-    : new Date(nowMs + THIRTY_DAYS_MS).toISOString()
+  const startedAt = toIsoTimestamp(raw.startedAt ?? raw.starts_at, new Date(nowMs).toISOString())
+  const expiresAt = toIsoTimestamp(raw.expiresAt ?? raw.expires_at, new Date(nowMs + THIRTY_DAYS_MS).toISOString())
   const expiresMs = Date.parse(expiresAt)
-  const active = Number.isFinite(expiresMs) && expiresMs > nowMs
+  const active = raw.status !== 'expired' && Number.isFinite(expiresMs) && expiresMs > nowMs
 
-  let cycleResetAt = raw.cycleResetAt && Number.isFinite(Date.parse(raw.cycleResetAt))
-    ? raw.cycleResetAt
-    : getNextMondayUtcIso(nowMs)
-  let weeklyUsedUsd = Math.max(0, Number(raw.weeklyUsedUsd ?? 0) || 0)
+  let cycleResetAt = toIsoTimestamp(raw.cycleResetAt ?? raw.cycle_reset_at, getNextMondayUtcIso(nowMs))
   if (active && nowMs >= Date.parse(cycleResetAt)) {
-    weeklyUsedUsd = 0
     cycleResetAt = getNextMondayUtcIso(nowMs)
   }
 
-  const weeklyLimitUsd = Math.max(0.01, Number(raw.weeklyLimitUsd ?? plan.weeklyLimitUsd) || plan.weeklyLimitUsd)
-  const monthlyLimitUsd = Math.max(weeklyLimitUsd, Number(raw.monthlyLimitUsd ?? plan.monthlyLimitUsd) || plan.monthlyLimitUsd)
-  const monthlyUsedUsd = Math.max(weeklyUsedUsd, Number(raw.monthlyUsedUsd ?? weeklyUsedUsd) || 0)
-  const rawUsedPct = Math.min(100, Math.max(0, (weeklyUsedUsd / weeklyLimitUsd) * 100))
-  const usedPercent = Math.round(rawUsedPct)
-  const remainingPercent = Math.max(0, 100 - usedPercent)
-  const daysRemaining = active ? Math.max(1, Math.ceil((expiresMs - nowMs) / 86_400_000)) : 0
+  const rawRem = raw.remainingPercent ?? raw.remaining_percent
+  const rawUsed = raw.usedPercent ?? raw.used_percent
+  const remainingPercent = active
+    ? (typeof rawRem === 'number' && Number.isFinite(rawRem)
+        ? Math.max(0, Math.min(100, Math.round(rawRem)))
+        : typeof rawUsed === 'number' && Number.isFinite(rawUsed)
+          ? Math.max(0, Math.min(100, Math.round(100 - rawUsed)))
+          : 100)
+    : 0
+  const usedPercent = Math.max(0, 100 - remainingPercent)
+  const rawDays = raw.daysRemaining ?? raw.days_remaining
+  const daysRemaining = active
+    ? (typeof rawDays === 'number' && Number.isFinite(rawDays)
+        ? Math.max(1, Math.round(rawDays))
+        : Math.max(1, Math.ceil((expiresMs - nowMs) / 86_400_000)))
+    : 0
 
   return {
     category: plan.category,
     level: plan.level,
     planId: plan.id,
-    name: plan.name,
+    name: raw.name || plan.name,
     status: active ? 'active' : 'expired',
     active,
-    priceCny: plan.priceCny,
-    weeklyLimitUsd,
-    weeklyUsedUsd: Math.round(weeklyUsedUsd * 1_000_000) / 1_000_000,
-    monthlyLimitUsd,
-    monthlyUsedUsd: Math.round(monthlyUsedUsd * 1_000_000) / 1_000_000,
+    priceCny: Number(raw.priceCny ?? raw.price_cny ?? plan.priceCny) || plan.priceCny,
     remainingPercent,
     usedPercent,
     daysRemaining,
     cycleResetAt,
     startedAt,
     expiresAt,
-    expiresAtFormatted: formatDateYmd(expiresAt),
-    preferredKeyGroup: plan.preferredKeyGroup,
-    source: raw.source === 'remote' ? 'remote' : 'atrium',
+    expiresAtFormatted: raw.expiresAtFormatted || (raw.expires_at_formatted ? raw.expires_at_formatted.slice(0, 10) : formatDateYmd(expiresAt)),
+    preferredKeyGroup: raw.preferredKeyGroup || raw.preferred_key_group || plan.preferredKeyGroup,
+    source: raw.source === 'atrium' ? 'atrium' : 'remote',
   }
 }
 
 function normalizeCategorySubscriptionsMap(
-  raw: (Partial<Record<SubscriptionCategory, Partial<CategorySubscriptionInfo>>> & { domestic?: Partial<CategorySubscriptionInfo> }) | undefined,
+  raw: (Partial<Record<SubscriptionCategory, RawServerCategorySubscription>> & { domestic?: RawServerCategorySubscription }) | undefined,
   nowMs = Date.now(),
 ): Partial<Record<SubscriptionCategory, CategorySubscriptionInfo>> | undefined {
   if (!raw) return undefined
@@ -228,7 +275,7 @@ function normalizeCategorySubscriptionsMap(
   // Migrate legacy combined 'domestic' entry to 'deepseek' smoothly if no explicit 'deepseek' exists.
   if (!out.deepseek && raw.domestic) {
     const legacyDomestic = raw.domestic
-    const migratedPlanId = legacyDomestic.level === 'pro' ? 'deepseek_pro' : 'deepseek_standard'
+    const migratedPlanId = legacyDomestic.level === 'max' ? 'deepseek_max' : legacyDomestic.level === 'pro' ? 'deepseek_pro' : 'deepseek_standard'
     const normalized = normalizeCategorySubscription({ ...legacyDomestic, category: 'deepseek', planId: migratedPlanId }, nowMs)
     if (normalized) {
       out.deepseek = normalized
@@ -243,7 +290,14 @@ function formatDisplayName(user: PortalUserPayload, fallbackEmail?: string): str
   if (user.oauth_username) return user.oauth_username
   const email = user.email || fallbackEmail
   if (email && !email.endsWith('@oauth.rpulse.local')) return email
-  return email ? 'OAuth 用户' : undefined
+  return email ? tr('OAuth 用户', 'OAuth user') : undefined
+}
+
+function safeStateEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8')
+  const bufB = Buffer.from(b, 'utf8')
+  if (bufA.length !== bufB.length) return false
+  return timingSafeEqual(bufA, bufB)
 }
 
 export class RelayPulseAccountManager {
@@ -254,6 +308,21 @@ export class RelayPulseAccountManager {
   private onChange: (state: RelayPulseAccountState) => void
   private isFeatureEnabled?: (feature: PluginFeatureId) => boolean
   private state: PersistedAccount = { origin: RELAYPULSE_DEFAULT_ORIGIN, connected: false }
+  private keyGroupLock: Promise<void> = Promise.resolve()
+
+  private withKeyGroupLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.keyGroupLock
+    let release!: () => void
+    this.keyGroupLock = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    return prev
+      .catch(() => undefined)
+      .then(fn)
+      .finally(() => {
+        release()
+      })
+  }
 
   constructor(opts: {
     dir: string
@@ -354,7 +423,12 @@ export class RelayPulseAccountManager {
     const nextOrigin = normalizeOrigin(rawOrigin)
     if (isStagingOrigin(nextOrigin)) {
       if (!options?.acceptStagingRisk && !this.state.stagingAgreementAccepted) {
-        throw new Error('切换到测试线路前，必须先阅读并同意《测试线路不稳定及费率风险协议》')
+        throw new Error(
+          tr(
+            '切换到测试线路前，必须先阅读并同意《测试线路不稳定及费率风险协议》',
+            'Read and accept the Staging Instability & Billing Risk Agreement before you switch to Staging.',
+          ),
+        )
       }
       this.state.stagingAgreementAccepted = true
       this.state.stagingAgreementAcceptedAt = Date.now()
@@ -369,19 +443,30 @@ export class RelayPulseAccountManager {
 
   private async requestJson<T>(
     path: string,
-    init: { method?: string; body?: unknown; token?: string | null } = {},
+    init: { method?: string; body?: unknown; token?: string | null; timeoutMs?: number } = {},
   ): Promise<{ status: number; data: T & { error?: string; message?: string } }> {
     const url = `${this.state.origin}${path}`
-    const headers: Record<string, string> = {}
+    const headers: Record<string, string> = {
+      'x-atrium-client': 'atrium-desktop',
+    }
     if (init.body !== undefined) headers['content-type'] = 'application/json'
     if (init.token) headers['authorization'] = `Bearer ${init.token}`
-    const res = await netFetch(url, {
-      method: init.method ?? 'GET',
-      headers,
-      ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-    })
-    const data = (await res.json().catch(() => ({}))) as T & { error?: string; message?: string }
-    return { status: res.status, data }
+    const timeoutMs = init.timeoutMs ?? 15_000
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(new DOMException('Request timed out.', 'TimeoutError')), timeoutMs)
+    timer.unref?.()
+    try {
+      const res = await netFetch(url, {
+        method: init.method ?? 'GET',
+        headers,
+        signal: ac.signal,
+        ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+      })
+      const data = (await res.json().catch(() => ({}))) as T & { error?: string; message?: string }
+      return { status: res.status, data }
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   async sendCode(email: string): Promise<{ ok: boolean; message: string }> {
@@ -391,9 +476,16 @@ export class RelayPulseAccountManager {
       body: { email: clean },
     })
     if (status >= 400) {
-      throw new Error(sanitizeUpstreamMessage(data.error || data.message || `发送验证码失败 (${status})`))
+      throw new Error(
+        sanitizeUpstreamMessage(
+          data.error || data.message || tr(`发送验证码失败 (${status})`, `Could not send the code (${status})`),
+        ),
+      )
     }
-    return { ok: true, message: sanitizeUpstreamMessage(data.message || '验证码已发送，请查收邮件') }
+    return {
+      ok: true,
+      message: sanitizeUpstreamMessage(data.message || tr('验证码已发送，请查收邮件', 'Code sent. Check your email.')),
+    }
   }
 
   async loginEmail(req: {
@@ -410,7 +502,7 @@ export class RelayPulseAccountManager {
         const newPwd = req.newPassword.trim()
         if (newPwd) {
           if (newPwd.length < 6 || newPwd.length > 128) {
-            throw new Error('登录密码长度需为 6 至 128 位')
+            throw new Error(tr('登录密码长度需为 6 至 128 位', 'The password must be 6 to 128 characters.'))
           }
           payload.new_password = newPwd
         }
@@ -427,7 +519,9 @@ export class RelayPulseAccountManager {
     }>(endpoint, { method: 'POST', body: payload })
 
     if (status >= 400 || !data.user || !data.token) {
-      throw new Error(sanitizeUpstreamMessage(data.error || data.message || `登录失败 (${status})`))
+      throw new Error(
+        sanitizeUpstreamMessage(data.error || data.message || tr(`登录失败 (${status})`, `Sign-in failed (${status})`)),
+      )
     }
     return this.applyLoginResult(data.user, data.token, data.session_expires_at, true)
   }
@@ -440,10 +534,10 @@ export class RelayPulseAccountManager {
     const cleanEmail = req.email.trim().toLowerCase()
     const cleanCode = req.code.trim()
     const cleanPwd = req.newPassword.trim()
-    if (!cleanEmail) throw new Error('请输入邮箱地址')
-    if (!cleanCode) throw new Error('请输入 6 位验证码')
+    if (!cleanEmail) throw new Error(tr('请输入邮箱地址', 'Enter your email address.'))
+    if (!cleanCode) throw new Error(tr('请输入 6 位验证码', 'Enter the 6-digit code.'))
     if (cleanPwd.length < 6 || cleanPwd.length > 128) {
-      throw new Error('新密码长度需为 6 至 128 位')
+      throw new Error(tr('新密码长度需为 6 至 128 位', 'The new password must be 6 to 128 characters.'))
     }
 
     const { status, data } = await this.requestJson<{
@@ -458,12 +552,16 @@ export class RelayPulseAccountManager {
     })
 
     if (status >= 400 || !data.user || !data.token) {
-      throw new Error(sanitizeUpstreamMessage(data.error || data.message || `重置密码失败 (${status})`))
+      throw new Error(
+        sanitizeUpstreamMessage(
+          data.error || data.message || tr(`重置密码失败 (${status})`, `Could not reset the password (${status})`),
+        ),
+      )
     }
     const state = await this.applyLoginResult(data.user, data.token, data.session_expires_at, true)
     return {
       ok: true,
-      message: sanitizeUpstreamMessage(data.message || '密码设置成功，已自动登录'),
+      message: sanitizeUpstreamMessage(data.message || tr('密码设置成功，已自动登录', 'Password set. You are signed in.')),
       state,
     }
   }
@@ -473,20 +571,20 @@ export class RelayPulseAccountManager {
     newPassword: string
   }): Promise<{ ok: boolean; message: string; state: RelayPulseAccountState }> {
     if (!this.isConnected()) {
-      throw new Error('请先登录 Atrium 账号后再设置密码')
+      throw new Error(tr('请先登录 Atrium 账号后再设置密码', 'Sign in to your Atrium account before you set a password.'))
     }
     const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
     if (!token) {
       this.state.sessionValid = false
       await this.persist()
-      throw new Error('会话已过期，请先重新验证登录再设置密码')
+      throw new Error(sessionExpiredForPasswordMessage())
     }
     const cleanPwd = req.newPassword.trim()
     if (cleanPwd.length < 6 || cleanPwd.length > 128) {
-      throw new Error('新密码长度需为 6 至 128 位')
+      throw new Error(tr('新密码长度需为 6 至 128 位', 'The new password must be 6 to 128 characters.'))
     }
     if (this.state.hasPassword && !req.oldPassword) {
-      throw new Error('请输入当前原密码')
+      throw new Error(tr('请输入当前原密码', 'Enter your current password.'))
     }
 
     const { status, data } = await this.requestJson<{ success?: boolean; message?: string }>(
@@ -504,28 +602,35 @@ export class RelayPulseAccountManager {
     if (status === 401) {
       this.state.sessionValid = false
       await this.persist()
-      throw new Error('会话已过期，请先重新验证登录再设置密码')
+      throw new Error(sessionExpiredForPasswordMessage())
     }
     if (status >= 400 || data.success === false) {
-      throw new Error(sanitizeUpstreamMessage(data.error || data.message || `保存密码失败 (${status})`))
+      throw new Error(
+        sanitizeUpstreamMessage(
+          data.error || data.message || tr(`保存密码失败 (${status})`, `Could not save the password (${status})`),
+        ),
+      )
     }
 
     this.state.hasPassword = true
     await this.persist()
     return {
       ok: true,
-      message: sanitizeUpstreamMessage(data.message || '登录密码已保存'),
+      message: sanitizeUpstreamMessage(data.message || tr('登录密码已保存', 'Password saved.')),
       state: this.getState(),
     }
   }
 
   async oauthStart(provider: 'google' | 'github', timeoutMs = 180_000): Promise<RelayPulseOAuthResult> {
+    const expectedState = randomBytes(32).toString('hex')
     let resolveCb: (q: URLSearchParams) => void = () => undefined
     let rejectCb: (err: Error) => void = () => undefined
     const callbackPromise = new Promise<URLSearchParams>((resolve, reject) => {
       resolveCb = resolve
       rejectCb = reject
     })
+    // Prevent spurious unhandledRejection if the callback rejects before openExternal resolves.
+    callbackPromise.catch(() => undefined)
 
     const server = createServer((req, res) => {
       const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -534,15 +639,34 @@ export class RelayPulseAccountManager {
         res.end('Not found')
         return
       }
-      const providerLabel = provider === 'google' ? 'Google 账号登录' : 'GitHub 账号登录'
-      const errParam = reqUrl.searchParams.get('error')
-      if (errParam) {
-        res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' })
+      const providerName = provider === 'google' ? 'Google' : 'GitHub'
+      const providerLabel = tr(`${providerName} 账号登录`, `${providerName} sign-in`)
+      const returnedState = reqUrl.searchParams.get('state')
+      if (!returnedState || !safeStateEqual(returnedState, expectedState)) {
+        res.writeHead(400, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
         res.end(
           renderAtriumOAuthPage({
             ok: false,
-            title: '授权未完成',
-            heading: '本次登录授权未完成',
+            title: tr('安全校验失败', 'Security check failed'),
+            heading: tr('登录状态校验未通过', 'OAuth state verification failed'),
+            message: tr(
+              '回调缺少或包含无效的安全校验参数，请返回 Atrium 重新发起登录。',
+              'Missing or invalid OAuth state parameter. Return to Atrium and start the sign-in again.',
+            ),
+            providerLabel,
+          }),
+        )
+        rejectCb(new Error(tr('OAuth 状态校验失败', 'OAuth state mismatch.')))
+        return
+      }
+      const errParam = reqUrl.searchParams.get('error')
+      if (errParam) {
+        res.writeHead(400, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(
+          renderAtriumOAuthPage({
+            ok: false,
+            title: tr('授权未完成', 'Authorization not completed'),
+            heading: tr('本次登录授权未完成', 'This sign-in was not authorized'),
             message: errParam,
             providerLabel,
           }),
@@ -551,13 +675,13 @@ export class RelayPulseAccountManager {
         return
       }
       if (reqUrl.searchParams.get('pending_token')) {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
         res.end(
           renderAtriumOAuthPage({
             ok: true,
-            title: '请返回 Atrium',
-            heading: '授权验证通过',
-            message: '请回到 Atrium 完成最后一步确认。',
+            title: tr('请返回 Atrium', 'Return to Atrium'),
+            heading: tr('授权验证通过', 'Authorization verified'),
+            message: tr('请回到 Atrium 完成最后一步确认。', 'Go back to Atrium to finish the last step.'),
             providerLabel,
           }),
         )
@@ -565,26 +689,29 @@ export class RelayPulseAccountManager {
         return
       }
       if (!reqUrl.searchParams.get('code')) {
-        res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' })
+        res.writeHead(400, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
         res.end(
           renderAtriumOAuthPage({
             ok: false,
-            title: '缺少授权码',
-            heading: '未能读取到授权凭证',
-            message: '请返回 Atrium 重新点击登录授权。',
+            title: tr('缺少授权码', 'Missing authorization code'),
+            heading: tr('未能读取到授权凭证', 'No authorization code was received'),
+            message: tr('请返回 Atrium 重新点击登录授权。', 'Go back to Atrium and start the sign-in again.'),
             providerLabel,
           }),
         )
-        rejectCb(new Error('未收到有效授权码'))
+        rejectCb(new Error(tr('未收到有效授权码', 'No valid authorization code was received.')))
         return
       }
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
       res.end(
         renderAtriumOAuthPage({
           ok: true,
-          title: '登录成功',
-          heading: '欢迎来到 Atrium',
-          message: `已通过 ${provider === 'google' ? 'Google' : 'GitHub'} 完成登录与账号就绪，现在可以关闭此页面。`,
+          title: tr('登录成功', 'Signed in'),
+          heading: tr('欢迎来到 Atrium', 'Welcome to Atrium'),
+          message: tr(
+            `已通过 ${providerName} 完成登录与账号就绪，现在可以关闭此页面。`,
+            `You are signed in with ${providerName} and your account is ready. You can close this page.`,
+          ),
           providerLabel,
         }),
       )
@@ -600,13 +727,13 @@ export class RelayPulseAccountManager {
     })
 
     const timer = setTimeout(() => {
-      rejectCb(new Error('浏览器授权超时，请重试。'))
+      rejectCb(new Error(tr('浏览器授权超时，请重试。', 'Browser authorization timed out. Try again.')))
     }, timeoutMs)
 
     try {
       const port = (server.address() as { port: number }).port
       const redirectUri = `http://127.0.0.1:${port}/oauth/callback`
-      const startUrl = `${this.state.origin}/api/auth/oauth/${provider}?mode=desktop&redirect_uri=${encodeURIComponent(redirectUri)}`
+      const startUrl = `${this.state.origin}/api/auth/oauth/${provider}?mode=desktop&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(expectedState)}`
       await this.openExternal(startUrl)
 
       const params = await callbackPromise
@@ -629,7 +756,13 @@ export class RelayPulseAccountManager {
       }>('/api/auth/oauth/exchange', { method: 'POST', body: { code } })
 
       if (status >= 400 || !data.user || !data.token) {
-        throw new Error(sanitizeUpstreamMessage(data.error || data.message || `OAuth 换取会话失败 (${status})`))
+        throw new Error(
+          sanitizeUpstreamMessage(
+            data.error ||
+              data.message ||
+              tr(`OAuth 换取会话失败 (${status})`, `Could not finish the OAuth sign-in (${status})`),
+          ),
+        )
       }
       const state = await this.applyLoginResult(data.user, data.token, data.session_expires_at, true)
       void this.focusApp?.().catch(() => undefined)
@@ -655,7 +788,11 @@ export class RelayPulseAccountManager {
       },
     })
     if (status >= 400 || !data.user || !data.token) {
-      throw new Error(sanitizeUpstreamMessage(data.error || data.message || `绑定邮箱失败 (${status})`))
+      throw new Error(
+        sanitizeUpstreamMessage(
+          data.error || data.message || tr(`绑定邮箱失败 (${status})`, `Could not link the email (${status})`),
+        ),
+      )
     }
     return this.applyLoginResult(data.user, data.token, data.session_expires_at, true)
   }
@@ -674,11 +811,10 @@ export class RelayPulseAccountManager {
     }
 
     const apiKey = user.apiKey || (await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))) || ''
-    const remoteSubs = normalizeCategorySubscriptionsMap(user.subscriptions)
-    const mergedSubs = normalizeCategorySubscriptionsMap({
-      ...(this.state.subscriptions ?? {}),
-      ...(remoteSubs ?? {}),
-    })
+    const mergedSubs =
+      user.subscriptions !== undefined
+        ? normalizeCategorySubscriptionsMap(user.subscriptions)
+        : normalizeCategorySubscriptionsMap(this.state.subscriptions)
     const nextRemoteAvatar = user.avatar !== undefined ? (user.avatar ?? null) : (this.state.remoteAvatar ?? null)
     const nextAvatar = this.state.avatarCustom
       ? (this.state.avatar ?? null)
@@ -718,9 +854,13 @@ export class RelayPulseAccountManager {
   }
 
   private async fetchModelsWithKey(apiKey: string): Promise<string[]> {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(new DOMException('Model list request timed out.', 'TimeoutError')), 12_000)
+    timer.unref?.()
     try {
       const res = await netFetch(`${this.state.origin}/v1/models`, {
         headers: { authorization: `Bearer ${apiKey}` },
+        signal: ac.signal,
       })
       if (!res.ok) return this.state.availableModels ?? []
       const body = (await res.json()) as { data?: Array<{ id?: string }> }
@@ -730,6 +870,8 @@ export class RelayPulseAccountManager {
       return Array.from(new Set(ids)).slice(0, 120)
     } catch {
       return this.state.availableModels ?? []
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -737,7 +879,7 @@ export class RelayPulseAccountManager {
     try {
       const { status, data } = await this.requestJson<{ success?: boolean; item?: { group?: string } }>(
         '/api/user/keys/default',
-        { method: 'PATCH', body: { group }, token },
+        { method: 'PATCH', body: { group }, token, timeoutMs: 6_000 },
       )
       if (status === 401) {
         this.state.sessionValid = false
@@ -754,41 +896,43 @@ export class RelayPulseAccountManager {
   }
 
   private async fetchAllDefaultCategoryModels(apiKey: string, restoreModel?: string): Promise<string[]> {
-    const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
-    if (!token) return this.fetchModelsWithKey(apiKey)
+    return this.withKeyGroupLock(async () => {
+      const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
+      if (!token) return this.fetchModelsWithKey(apiKey)
 
-    const defaultGroups = Array.from(
-      new Set([
-        CATEGORY_DEFAULT_KEY_GROUPS.gpt,
-        CATEGORY_DEFAULT_KEY_GROUPS.claude,
-        CATEGORY_DEFAULT_KEY_GROUPS.gemini,
-        CATEGORY_DEFAULT_KEY_GROUPS.deepseek,
-        CATEGORY_DEFAULT_KEY_GROUPS.zhipu,
-        CATEGORY_DEFAULT_KEY_GROUPS.kimi,
-      ]),
-    )
-    const restoreGroup =
-      (restoreModel ? getDefaultKeyGroupForModel(restoreModel) : null) ||
-      (this.state.keyGroup && this.state.keyGroup !== 'gpt' ? this.state.keyGroup : CATEGORY_DEFAULT_KEY_GROUPS.gpt)
+      const defaultGroups = Array.from(
+        new Set([
+          CATEGORY_DEFAULT_KEY_GROUPS.gpt,
+          CATEGORY_DEFAULT_KEY_GROUPS.claude,
+          CATEGORY_DEFAULT_KEY_GROUPS.gemini,
+          CATEGORY_DEFAULT_KEY_GROUPS.deepseek,
+          CATEGORY_DEFAULT_KEY_GROUPS.zhipu,
+          CATEGORY_DEFAULT_KEY_GROUPS.kimi,
+        ]),
+      )
+      const restoreGroup =
+        (restoreModel ? getDefaultKeyGroupForModel(restoreModel) : null) ||
+        (this.state.keyGroup && this.state.keyGroup !== 'gpt' ? this.state.keyGroup : CATEGORY_DEFAULT_KEY_GROUPS.gpt)
 
-    const aggregated: string[] = []
-    const seen = new Set<string>()
-    for (const group of defaultGroups) {
-      const switched = await this.patchDefaultGroupQuietly(group, token)
-      if (!switched) continue
-      const list = await this.fetchModelsWithKey(apiKey)
-      for (const id of list) {
-        if (!seen.has(id)) {
-          seen.add(id)
-          aggregated.push(id)
+      const aggregated: string[] = []
+      const seen = new Set<string>()
+      for (const group of defaultGroups) {
+        const switched = await this.patchDefaultGroupQuietly(group, token)
+        if (!switched) continue
+        const list = await this.fetchModelsWithKey(apiKey)
+        for (const id of list) {
+          if (!seen.has(id)) {
+            seen.add(id)
+            aggregated.push(id)
+          }
         }
       }
-    }
-    if (restoreGroup) {
-      await this.patchDefaultGroupQuietly(restoreGroup, token)
-    }
-    if (aggregated.length > 0) return aggregated.slice(0, 160)
-    return this.fetchModelsWithKey(apiKey)
+      if (restoreGroup) {
+        await this.patchDefaultGroupQuietly(restoreGroup, token)
+      }
+      if (aggregated.length > 0) return aggregated.slice(0, 160)
+      return this.fetchModelsWithKey(apiKey)
+    })
   }
 
   private async syncManagedProvider(
@@ -907,7 +1051,7 @@ export class RelayPulseAccountManager {
       }
     }
 
-    // Fallback to API-key usage endpoint so balance stays visible even after 24h portal session expires
+    // Fallback to API-key usage endpoint via Authorization: Bearer header so secrets never appear in URL query logs
     const apiKey = await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))
     if (apiKey) {
       const { status, data } = await this.requestJson<{
@@ -917,7 +1061,7 @@ export class RelayPulseAccountManager {
         has_password?: boolean
         unlocked_groups?: string[]
         subscription?: PortalUserPayload['subscription']
-      }>(`/api/user/usage?key=${encodeURIComponent(apiKey)}`)
+      }>('/api/user/usage', { token: apiKey })
       if (status === 200) {
         this.state = {
           ...this.state,
@@ -942,18 +1086,18 @@ export class RelayPulseAccountManager {
 
   async syncModels(replaceModels = true): Promise<RelayPulseAccountState> {
     const apiKey = await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))
-    if (!apiKey) throw new Error('尚未登录 Atrium 账号')
+    if (!apiKey) throw new Error(notSignedInMessage())
     await this.syncManagedProvider(apiKey, false, replaceModels, true)
     return this.getState()
   }
 
   async redeem(cardCode: string): Promise<{ ok: boolean; message: string; state: RelayPulseAccountState }> {
     const clean = cardCode.trim()
-    if (!clean) throw new Error('请输入卡密')
+    if (!clean) throw new Error(tr('请输入卡密', 'Enter a top-up code.'))
     const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
     const apiKey = await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))
     const authToken = token || apiKey
-    if (!authToken) throw new Error('请先登录账号')
+    if (!authToken) throw new Error(tr('请先登录账号', 'Sign in first.'))
 
     const { status, data } = await this.requestJson<{ success?: boolean; message?: string }>('/api/user/redeem', {
       method: 'POST',
@@ -961,10 +1105,16 @@ export class RelayPulseAccountManager {
       token: authToken,
     })
     if (status >= 400) {
-      throw new Error(sanitizeUpstreamMessage(data.error || data.message || `兑换失败 (${status})`))
+      throw new Error(
+        sanitizeUpstreamMessage(data.error || data.message || tr(`兑换失败 (${status})`, `Redeem failed (${status})`)),
+      )
     }
     const nextState = await this.refresh()
-    return { ok: true, message: sanitizeUpstreamMessage(data.message || '兑换成功！'), state: nextState }
+    return {
+      ok: true,
+      message: sanitizeUpstreamMessage(data.message || tr('兑换成功！', 'Code redeemed.')),
+      state: nextState,
+    }
   }
 
   private async fetchRemoteImageAsDataUrl(rawUrl: string): Promise<string | null> {
@@ -1015,31 +1165,66 @@ export class RelayPulseAccountManager {
       if (fetched) return fetched
     }
 
-    throw new Error('生成收款二维码失败，请稍后重试')
+    throw new Error(tr('生成收款二维码失败，请稍后重试', 'Could not create the payment QR code. Try again later.'))
   }
 
   async createRechargeOrder(req: RechargeCreateOrderRequest): Promise<RechargeOrderInfo> {
     if (!this.isConnected()) {
-      throw new Error('请先登录 Atrium 账号后再充值')
+      throw new Error(signInBeforeTopUpMessage())
     }
     const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
     const apiKey = await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))
     const authToken = token || apiKey
     if (!authToken) {
-      throw new Error('请先登录 Atrium 账号后再充值')
+      throw new Error(signInBeforeTopUpMessage())
     }
 
     const payChannel = req.payChannel === 'alipay' ? 'alipay' : 'wxpay'
-    const cny = Number(req.amountCny)
-    if (!Number.isFinite(cny) || cny < 1 || cny > 50_000) {
-      throw new Error('充值金额需在 ¥1 ~ ¥50,000 之间')
-    }
-    const roundedCny = Math.round(cny * 100) / 100
+    const isSubOrder =
+      req.orderType === 'subscription' || Boolean(req.planId) || Boolean(req.category && req.level)
 
-    const body: Record<string, unknown> = {
-      pay_type: 'standard',
-      pay_channel: payChannel,
-      amount_cny: roundedCny,
+    let body: Record<string, unknown>
+    let expectedAmountCny: number
+    let resolvedPlanId: string | undefined
+    let resolvedPlanName: string | undefined
+
+    if (isSubOrder) {
+      if (USER_SUBSCRIPTIONS_PAUSED) {
+        throw new Error(
+          tr(
+            '月度订阅功能当前已暂停开通与续订，请使用账户余额按量调用。',
+            'Subscriptions are currently paused for new sign-ups and renewals. Please use your wallet balance.',
+          ),
+        )
+      }
+      const plan =
+        (req.planId ? getCategoryPlanById(req.planId) : undefined) ||
+        (req.category && req.level ? getCategoryPlan(req.category, req.level) : undefined)
+      if (!plan) {
+        throw new Error(tr('无效的订阅套餐', 'Invalid subscription plan.'))
+      }
+      resolvedPlanId = plan.id
+      resolvedPlanName = plan.name
+      expectedAmountCny = plan.priceCny
+      body = {
+        pay_type: 'subscription',
+        plan_id: plan.id,
+        sub_tier: plan.id,
+        category: plan.category,
+        level: plan.level,
+        pay_channel: payChannel,
+      }
+    } else {
+      const cny = Number(req.amountCny)
+      if (!Number.isFinite(cny) || cny < 1 || cny > 50_000) {
+        throw new Error(tr('充值金额需在 ¥1 ~ ¥50,000 之间', 'The top-up amount must be between ¥1 and ¥50,000.'))
+      }
+      expectedAmountCny = Math.round(cny * 100) / 100
+      body = {
+        pay_type: 'standard',
+        pay_channel: payChannel,
+        amount_cny: expectedAmountCny,
+      }
     }
 
     const { status, data } = await this.requestJson<{
@@ -1066,12 +1251,22 @@ export class RelayPulseAccountManager {
     })
 
     if (status >= 400 || data.success === false) {
-      throw new Error(sanitizeUpstreamMessage(data.error || data.message || `创建充值订单失败 (${status})`))
+      throw new Error(
+        sanitizeUpstreamMessage(
+          data.error ||
+            data.message ||
+            (isSubOrder
+              ? tr(`创建订阅支付订单失败 (${status})`, `Could not create the subscription payment order (${status})`)
+              : tr(`创建充值订单失败 (${status})`, `Could not create the top-up order (${status})`)),
+        ),
+      )
     }
 
     const outTradeNo = String(data.out_trade_no || data.order_id || '').trim()
     if (!outTradeNo) {
-      throw new Error('创建充值订单失败：未返回订单号')
+      throw new Error(
+        tr('创建支付订单失败：未返回订单号', 'Could not create the payment order: no order number came back.'),
+      )
     }
 
     const qrImageDataUrl = await this.resolveQrImageDataUrl({
@@ -1088,8 +1283,11 @@ export class RelayPulseAccountManager {
 
     return {
       outTradeNo,
-      amountCny: Number(data.amount_cny ?? data.pay_cny ?? roundedCny),
-      payCny: Number(data.pay_cny ?? data.amount_cny ?? roundedCny),
+      orderType: isSubOrder ? 'subscription' : 'standard',
+      ...(resolvedPlanId ? { planId: resolvedPlanId } : {}),
+      ...(resolvedPlanName ? { planName: resolvedPlanName } : {}),
+      amountCny: Number(data.amount_cny ?? data.pay_cny ?? expectedAmountCny),
+      payCny: Number(data.pay_cny ?? data.amount_cny ?? expectedAmountCny),
       ...(Number.isFinite(Number(data.exchange_rate)) ? { exchangeRate: Number(data.exchange_rate) } : {}),
       qrImageDataUrl,
       payMode,
@@ -1103,7 +1301,7 @@ export class RelayPulseAccountManager {
 
   async checkRechargeOrder(outTradeNo: string): Promise<RechargeOrderStatusResult> {
     const clean = outTradeNo.trim()
-    if (!clean) throw new Error('订单号不能为空')
+    if (!clean) throw new Error(orderNumberRequiredMessage())
     const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
     const apiKey = await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))
     const authToken = token || apiKey
@@ -1120,7 +1318,11 @@ export class RelayPulseAccountManager {
       return { outTradeNo: clean, paid: false, status: 'expired' }
     }
     if (status >= 400) {
-      throw new Error(sanitizeUpstreamMessage(data.error || data.message || `查询订单状态失败 (${status})`))
+      throw new Error(
+        sanitizeUpstreamMessage(
+          data.error || data.message || tr(`查询订单状态失败 (${status})`, `Could not check the order status (${status})`),
+        ),
+      )
     }
 
     const paid = Boolean(data.paid || data.status === 'paid')
@@ -1156,7 +1358,7 @@ export class RelayPulseAccountManager {
 
   async reportRechargePaid(outTradeNo: string): Promise<{ ok: boolean; message: string }> {
     const clean = outTradeNo.trim()
-    if (!clean) throw new Error('订单号不能为空')
+    if (!clean) throw new Error(orderNumberRequiredMessage())
     const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
     const apiKey = await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))
     const authToken = token || apiKey
@@ -1167,37 +1369,52 @@ export class RelayPulseAccountManager {
       token: authToken,
     })
     if (status >= 400 || data.success === false) {
-      throw new Error(sanitizeUpstreamMessage(data.error || data.message || `提交付款确认失败 (${status})`))
+      throw new Error(
+        sanitizeUpstreamMessage(
+          data.error ||
+            data.message ||
+            tr(`提交付款确认失败 (${status})`, `Could not send the payment confirmation (${status})`),
+        ),
+      )
     }
     return {
       ok: true,
-      message: sanitizeUpstreamMessage(data.message || '已提交付款核账请求，系统正在确认入账'),
+      message: sanitizeUpstreamMessage(
+        data.message ||
+          tr('已提交付款核账请求，系统正在确认入账', 'Payment confirmation sent. The deposit is being checked.'),
+      ),
     }
   }
 
   async setKeyGroup(group: string): Promise<RelayPulseAccountState> {
-    const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
-    if (!token) throw new Error('会话已过期，请重新登录账号后再切换分组')
-    const { status, data } = await this.requestJson<{ success?: boolean; item?: { group?: string } }>(
-      '/api/user/keys/default',
-      { method: 'PATCH', body: { group }, token },
-    )
-    if (status === 401) {
-      this.state.sessionValid = false
-      await this.persist()
-      throw new Error('会话已过期，请重新登录账号后再切换分组')
-    }
-    if (status >= 400) {
-      throw new Error(sanitizeUpstreamMessage(data.error || data.message || `切换分组失败 (${status})`))
-    }
-    this.state.keyGroup = data.item?.group || group
-    const apiKey = await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))
-    if (apiKey) {
-      await this.syncManagedProvider(apiKey, false, true, false).catch(() => this.persist())
-    } else {
-      await this.persist()
-    }
-    return this.getState()
+    return this.withKeyGroupLock(async () => {
+      const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
+      if (!token) throw new Error(sessionExpiredForGroupMessage())
+      const { status, data } = await this.requestJson<{ success?: boolean; item?: { group?: string } }>(
+        '/api/user/keys/default',
+        { method: 'PATCH', body: { group }, token },
+      )
+      if (status === 401) {
+        this.state.sessionValid = false
+        await this.persist()
+        throw new Error(sessionExpiredForGroupMessage())
+      }
+      if (status >= 400) {
+        throw new Error(
+          sanitizeUpstreamMessage(
+            data.error || data.message || tr(`切换分组失败 (${status})`, `Could not switch the key group (${status})`),
+          ),
+        )
+      }
+      this.state.keyGroup = data.item?.group || group
+      const apiKey = await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))
+      if (apiKey) {
+        await this.syncManagedProvider(apiKey, false, true, false).catch(() => this.persist())
+      } else {
+        await this.persist()
+      }
+      return this.getState()
+    })
   }
 
   async unlockPlugin(
@@ -1211,17 +1428,17 @@ export class RelayPulseAccountManager {
     state: RelayPulseAccountState
   }> {
     if (!this.isConnected()) {
-      throw new Error('请先登录 Atrium 账号后再解锁该官方插件。')
+      throw new Error(signInBeforeUnlockMessage())
     }
     const cleanPwd = String(password || '').trim()
     if (!cleanPwd) {
-      throw new Error('请输入官方解锁密码。')
+      throw new Error(tr('请输入官方解锁密码。', 'Enter the official unlock password.'))
     }
     const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
     const apiKey = await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))
     const primaryAuth = token || apiKey
     if (!primaryAuth) {
-      throw new Error('请先登录 Atrium 账号后再解锁该官方插件。')
+      throw new Error(signInBeforeUnlockMessage())
     }
 
     type UnlockResp = {
@@ -1246,7 +1463,11 @@ export class RelayPulseAccountManager {
     }
 
     if (res.status >= 400 || res.data.success === false || res.data.ok === false) {
-      throw new Error(sanitizeUpstreamMessage(res.data.error || res.data.message || `解锁失败 (${res.status})`))
+      throw new Error(
+        sanitizeUpstreamMessage(
+          res.data.error || res.data.message || tr(`解锁失败 (${res.status})`, `Unlock failed (${res.status})`),
+        ),
+      )
     }
 
     const group = String(res.data.group || UNFILTERED_DEEPSEEK_GROUP_ID).trim().toLowerCase()
@@ -1320,12 +1541,54 @@ export class RelayPulseAccountManager {
     // check so switching to/from abliterated models never disturbs the user's main key group.
     if (isUnfilteredDeepseekModel(modelId)) return false
     const targetGroup = getDefaultKeyGroupForModel(modelId)
-    if (!targetGroup || this.state.keyGroup === targetGroup) return false
-    const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
-    if (!token) return false
-    const ok = await this.patchDefaultGroupQuietly(targetGroup, token)
-    if (ok) await this.persist()
-    return ok
+    if (!targetGroup) return false
+    return this.withKeyGroupLock(async () => {
+      if (!this.isConnected() || this.state.keyGroup === targetGroup) return false
+      const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
+      if (!token) return false
+      const ok = await this.patchDefaultGroupQuietly(targetGroup, token)
+      if (ok) await this.persist()
+      return ok
+    })
+  }
+
+  /**
+   * Temporarily routes Atrium Cloud to the key group required by an auxiliary model (e.g. Gemini Flash
+   * audio transcription), then silently restores the user's prior key group once `fn` completes.
+   * Serialized under `keyGroupLock` so concurrent requests cannot stomp each other's active group.
+   */
+  async runWithModelRoute<T>(modelId: string, fn: () => Promise<T>): Promise<T> {
+    if (!this.isConnected()) {
+      throw new Error('Atrium Cloud account is not connected.')
+    }
+    const targetGroup = getDefaultKeyGroupForModel(modelId)
+    if (!targetGroup || isUnfilteredDeepseekModel(modelId)) {
+      return fn()
+    }
+    return this.withKeyGroupLock(async () => {
+      if (!this.isConnected()) {
+        throw new Error('Atrium Cloud account is not connected.')
+      }
+      if (this.state.keyGroup === targetGroup) {
+        return fn()
+      }
+      const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
+      if (!token) {
+        throw new Error('Atrium Cloud session expired; cannot temporarily switch key group.')
+      }
+      const prevGroup = this.state.keyGroup
+      const switched = await this.patchDefaultGroupQuietly(targetGroup, token)
+      if (!switched) {
+        throw new Error(`Could not route Atrium Cloud to key group "${targetGroup}".`)
+      }
+      try {
+        return await fn()
+      } finally {
+        if (prevGroup && prevGroup !== targetGroup && this.state.keyGroup === targetGroup) {
+          await this.patchDefaultGroupQuietly(prevGroup, token).catch(() => undefined)
+        }
+      }
+    })
   }
 
   async subscribeCategory(req: {
@@ -1333,105 +1596,116 @@ export class RelayPulseAccountManager {
     level: SubscriptionTierLevel
     switchKeyGroup?: boolean
   }): Promise<{ ok: boolean; message: string; source: 'remote' | 'atrium'; state: RelayPulseAccountState }> {
+    if (USER_SUBSCRIPTIONS_PAUSED) {
+      throw new Error(
+        tr(
+          '月度订阅功能当前已暂停开通与续订，已生效的订阅在有效期内可继续正常使用，请使用账户余额按量调用。',
+          'Subscriptions are currently paused for new sign-ups and renewals. Existing active plans remain valid until expiration; please use your wallet balance.',
+        ),
+      )
+    }
     if (!this.isConnected()) {
-      throw new Error('请先登录 Atrium 官方账号后再开通订阅')
+      throw new Error(tr('请先登录 Atrium 官方账号后再开通订阅', 'Sign in to your Atrium account before you subscribe.'))
     }
 
     const plan = getCategoryPlan(req.category, req.level)
     const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
+    const apiKey = await getSecret(secretKey('account', ACCOUNT_ID, API_KEY_SECRET_NAME))
+    const authToken = token || apiKey
+    if (!authToken) {
+      this.state.sessionValid = false
+      await this.persist()
+      throw new Error(tr('登录会话已过期，请重新登录后再开通订阅', 'Your session has expired. Sign in again before you subscribe.'))
+    }
 
-    let source: 'remote' | 'atrium' = 'atrium'
-    if (token) {
-      try {
-        const { status, data } = await this.requestJson<{ success?: boolean; subscription?: PortalUserPayload['subscription'] }>(
-          '/api/user/subscribe',
-          {
-            method: 'POST',
-            body: { tier: plan.id, category: req.category, level: req.level },
-            token,
-          },
-        )
-        if (status >= 200 && status < 300 && data.success !== false) {
-          source = 'remote'
-        }
-      } catch {
-        // Ignore network errors and manage category subscription locally in Atrium preview mode.
-      }
+    const prevSubs = normalizeCategorySubscriptionsMap(this.state.subscriptions) ?? {}
+    const prev = prevSubs[req.category]
+    const prevActive = Boolean(prev?.active)
+
+    type SubscribeResp = {
+      success?: boolean
+      message?: string
+      subscription?: RawServerCategorySubscription
+      subscriptions?: Partial<Record<SubscriptionCategory, RawServerCategorySubscription>>
+      user?: PortalUserPayload
+    }
+
+    let res = await this.requestJson<SubscribeResp>('/api/user/subscribe', {
+      method: 'POST',
+      body: { plan_id: plan.id, tier: plan.id, category: req.category, level: req.level },
+      token: authToken,
+    })
+    if (res.status === 401 && token && apiKey && authToken === token) {
+      this.state.sessionValid = false
+      res = await this.requestJson<SubscribeResp>('/api/user/subscribe', {
+        method: 'POST',
+        body: { plan_id: plan.id, tier: plan.id, category: req.category, level: req.level },
+        token: apiKey,
+      })
+    }
+
+    if (res.status >= 400 || res.data.success === false) {
+      throw new Error(
+        sanitizeUpstreamMessage(
+          res.data.error ||
+            res.data.message ||
+            tr(`开通订阅失败 (${res.status})`, `Could not activate subscription (${res.status})`),
+        ),
+      )
     }
 
     const nowMs = Date.now()
-    const currentSubs = normalizeCategorySubscriptionsMap(this.state.subscriptions, nowMs) ?? {}
-    const prev = currentSubs[req.category]
-    const prevActive = Boolean(prev?.active)
-    const prevExpiresMs = prev ? Date.parse(prev.expiresAt) : NaN
-
-    let startedAt = new Date(nowMs).toISOString()
-    let expiresAt = new Date(nowMs + THIRTY_DAYS_MS).toISOString()
-    let cycleResetAt = getNextMondayUtcIso(nowMs)
-    let weeklyUsedUsd = 0
-    let monthlyUsedUsd = 0
-
-    if (prev && prevActive && Number.isFinite(prevExpiresMs)) {
-      startedAt = prev.startedAt
-      cycleResetAt = prev.cycleResetAt
-      weeklyUsedUsd = prev.weeklyUsedUsd
-      monthlyUsedUsd = prev.monthlyUsedUsd
-      if (prev.level === req.level) {
-        // Renewal (+30 days from existing expiry)
-        expiresAt = new Date(prevExpiresMs + THIRTY_DAYS_MS).toISOString()
-      } else {
-        // Tier switch/upgrade preserves remaining window or extends to at least 30 days
-        expiresAt = new Date(Math.max(prevExpiresMs, nowMs + THIRTY_DAYS_MS)).toISOString()
+    if (res.data.user) {
+      const u = res.data.user
+      if (u.balance_cny !== undefined) this.state.balanceCny = u.balance_cny
+      if (u.special_balance_usd !== undefined) this.state.specialBalanceUsd = u.special_balance_usd
+      if (u.used_cny !== undefined) this.state.usedCny = u.used_cny
+      if (u.subscription !== undefined) this.state.subscription = mapSubscription(u.subscription)
+      if (u.subscriptions !== undefined) {
+        this.state.subscriptions = normalizeCategorySubscriptionsMap(u.subscriptions, nowMs)
+      }
+    } else if (res.data.subscriptions) {
+      this.state.subscriptions = normalizeCategorySubscriptionsMap(res.data.subscriptions, nowMs)
+    } else if (res.data.subscription) {
+      const normalized = normalizeCategorySubscription({ ...res.data.subscription, source: 'remote' }, nowMs)
+      if (normalized) {
+        this.state.subscriptions = {
+          ...prevSubs,
+          [req.category]: normalized,
+        }
       }
     }
-
-    const updatedEntry = normalizeCategorySubscription(
-      {
-        category: plan.category,
-        level: plan.level,
-        planId: plan.id,
-        weeklyLimitUsd: plan.weeklyLimitUsd,
-        monthlyLimitUsd: plan.monthlyLimitUsd,
-        weeklyUsedUsd,
-        monthlyUsedUsd,
-        cycleResetAt,
-        startedAt,
-        expiresAt,
-        source,
-      },
-      nowMs,
-    )
-
-    if (updatedEntry) {
-      this.state.subscriptions = {
-        ...currentSubs,
-        [req.category]: updatedEntry,
-      }
-    }
+    this.state.lastSyncedAt = nowMs
     await this.persist()
 
-    if (req.switchKeyGroup !== false && this.state.keyGroup !== plan.preferredKeyGroup && token) {
-      const switched = await this.patchDefaultGroupQuietly(plan.preferredKeyGroup, token)
-      if (switched) await this.persist()
+    if (req.switchKeyGroup !== false && token) {
+      await this.withKeyGroupLock(async () => {
+        if (this.state.keyGroup === plan.preferredKeyGroup) return
+        const switched = await this.patchDefaultGroupQuietly(plan.preferredKeyGroup, token)
+        if (switched) await this.persist()
+      })
     }
 
-    const verb = prevActive ? (prev?.level === req.level ? '已续订' : '已切换为') : '已开通'
-    const message =
-      source === 'remote'
-        ? `${verb} ${plan.name}（有效期 30 天）`
-        : `${verb} ${plan.name}（本地测试订阅，不扣除钱包余额）`
+    const verb = prevActive
+      ? prev?.level === req.level
+        ? tr('已续订', 'Renewed')
+        : tr('已切换为', 'Switched to')
+      : tr('已开通', 'Subscribed to')
+    const message = sanitizeUpstreamMessage(
+      res.data.message || tr(`${verb} ${plan.name}（有效期 30 天）`, `${verb} ${plan.name} (30-day cycle)`),
+    )
 
     return {
       ok: true,
       message,
-      source,
+      source: 'remote',
       state: this.getState(),
     }
   }
 
   async cancelCategorySubscription(category: SubscriptionCategory): Promise<RelayPulseAccountState> {
     if (!this.isConnected()) {
-      throw new Error('尚未登录 Atrium 账号')
+      throw new Error(notSignedInMessage())
     }
     const current = { ...(normalizeCategorySubscriptionsMap(this.state.subscriptions) ?? {}) }
     delete current[category]
@@ -1442,10 +1716,10 @@ export class RelayPulseAccountManager {
 
   async setAvatar(avatar: string | null): Promise<RelayPulseAccountState> {
     if (!this.isConnected()) {
-      throw new Error('尚未登录 Atrium 账号')
+      throw new Error(notSignedInMessage())
     }
     if (!isValidAvatarValue(avatar)) {
-      throw new Error('头像图片格式不支持或体积过大')
+      throw new Error(tr('头像图片格式不支持或体积过大', 'This avatar image type is not supported, or the file is too large.'))
     }
     if (avatar === null) {
       this.state.avatarCustom = false
@@ -1458,35 +1732,9 @@ export class RelayPulseAccountManager {
     return this.getState()
   }
 
-  async recordSubscriptionUsage(modelId: string, usage: TokenUsage): Promise<void> {
-    if (!this.isConnected()) return
-    if (!isModelEligibleForCategorySubscription(modelId, this.state.keyGroup)) return
-    const category = classifyModelSubscriptionCategory(modelId, this.state.keyGroup)
-    if (!category) return
-
-    const nowMs = Date.now()
-    const currentSubs = normalizeCategorySubscriptionsMap(this.state.subscriptions, nowMs)
-    const entry = currentSubs?.[category]
-    if (!entry || !entry.active) return
-
-    const costUsd = estimateModelUsageCostUsd(modelId, usage, this.state.keyGroup)
-    if (costUsd <= 0) return
-
-    const nextEntry = normalizeCategorySubscription(
-      {
-        ...entry,
-        weeklyUsedUsd: entry.weeklyUsedUsd + costUsd,
-        monthlyUsedUsd: entry.monthlyUsedUsd + costUsd,
-      },
-      nowMs,
-    )
-    if (!nextEntry) return
-
-    this.state.subscriptions = {
-      ...currentSubs,
-      [category]: nextEntry,
-    }
-    await this.persist()
+  async recordSubscriptionUsage(_modelId: string, _usage: TokenUsage): Promise<void> {
+    // Subscription metering is enforced authoritatively on the server (silent day/week/month caps);
+    // Atrium never computes or exposes dollar quota limits locally.
   }
 
   async logout(): Promise<RelayPulseAccountState> {

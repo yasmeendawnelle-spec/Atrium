@@ -1,1 +1,11 @@
+* text=auto eol=lf
 *.sh text eol=lf
+*.ps1 text eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.icns binary
+*.glb binary
+*.woff binary
+*.woff2 binary

@@ -1,4 +1,5 @@
 // Conversations live as one JSON file each, plus a small index for the list.
+import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
   Conversation,
@@ -13,7 +14,12 @@ import type {
 } from '../shared/types.ts'
 import { derivePlanFromMessages } from '../shared/plan.ts'
 import { estimateTokenCostUsd } from '../shared/usage.ts'
-import { BlobStore } from './blobs.ts'
+import {
+  BlobStore,
+  DEFAULT_BLOB_GC_MIN_AGE_MS,
+  extractBlobHashesFromText,
+  type BlobGcResult,
+} from './blobs.ts'
 import { newId, readJson, removeFile, writeJson } from './store.ts'
 
 function emptySceneTotals(): Omit<SceneUsageBreakdown, 'scene'> {
@@ -122,10 +128,32 @@ export function computeConversationUsage(conversation: Conversation): Conversati
   }
 }
 
+interface AuthoritativeMeta {
+  title?: string
+  titleSource?: Conversation['titleSource']
+  hasTitle?: boolean
+  workspace?: string
+  hasWorkspace?: boolean
+  providerId?: string
+  hasProvider?: boolean
+  model?: string
+  hasModel?: boolean
+  pinned?: boolean
+  hasPinned?: boolean
+  archived?: boolean
+  hasArchived?: boolean
+  diffStats?: { additions: number; deletions: number }
+  hasDiffStats?: boolean
+}
+
 export class ChatStore {
   private index: ConversationMeta[] = []
   private readonly dir: string
   private readonly blobs: BlobStore
+  private readonly persistQueues = new Map<string, Promise<void>>()
+  private readonly authoritativeMeta = new Map<string, AuthoritativeMeta>()
+  private readonly deletedIds = new Set<string>()
+  private indexWriteQueue: Promise<void> = Promise.resolve()
 
   constructor(dir: string) {
     this.dir = dir
@@ -138,6 +166,136 @@ export class ChatStore {
 
   private file(id: string): string {
     return join(this.dir, 'chats', `${id}.json`)
+  }
+
+  private enqueueChat<T>(id: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.persistQueues.get(id) ?? Promise.resolve()
+    const run = prev.catch(() => undefined).then(task)
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.persistQueues.set(id, settled)
+    void settled.finally(() => {
+      if (this.persistQueues.get(id) === settled) {
+        this.persistQueues.delete(id)
+      }
+    })
+    return run
+  }
+
+  private writeIndexSerialized(compact = true): Promise<void> {
+    const snapshot = this.index.map((entry) => ({ ...entry }))
+    const next = this.indexWriteQueue
+      .catch(() => undefined)
+      .then(() => writeJson(this.indexPath(), snapshot, compact ? { compact: true } : undefined))
+    this.indexWriteQueue = next
+    return next
+  }
+
+  private async readConversationUnqueued(id: string): Promise<Conversation | null> {
+    const conv = await readJson<Conversation | null>(this.file(id), null)
+    return conv ? this.blobs.hydrateConversation(conv) : null
+  }
+
+  private async writeConversationNow(conversation: Conversation, writeIndex = true): Promise<void> {
+    const snapshot: Conversation = {
+      ...conversation,
+      messages: [...conversation.messages],
+    }
+    const offloaded = await this.blobs.offloadConversation(snapshot)
+    if (writeIndex) {
+      await Promise.all([
+        writeJson(this.file(snapshot.id), offloaded, { compact: true }),
+        this.writeIndexSerialized(true),
+      ])
+    } else {
+      await writeJson(this.file(snapshot.id), offloaded, { compact: true })
+    }
+  }
+
+  private recordAuthoritativeMeta(id: string, patch: Partial<AuthoritativeMeta>): void {
+    const cur = this.authoritativeMeta.get(id) ?? {}
+    this.authoritativeMeta.set(id, { ...cur, ...patch })
+  }
+
+  /**
+   * Reconciles explicit user/system metadata mutations (`rename`, `setModel`, `setPinned`, etc.)
+   * onto a conversation being saved so stale in-memory snapshots (e.g. an active AgentLoop turn)
+   * never clobber concurrent metadata edits.
+   */
+  private applyAuthoritativeMeta(conversation: Conversation): void {
+    const auth = this.authoritativeMeta.get(conversation.id)
+    if (!auth) return
+    if (auth.hasTitle) {
+      if (auth.titleSource === 'user') {
+        conversation.title = auth.title ?? ''
+        conversation.titleSource = 'user'
+      } else if (auth.titleSource === 'ai' && conversation.titleSource !== 'user') {
+        conversation.title = auth.title ?? conversation.title
+        conversation.titleSource = 'ai'
+      }
+    }
+    if (auth.hasWorkspace) {
+      if (auth.workspace) conversation.workspace = auth.workspace
+      else delete conversation.workspace
+    }
+    if (auth.hasProvider) {
+      if (auth.providerId) conversation.providerId = auth.providerId
+      else delete conversation.providerId
+    }
+    if (auth.hasModel) {
+      if (auth.model) conversation.model = auth.model
+      else delete conversation.model
+    }
+    if (auth.hasPinned) {
+      if (auth.pinned) conversation.pinned = true
+      else delete conversation.pinned
+    }
+    if (auth.hasArchived) {
+      if (auth.archived) conversation.archived = true
+      else delete conversation.archived
+    }
+    if (auth.hasDiffStats) {
+      if (auth.diffStats) conversation.diffStats = auth.diffStats
+      else delete conversation.diffStats
+    }
+  }
+
+  async flushAll(): Promise<void> {
+    for (let pass = 0; pass < 16 && this.persistQueues.size > 0; pass++) {
+      await Promise.allSettled([...this.persistQueues.values()])
+    }
+    await this.indexWriteQueue.catch(() => undefined)
+  }
+
+  async collectReferencedBlobHashes(): Promise<Set<string>> {
+    const refs = new Set<string>()
+    const chatsDir = join(this.dir, 'chats')
+    let files: string[]
+    try {
+      files = (await readdir(chatsDir)).filter((f) => f.endsWith('.json'))
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return refs
+      throw err
+    }
+    const BATCH = 16
+    for (let i = 0; i < files.length; i += BATCH) {
+      const batch = files.slice(i, i + BATCH)
+      const rawFiles = await Promise.all(batch.map((f) => readFile(join(chatsDir, f), 'utf8')))
+      for (const raw of rawFiles) {
+        for (const hash of extractBlobHashesFromText(raw)) {
+          refs.add(hash)
+        }
+      }
+    }
+    return refs
+  }
+
+  async gcBlobs(minAgeMs = DEFAULT_BLOB_GC_MIN_AGE_MS): Promise<BlobGcResult> {
+    await this.flushAll()
+    const referenced = await this.collectReferencedBlobHashes()
+    return this.blobs.gc(referenced, minAgeMs)
   }
 
   async load(): Promise<void> {
@@ -186,8 +344,9 @@ export class ChatStore {
   }
 
   async get(id: string): Promise<Conversation | null> {
-    const conv = await readJson<Conversation | null>(this.file(id), null)
-    return conv ? this.blobs.hydrateConversation(conv) : null
+    const pending = this.persistQueues.get(id)
+    if (pending) await pending.catch(() => undefined)
+    return this.readConversationUnqueued(id)
   }
 
   async create(opts?: {
@@ -214,8 +373,12 @@ export class ChatStore {
       ...(opts?.worktreeBaseBranch ? { worktreeBaseBranch: opts.worktreeBaseBranch } : {}),
       messages: [],
     }
-    this.index.push(meta(conversation))
-    await this.persist(conversation)
+    this.deletedIds.delete(conversation.id)
+    this.authoritativeMeta.delete(conversation.id)
+    await this.enqueueChat(conversation.id, async () => {
+      this.upsertMeta(conversation)
+      await this.writeConversationNow(conversation)
+    })
     return conversation
   }
 
@@ -316,158 +479,272 @@ export class ChatStore {
     } else {
       base.titleSource = 'user'
     }
-    this.upsertMeta(base)
-    await this.persist(base)
+    this.deletedIds.delete(base.id)
+    this.authoritativeMeta.delete(base.id)
+    await this.enqueueChat(base.id, async () => {
+      this.upsertMeta(base)
+      await this.writeConversationNow(base)
+    })
     return base
   }
 
   private upsertMeta(conversation: Conversation): ConversationMeta {
     const nextMeta = meta(conversation)
     const idx = this.index.findIndex((m) => m.id === conversation.id)
-    if (idx >= 0) this.index[idx] = nextMeta
-    else this.index.push(nextMeta)
+    if (idx >= 0) {
+      // Preserve index-only diffStats if conversation object did not carry them.
+      if (!nextMeta.diffStats && this.index[idx]!.diffStats && !this.authoritativeMeta.get(conversation.id)?.hasDiffStats) {
+        nextMeta.diffStats = this.index[idx]!.diffStats
+      }
+      this.index[idx] = nextMeta
+    } else {
+      this.index.push(nextMeta)
+    }
     return nextMeta
   }
 
   async save(conversation: Conversation): Promise<void> {
-    conversation.updatedAt = Date.now()
-    if (!conversation.title) {
-      conversation.title = titleFrom(conversation)
-      if (!conversation.titleSource) conversation.titleSource = 'heuristic'
+    const snapshot: Conversation = {
+      ...conversation,
+      messages: [...conversation.messages],
     }
-    this.upsertMeta(conversation)
-    await this.persist(conversation)
+    await this.enqueueChat(snapshot.id, async () => {
+      if (this.deletedIds.has(snapshot.id)) return
+      this.applyAuthoritativeMeta(snapshot)
+      snapshot.updatedAt = Date.now()
+      if (!snapshot.title) {
+        snapshot.title = titleFrom(snapshot)
+        if (!snapshot.titleSource) snapshot.titleSource = 'heuristic'
+      }
+      // Keep the caller's live object reconciled with authoritative metadata without touching image refs.
+      conversation.updatedAt = snapshot.updatedAt
+      conversation.title = snapshot.title
+      if (snapshot.titleSource) conversation.titleSource = snapshot.titleSource
+      if (snapshot.workspace !== undefined) conversation.workspace = snapshot.workspace
+      else delete conversation.workspace
+      if (snapshot.providerId !== undefined) conversation.providerId = snapshot.providerId
+      else delete conversation.providerId
+      if (snapshot.model !== undefined) conversation.model = snapshot.model
+      else delete conversation.model
+      if (snapshot.pinned) conversation.pinned = true
+      else delete conversation.pinned
+      if (snapshot.archived) conversation.archived = true
+      else delete conversation.archived
+      if (snapshot.diffStats) conversation.diffStats = snapshot.diffStats
+      else delete conversation.diffStats
+
+      this.upsertMeta(snapshot)
+      await this.writeConversationNow(snapshot)
+    })
   }
 
   async rename(id: string, title: string): Promise<ConversationMeta> {
-    const conversation = await this.get(id)
-    if (!conversation) throw new Error(`No chat with id "${id}".`)
-    conversation.title = title.trim()
-    conversation.titleSource = 'user'
-    await this.save(conversation)
-    return meta(conversation)
+    return this.enqueueChat(id, async () => {
+      const conversation = await this.readConversationUnqueued(id)
+      if (!conversation) throw new Error(`No chat with id "${id}".`)
+      const clean = title.trim()
+      conversation.title = clean || titleFrom(conversation)
+      conversation.titleSource = 'user'
+      conversation.updatedAt = Date.now()
+      this.recordAuthoritativeMeta(id, {
+        hasTitle: true,
+        title: conversation.title,
+        titleSource: 'user',
+      })
+      const nextMeta = this.upsertMeta(conversation)
+      await this.writeConversationNow(conversation)
+      return nextMeta
+    })
   }
 
   async setAutoTitle(id: string, title: string): Promise<Conversation | null> {
     const clean = title.trim()
     if (!clean) return null
-    const conversation = await this.get(id)
-    if (!conversation) return null
-    if (conversation.titleSource === 'user' || conversation.titleSource === 'ai') return null
-    conversation.title = clean
-    conversation.titleSource = 'ai'
-    this.upsertMeta(conversation)
-    await this.persist(conversation)
-    return conversation
+    return this.enqueueChat(id, async () => {
+      const conversation = await this.readConversationUnqueued(id)
+      if (!conversation) return null
+      if (conversation.titleSource === 'user' || conversation.titleSource === 'ai') return null
+      conversation.title = clean
+      conversation.titleSource = 'ai'
+      this.recordAuthoritativeMeta(id, {
+        hasTitle: true,
+        title: clean,
+        titleSource: 'ai',
+      })
+      this.upsertMeta(conversation)
+      await this.writeConversationNow(conversation)
+      return conversation
+    })
   }
 
   async setWorkspace(id: string, workspace?: string): Promise<ConversationMeta> {
-    const conversation = await this.get(id)
-    if (!conversation) throw new Error(`No chat with id "${id}".`)
-    const clean = workspace?.trim() || undefined
-    if (conversation.messages.length > 0) {
-      throw new Error('Cannot change workspace after a conversation already has content.')
-    }
-    if (conversation.worktreeBranch) {
-      throw new Error('Cannot change workspace of a Git worktree conversation.')
-    }
-    if (conversation.workspace && clean !== conversation.workspace) {
-      throw new Error('Workspace is already fixed for this conversation.')
-    }
-    if (clean) conversation.workspace = clean
-    else delete conversation.workspace
-    await this.save(conversation)
-    return meta(conversation)
+    return this.enqueueChat(id, async () => {
+      const conversation = await this.readConversationUnqueued(id)
+      if (!conversation) throw new Error(`No chat with id "${id}".`)
+      const clean = workspace?.trim() || undefined
+      if (conversation.messages.length > 0) {
+        throw new Error('Cannot change workspace after a conversation already has content.')
+      }
+      if (conversation.worktreeBranch) {
+        throw new Error('Cannot change workspace of a Git worktree conversation.')
+      }
+      if (conversation.workspace && clean !== conversation.workspace) {
+        throw new Error('Workspace is already fixed for this conversation.')
+      }
+      if (clean) conversation.workspace = clean
+      else delete conversation.workspace
+      conversation.updatedAt = Date.now()
+      if (!conversation.title) {
+        conversation.title = titleFrom(conversation)
+        if (!conversation.titleSource) conversation.titleSource = 'heuristic'
+      }
+      this.recordAuthoritativeMeta(id, { hasWorkspace: true, workspace: clean })
+      const nextMeta = this.upsertMeta(conversation)
+      await this.writeConversationNow(conversation)
+      return nextMeta
+    })
   }
 
   async setProvider(id: string, providerId?: string): Promise<ConversationMeta> {
-    const conversation = await this.get(id)
-    if (!conversation) throw new Error(`No chat with id "${id}".`)
-    const clean = providerId?.trim() || undefined
-    if (clean !== conversation.providerId) {
-      delete conversation.model
-    }
-    if (clean) conversation.providerId = clean
-    else delete conversation.providerId
-    await this.save(conversation)
-    return meta(conversation)
+    return this.enqueueChat(id, async () => {
+      const conversation = await this.readConversationUnqueued(id)
+      if (!conversation) throw new Error(`No chat with id "${id}".`)
+      const clean = providerId?.trim() || undefined
+      const providerChanged = clean !== conversation.providerId
+      if (providerChanged) {
+        delete conversation.model
+      }
+      if (clean) conversation.providerId = clean
+      else delete conversation.providerId
+      conversation.updatedAt = Date.now()
+      if (!conversation.title) {
+        conversation.title = titleFrom(conversation)
+        if (!conversation.titleSource) conversation.titleSource = 'heuristic'
+      }
+      this.recordAuthoritativeMeta(id, {
+        hasProvider: true,
+        providerId: clean,
+        ...(providerChanged ? { hasModel: true, model: undefined } : {}),
+      })
+      const nextMeta = this.upsertMeta(conversation)
+      await this.writeConversationNow(conversation)
+      return nextMeta
+    })
   }
 
   async setModel(id: string, providerId?: string, model?: string): Promise<ConversationMeta> {
-    const conversation = await this.get(id)
-    if (!conversation) throw new Error(`No chat with id "${id}".`)
-    const cleanProvider = providerId?.trim() || undefined
-    const cleanModel = model?.trim() || undefined
-    if (cleanProvider) conversation.providerId = cleanProvider
-    else delete conversation.providerId
-    if (cleanModel) conversation.model = cleanModel
-    else delete conversation.model
-    await this.save(conversation)
-    return meta(conversation)
+    return this.enqueueChat(id, async () => {
+      const conversation = await this.readConversationUnqueued(id)
+      if (!conversation) throw new Error(`No chat with id "${id}".`)
+      const cleanProvider = providerId?.trim() || undefined
+      const cleanModel = model?.trim() || undefined
+      if (cleanProvider) conversation.providerId = cleanProvider
+      else delete conversation.providerId
+      if (cleanModel) conversation.model = cleanModel
+      else delete conversation.model
+      conversation.updatedAt = Date.now()
+      if (!conversation.title) {
+        conversation.title = titleFrom(conversation)
+        if (!conversation.titleSource) conversation.titleSource = 'heuristic'
+      }
+      this.recordAuthoritativeMeta(id, {
+        hasProvider: true,
+        providerId: cleanProvider,
+        hasModel: true,
+        model: cleanModel,
+      })
+      const nextMeta = this.upsertMeta(conversation)
+      await this.writeConversationNow(conversation)
+      return nextMeta
+    })
   }
 
   async clearPlan(id: string): Promise<Conversation> {
-    const conversation = await this.get(id)
-    if (!conversation) throw new Error(`No chat with id "${id}".`)
-    delete conversation.plan
-    conversation.planClearedMessageCount = conversation.messages.length
-    conversation.planStopped = true
-    await this.save(conversation)
-    return conversation
+    return this.enqueueChat(id, async () => {
+      const conversation = await this.readConversationUnqueued(id)
+      if (!conversation) throw new Error(`No chat with id "${id}".`)
+      delete conversation.plan
+      conversation.planClearedMessageCount = conversation.messages.length
+      conversation.planStopped = true
+      conversation.updatedAt = Date.now()
+      if (!conversation.title) {
+        conversation.title = titleFrom(conversation)
+        if (!conversation.titleSource) conversation.titleSource = 'heuristic'
+      }
+      this.upsertMeta(conversation)
+      await this.writeConversationNow(conversation)
+      return conversation
+    })
   }
 
   async setPinned(id: string, pinned: boolean): Promise<ConversationMeta> {
-    const conversation = await this.get(id)
-    if (!conversation) throw new Error(`No chat with id "${id}".`)
-    if (pinned) conversation.pinned = true
-    else delete conversation.pinned
-    const nextMeta = this.upsertMeta(conversation)
-    await this.persist(conversation)
-    return nextMeta
+    return this.enqueueChat(id, async () => {
+      const conversation = await this.readConversationUnqueued(id)
+      if (!conversation) throw new Error(`No chat with id "${id}".`)
+      if (pinned) conversation.pinned = true
+      else delete conversation.pinned
+      this.recordAuthoritativeMeta(id, { hasPinned: true, pinned })
+      const nextMeta = this.upsertMeta(conversation)
+      await this.writeConversationNow(conversation)
+      return nextMeta
+    })
   }
 
   async setArchived(id: string, archived: boolean): Promise<ConversationMeta> {
-    const conversation = await this.get(id)
-    if (!conversation) throw new Error(`No chat with id "${id}".`)
-    if (archived) conversation.archived = true
-    else delete conversation.archived
-    const nextMeta = this.upsertMeta(conversation)
-    await this.persist(conversation)
-    return nextMeta
+    return this.enqueueChat(id, async () => {
+      const conversation = await this.readConversationUnqueued(id)
+      if (!conversation) throw new Error(`No chat with id "${id}".`)
+      if (archived) conversation.archived = true
+      else delete conversation.archived
+      this.recordAuthoritativeMeta(id, { hasArchived: true, archived })
+      const nextMeta = this.upsertMeta(conversation)
+      await this.writeConversationNow(conversation)
+      return nextMeta
+    })
   }
 
   async setArchivedBatch(ids: string[], archived: boolean): Promise<ConversationMeta[]> {
     const out: ConversationMeta[] = []
     for (const id of ids) {
-      const conv = await this.get(id)
-      if (!conv) continue
-      if (archived) conv.archived = true
-      else delete conv.archived
-      const nextMeta = this.upsertMeta(conv)
-      const offloaded = await this.blobs.offloadConversation(conv)
-      await writeJson(this.file(conv.id), offloaded, { compact: true })
-      out.push(nextMeta)
+      const updated = await this.enqueueChat(id, async () => {
+        const conv = await this.readConversationUnqueued(id)
+        if (!conv) return null
+        if (archived) conv.archived = true
+        else delete conv.archived
+        this.recordAuthoritativeMeta(id, { hasArchived: true, archived })
+        const nextMeta = this.upsertMeta(conv)
+        await this.writeConversationNow(conv, false)
+        return nextMeta
+      })
+      if (updated) out.push(updated)
     }
-    if (out.length > 0) await writeJson(this.indexPath(), this.index)
+    if (out.length > 0) await this.writeIndexSerialized(true)
     return out
   }
 
   async setDiffStats(id: string, diffStats?: { additions: number; deletions: number }): Promise<void> {
-    const existing = this.index.find((m) => m.id === id)
-    if (!existing) return
-    const next = diffStats && (diffStats.additions > 0 || diffStats.deletions > 0) ? diffStats : undefined
-    const same =
-      existing.diffStats?.additions === next?.additions && existing.diffStats?.deletions === next?.deletions
-    if (same) return
-    if (next) existing.diffStats = next
-    else delete existing.diffStats
-    await writeJson(this.indexPath(), this.index)
+    await this.enqueueChat(id, async () => {
+      const existing = this.index.find((m) => m.id === id)
+      if (!existing) return
+      const next = diffStats && (diffStats.additions > 0 || diffStats.deletions > 0) ? diffStats : undefined
+      const same =
+        existing.diffStats?.additions === next?.additions && existing.diffStats?.deletions === next?.deletions
+      if (same) return
+      if (next) existing.diffStats = next
+      else delete existing.diffStats
+      this.recordAuthoritativeMeta(id, { hasDiffStats: true, diffStats: next })
+      await this.writeIndexSerialized(true)
+    })
   }
 
   async remove(id: string): Promise<void> {
-    this.index = this.index.filter((m) => m.id !== id)
-    await writeJson(this.indexPath(), this.index)
-    await removeFile(this.file(id))
+    await this.enqueueChat(id, async () => {
+      this.deletedIds.add(id)
+      this.authoritativeMeta.delete(id)
+      this.index = this.index.filter((m) => m.id !== id)
+      await this.writeIndexSerialized(true)
+      await removeFile(this.file(id))
+    })
   }
 
   async summarizeUsage(): Promise<UsageSummary> {
@@ -557,10 +834,15 @@ export class ChatStore {
     }
   }
 
-  private async persist(conversation: Conversation): Promise<void> {
-    const offloaded = await this.blobs.offloadConversation(conversation)
-    await writeJson(this.file(conversation.id), offloaded, { compact: true })
-    await writeJson(this.indexPath(), this.index)
+  private persist(conversation: Conversation): Promise<void> {
+    const snapshot: Conversation = {
+      ...conversation,
+      messages: [...conversation.messages],
+    }
+    return this.enqueueChat(snapshot.id, async () => {
+      if (this.deletedIds.has(snapshot.id)) return
+      await this.writeConversationNow(snapshot)
+    })
   }
 }
 

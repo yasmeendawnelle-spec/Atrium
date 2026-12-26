@@ -7,6 +7,7 @@ import { WorktreeFleetManager } from '../core/fleet.ts'
 import { KnowledgeBaseManager } from '../core/knowledge.ts'
 import { McpManager } from '../core/mcp/manager.ts'
 import { MemoryStore } from '../core/memory.ts'
+import { bindMessageLocale } from '../core/locale.ts'
 import { configureNetwork } from '../core/net.ts'
 import { closeAllRemoteConnections, isRemoteWorkspaceUri } from '../core/remoteClient.ts'
 import { PluginManager } from '../core/plugins.ts'
@@ -14,6 +15,7 @@ import { PreviewServerManager } from '../core/preview.ts'
 import { orchestratorDirective } from '../core/orchestrator.ts'
 import { systemPrompt, ultracodeDirective } from '../core/prompt.ts'
 import { bindSecrets } from '../core/secrets.ts'
+import { bindPluginFeatureChecker } from '../core/providers/index.ts'
 import { SettingsStore } from '../core/settings.ts'
 import { TerminalManager } from '../core/terminal.ts'
 import { CheckpointStore } from '../core/tools/changes.ts'
@@ -46,6 +48,8 @@ export type CliApprovalOutcome = ApprovalDecision | { decision: ApprovalDecision
 export interface CliRuntimeOptions {
   homeDir?: string
   workspace?: string
+  /** Current CLI/app version for plugin compatibility checks. */
+  appVersion?: string
   requireAccount?: boolean
   unattended?: boolean
   autoApprove?: boolean
@@ -128,6 +132,8 @@ export class CliRuntime {
     bindSecrets(hostCall)
 
     this.settings = new SettingsStore(this.homeDir)
+    // Core messages follow the CLI's own `locale` setting; 'system' reads LANG / the OS locale.
+    bindMessageLocale({ preference: () => this.settings.get().locale })
     this.chats = new ChatStore(this.dataDir)
     this.checkpoints = new CheckpointStore(this.dataDir)
     this.mcp = new McpManager(
@@ -151,6 +157,7 @@ export class CliRuntime {
     this.plugins = new PluginManager({
       dir: this.homeDir,
       homeDir: this.homeDir,
+      ...(opts.appVersion ? { appVersion: opts.appVersion } : {}),
       mcp: this.mcp,
       getDisabledSkills: () => this.settings.get().disabledSkills ?? [],
       setDisabledSkills: (disabledSkills) => {
@@ -158,6 +165,7 @@ export class CliRuntime {
       },
     })
     this.account.setFeatureChecker((feature) => this.plugins.hasFeature(feature))
+    bindPluginFeatureChecker((feature) => this.plugins.hasFeature(feature))
     this.skills = new SkillsManager({
       appDir: this.homeDir,
       getDisabled: () => this.settings.get().disabledSkills ?? [],

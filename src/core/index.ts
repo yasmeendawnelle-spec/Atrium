@@ -7,12 +7,14 @@ import { RpcPeer, errorText, type Handler } from '../shared/rpc.ts'
 import type { CoreEvent, CoreMethods } from '../shared/ipc.ts'
 import { derivePlanFromMessages } from '../shared/plan.ts'
 import { resolveConversationTarget } from '../shared/orchestrator.ts'
+import { DEFAULT_SKYDIVE_SHORTCUT, inferAppLiveHints, parseInstantLiveCommand } from '../shared/skydive.ts'
 import type { DocumentAttachment, ImageAttachment, ProviderConfig, ProviderDraft } from '../shared/types.ts'
 import { bindSecrets, type HostCall } from './secrets.ts'
 import { RelayPulseAccountManager } from './account.ts'
 import { systemPrompt } from './prompt.ts'
+import { bindMessageLocale, tr } from './locale.ts'
 import { configureNetwork } from './net.ts'
-import { SettingsStore } from './settings.ts'
+import { providerNotFoundMessage, SettingsStore } from './settings.ts'
 import { createCoreEventCoalescer } from './streamCoalescer.ts'
 import { McpManager } from './mcp/manager.ts'
 import { parseConfigText } from './mcp/parse.ts'
@@ -30,7 +32,14 @@ import { prewarmPtyHelper } from './pty.ts'
 import { detectSandboxCapabilities } from './sandbox.ts'
 import { analyzeContextBudget } from './diagnostics.ts'
 import { inspectWorkspaceHooks } from './hooks.ts'
-import { hasSpeechApiKey, saveSpeechApiKey, transcribeSpeech } from './speech.ts'
+import {
+  clearSpeechCache,
+  disposeSpeechWorker,
+  hasSpeechApiKey,
+  resolveSpeechStatus,
+  saveSpeechApiKey,
+  transcribeSpeech,
+} from './speech.ts'
 import { TerminalManager } from './terminal.ts'
 import {
   evaluateCommandPolicy,
@@ -43,8 +52,12 @@ import { PreviewServerManager } from './preview.ts'
 import { WorktreeFleetManager } from './fleet.ts'
 import { PlatformManager } from './platform/manager.ts'
 import type { BrowserHostBridge } from './tools/browser_tools.ts'
-import type { ComputerHostBridge } from './tools/computer_tools.ts'
-import { chat, endpointFor, fetchProviderModels, testConnection } from './providers/index.ts'
+import {
+  formatDesktopSnapshotText,
+  toDesktopImageAttachment,
+  type ComputerHostBridge,
+} from './tools/computer_tools.ts'
+import { bindPluginFeatureChecker, chat, endpointFor, fetchProviderModels, testConnection } from './providers/index.ts'
 import { CheckpointStore } from './tools/changes.ts'
 import { CustomAgentsManager } from './tools/customAgents.ts'
 import { invalidateWorkspaceFilesCache, listWorkspaceFiles, readWorkspacePreview, saveArtifactFile } from './tools/files.ts'
@@ -95,6 +108,10 @@ interface ParentPort {
 interface StartMessage {
   kind: 'start'
   dir: string
+  /** Electron's app.getLocale(); messages for the 'system' locale follow it. */
+  systemLocale?: string
+  /** Electron's app.getVersion(); used for plugin app-version compatibility checks. */
+  appVersion?: string
 }
 
 export { systemPrompt }
@@ -130,6 +147,7 @@ async function main(): Promise<void> {
   const dir = start.dir
   const settings = new SettingsStore(dir)
   await settings.load()
+  bindMessageLocale({ preference: () => settings.get().locale, systemLocale: start.systemLocale })
   const resolveConfiguredBrowserMode = (cfg: ReturnType<SettingsStore['get']>) => {
     if (cfg.browserMode === 'edge' || cfg.browserMode === 'google') return cfg.browserMode
     if (cfg.locale === 'zh') return 'edge'
@@ -169,12 +187,21 @@ async function main(): Promise<void> {
     settings,
     openExternal: (url) => callHost('app.openExternal', url),
     focusApp: () => callHost('app.focusMain'),
-    onChange: (payload) => emit({ channel: 'account', payload }),
+    onChange: (payload) => {
+      emit({ channel: 'account', payload })
+      emit({ channel: 'providers', payload: settings.listProviders() })
+      emit({ channel: 'settings', payload: settings.get() })
+    },
   })
   await account.load()
   const requireAccount = () => {
     if (!account.isConnected()) {
-      throw new Error('请先登录 Atrium 账号后再使用（登录后也可在设置中配置自带 API Key / Ollama）')
+      throw new Error(
+        tr(
+          '请先登录 Atrium 账号后再使用（登录后也可在设置中配置自带 API Key / Ollama）',
+          'Sign in to your Atrium account first. After that you can also add your own API key or Ollama in Settings.',
+        ),
+      )
     }
   }
   const terminal = new TerminalManager({
@@ -214,6 +241,10 @@ async function main(): Promise<void> {
     keyboard: (input) => callHost('computer.keyboard', input),
     window: (input) => callHost('computer.window', input),
     wait: (opts) => callHost('computer.wait', opts),
+    annotate: (input) => callHost('computer.annotate', input),
+    batch: (input) => callHost('computer.batch', input),
+    resume: () => callHost('computer.resume'),
+    setAutoPauseOnMouse: (enabled) => callHost('computer.setAutoPauseOnMouse', enabled),
     setHud: (state) => callHost('computer.setHud', state),
     prewarm: () => callHost('computer.prewarm'),
     abort: () => callHost('computer.abort'),
@@ -227,6 +258,7 @@ async function main(): Promise<void> {
   }
   const plugins = new PluginManager({
     dir,
+    appVersion: start.appVersion,
     mcp,
     getDisabledSkills: () => settings.get().disabledSkills ?? [],
     setDisabledSkills: (disabledSkills) => {
@@ -234,7 +266,9 @@ async function main(): Promise<void> {
     },
   })
   account.setFeatureChecker((feature) => plugins.hasFeature(feature))
+  bindPluginFeatureChecker((feature) => plugins.hasFeature(feature))
   const marketHub = new MarketHub({
+    appVersion: start.appVersion,
     getAuthToken: () => account.getSessionToken(),
     getAccountState: () => account.getState(),
     getWorkspace: () => settings.get().workspace,
@@ -276,6 +310,10 @@ async function main(): Promise<void> {
   const pendingApprovalsByChat = new Map<string, Set<string>>()
   const turnStartAt = new Map<string, number>()
   let errorTaskbarTimer: ReturnType<typeof setTimeout> | null = null
+  let lastInstantScroll: { deltaX: number; deltaY: number; at: number } | null = null
+
+  const emitProviders = () => emit({ channel: 'providers', payload: settings.listProviders() })
+  const emitSettings = () => emit({ channel: 'settings', payload: settings.get() })
 
   const syncDesktopPrefs = () => {
     const cfg = settings.get()
@@ -287,6 +325,22 @@ async function main(): Promise<void> {
       locale: cfg.locale,
       quickEntryShortcut: cfg.quickEntryShortcut ?? 'Alt+Space',
     }).catch(() => undefined)
+  }
+
+  const syncSkydiveConfig = async () => {
+    const cfg = settings.get()
+    const enabled = plugins.hasFeature('live')
+    const st = await callHost('skydive.syncConfig', {
+      enabled,
+      shortcut: cfg.skydiveShortcut ?? DEFAULT_SKYDIVE_SHORTCUT,
+      mode: cfg.skydiveMode === 'guide' ? 'guide' : 'collaborate',
+      autoPauseOnMouse: cfg.skydiveAutoPauseOnMouse !== false,
+    }).catch(() => null)
+    if (st) {
+      emit({ channel: 'skydive', payload: st })
+      if (enabled) void computerBridge.prewarm?.().catch(() => undefined)
+    }
+    return st
   }
 
   const syncKeepAwake = () => {
@@ -483,6 +537,12 @@ async function main(): Promise<void> {
     },
   })
 
+  const ensureProviderRoute = async (provider?: { managedBy?: 'relaypulse' }, model?: string) => {
+    if (provider?.managedBy === 'relaypulse' && model?.trim()) {
+      await account.ensureKeyGroupForModel(model.trim()).catch(() => undefined)
+    }
+  }
+
   const automations = new AutomationManager({
     dir,
     dataDir,
@@ -496,6 +556,7 @@ async function main(): Promise<void> {
     terminal,
     memory,
     knowledge,
+    onBeforeModelCall: ensureProviderRoute,
     emitAgent: (payload) => {
       trackAgentLifecycle(payload)
       emit({ channel: 'agent', payload })
@@ -506,15 +567,26 @@ async function main(): Promise<void> {
     onBackgroundActiveChange: (active) => void callHost('app.setBackgroundActive', active).catch(() => undefined),
   })
 
-  const ensureProviderRoute = async (provider?: { managedBy?: 'relaypulse' }, model?: string) => {
-    if (provider?.managedBy === 'relaypulse' && model?.trim()) {
-      await account.ensureKeyGroupForModel(model.trim()).catch(() => undefined)
-    }
-  }
-
   const syncRelayPulseRoute = async (model?: string) => {
     const active = settings.activeProvider()
     await ensureProviderRoute(active, model ?? active?.model)
+  }
+
+  const withTimeoutFallback = async <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((resolve) => {
+          timer = setTimeout(() => resolve(fallback), ms)
+          timer.unref?.()
+        }),
+      ])
+    } catch {
+      return fallback
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   const syncRelayPulseForConversation = async (conversationId?: string) => {
@@ -534,6 +606,9 @@ async function main(): Promise<void> {
         'app.syncPinnedApps',
         items.map((x) => ({ id: x.id, title: x.title, alwaysOnTop: x.alwaysOnTop })),
       ).catch(() => undefined)
+    },
+    onStorageChange: (delta) => {
+      emit({ channel: 'artifactAppStorage', payload: delta })
     },
   })
 
@@ -605,17 +680,32 @@ async function main(): Promise<void> {
       if (patch.quickEntryShortcut !== undefined && (updated.quickEntryShortcut ?? '') !== prevShortcut) {
         await callHost('app.updateQuickShortcut', updated.quickEntryShortcut ?? '').catch(() => undefined)
       }
+      if (
+        patch.skydiveShortcut !== undefined ||
+        patch.skydiveMode !== undefined ||
+        patch.skydiveAutoPauseOnMouse !== undefined
+      ) {
+        await syncSkydiveConfig()
+      }
       const nextMode = resolveConfiguredBrowserMode(updated)
       if (nextMode && (patch.browserMode !== undefined || (patch.locale !== undefined && nextMode !== prevMode))) {
         const snap = await callHost('browser.setMode', nextMode).catch(() => null)
         if (snap) emit({ channel: 'browser', payload: snap })
       }
+      if (patch.voiceMode !== undefined || patch.voiceEndpoint !== undefined || patch.voiceModel !== undefined) {
+        clearSpeechCache()
+      }
+      emitSettings()
       return updated
     },
     'providers.list': () => settings.listProviders(),
-    'providers.save': (draft) => {
+    'providers.save': async (draft) => {
       if (draft.managedBy !== 'relaypulse') requireAccount()
-      return settings.saveProvider(draft)
+      const saved = await settings.saveProvider(draft)
+      clearSpeechCache()
+      emitProviders()
+      emitSettings()
+      return saved
     },
     'providers.selectModel': async (providerId, model) => {
       requireAccount()
@@ -624,19 +714,31 @@ async function main(): Promise<void> {
       if (provider?.managedBy === 'relaypulse') {
         await syncRelayPulseRoute(model)
       }
+      emitProviders()
+      emitSettings()
       return res
     },
     'providers.fetchModels': async (target) => {
       requireAccount()
       const draft = typeof target === 'string' ? settings.getProvider(target) : target
-      if (!draft) return { ok: false, error: '未找到指定的模型供应商。' }
+      if (!draft) return { ok: false, error: providerNotFoundMessage() }
       return fetchDraftModels(settings, draft)
     },
-    'providers.setModels': (providerId, models, activeModel) => {
+    'providers.setModels': async (providerId, models, activeModel) => {
       requireAccount()
-      return settings.setProviderModels(providerId, models, activeModel)
+      const updated = await settings.setProviderModels(providerId, models, activeModel)
+      emitProviders()
+      emitSettings()
+      return updated
     },
-    'providers.remove': (id) => settings.removeProvider(id),
+    'providers.remove': async (id) => {
+      await settings.removeProvider(id)
+      if (settings.get().skydiveProviderId === id) {
+        await settings.update({ skydiveProviderId: '', skydiveModel: '' }).catch(() => undefined)
+      }
+      emitProviders()
+      emitSettings()
+    },
     'providers.test': (draft) => {
       requireAccount()
       return testDraft(settings, draft)
@@ -683,7 +785,10 @@ async function main(): Promise<void> {
     'mcp.prompts': () => mcp.prompts(),
     'mcp.getPrompt': (serverId, name, args) => mcp.getPrompt(serverId, name, args),
     'terminal.list': () => terminal.list(),
-    'terminal.create': (opts) => terminal.create(opts),
+    'terminal.create': async (opts) => {
+      if (!opts?.command) await prewarmPtyHelper(dataDir).catch(() => undefined)
+      return terminal.create(opts)
+    },
     'terminal.read': (id) => terminal.read(id),
     'terminal.write': (id, data) => terminal.write(id, data),
     'terminal.resize': (id, cols, rows) => terminal.resize(id, cols, rows),
@@ -711,6 +816,9 @@ async function main(): Promise<void> {
     'market.installPlugin': async (id) => {
       const res = await marketHub.installPlugin(id)
       await account.syncUnlockedPluginModels(plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
+      await syncSkydiveConfig()
+      emitProviders()
+      emitSettings()
       return res
     },
     'system.runtimes': () => detectRuntimes(),
@@ -755,7 +863,11 @@ async function main(): Promise<void> {
     },
     'chats.remove': async (id) => {
       agent.clearQueue(id)
-      agent.stop(id)
+      agent.disposeConversation(id)
+      pendingApprovalsByChat.delete(id)
+      turnStartAt.delete(id)
+      if (activeKeepAwakeRuns.delete(id)) syncKeepAwake()
+      syncTaskbarState()
       await previews.stopForConversation(id).catch(() => undefined)
       const conv = await chats.get(id)
       await chats.remove(id)
@@ -1128,20 +1240,42 @@ async function main(): Promise<void> {
     'plugins.list': () => plugins.list(),
     'plugins.get': (id) => plugins.get(id),
     'plugins.discover': (workspace) => plugins.discoverLocal(workspace ?? settings.get().workspace),
-    'plugins.importLocal': (sourcePaths) => plugins.importLocal(sourcePaths),
-    'plugins.importFolder': (folderPath) => plugins.importFolder(folderPath),
-    'plugins.importGithub': (repoUrl) => plugins.importGithub(repoUrl),
+    'plugins.importLocal': async (sourcePaths) => {
+      const res = await plugins.importLocal(sourcePaths)
+      await syncSkydiveConfig()
+      return res
+    },
+    'plugins.importFolder': async (folderPath) => {
+      const res = await plugins.importFolder(folderPath)
+      await syncSkydiveConfig()
+      return res
+    },
+    'plugins.importGithub': async (repoUrl) => {
+      const res = await plugins.importGithub(repoUrl)
+      await syncSkydiveConfig()
+      return res
+    },
     'plugins.setEnabled': async (id, enabled) => {
       const list = await plugins.setEnabled(id, enabled)
       await account.syncUnlockedPluginModels(plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
+      await syncSkydiveConfig()
+      emitProviders()
+      emitSettings()
       return list
     },
     'plugins.unlock': async (id, password) => {
       const existing = plugins.list().find((p) => p.id === id)
       if (!existing) throw new Error(`Plugin "${id}" was not found.`)
+      plugins.assertAppVersionCompatible(existing, existing.displayName || existing.name)
+      // Only official password-gated plugins may send an unlock password to Atrium Cloud.
+      if (!existing.requiresUnlock) {
+        throw new Error(`Plugin "${existing.displayName || existing.name}" does not use an unlock password.`)
+      }
       const res = await account.unlockPlugin(id, password)
       const updated = await plugins.markUnlocked(id, true)
       await account.syncUnlockedPluginModels(plugins.hasFeature('deepseek-unfiltered'), res.models).catch(() => undefined)
+      emitProviders()
+      emitSettings()
       return {
         plugin: updated,
         unlockedGroups: res.unlockedGroups,
@@ -1151,6 +1285,9 @@ async function main(): Promise<void> {
     'plugins.remove': async (id) => {
       await plugins.remove(id)
       await account.syncUnlockedPluginModels(plugins.hasFeature('deepseek-unfiltered')).catch(() => undefined)
+      await syncSkydiveConfig()
+      emitProviders()
+      emitSettings()
     },
     'plugins.activeTheme': () => plugins.getActiveTheme(),
     'sandbox.info': () => detectSandboxCapabilities(),
@@ -1170,13 +1307,203 @@ async function main(): Promise<void> {
     'knowledge.reindex': (workspace) => knowledge.reindex(workspace ?? settings.get().workspace),
     'knowledge.search': (query, workspace, topK) =>
       knowledge.search(query, workspace ?? settings.get().workspace, topK),
-    'speech.transcribe': (req) => transcribeSpeech(settings, req),
-    'speech.saveKey': (apiKey) => saveSpeechApiKey(apiKey),
+    'speech.transcribe': (req) =>
+      transcribeSpeech(settings, req, {
+        withModelRoute: (provider, model, fn) => {
+          if (provider.managedBy === 'relaypulse') {
+            return account.runWithModelRoute(model, fn)
+          }
+          return fn()
+        },
+      }),
+    'speech.status': () => resolveSpeechStatus(settings),
+    'speech.saveKey': (apiKey) => {
+      clearSpeechCache()
+      return saveSpeechApiKey(apiKey)
+    },
     'speech.hasKey': () => hasSpeechApiKey(),
     'browser.state': (conversationId) => callHost('browser.state', conversationId),
     'browser.open': async (url, conversationId) => browserBridge.open(url, conversationId),
     'browser.action': async (action, conversationId) => browserBridge.action(action, conversationId),
     'browser.capture': async (conversationId) => browserBridge.capture(conversationId),
+    'skydive.state': () => callHost('skydive.state'),
+    'skydive.setMode': async (mode) => {
+      if (!plugins.hasFeature('live')) {
+        throw new Error(tr('请先在插件中启用官方插件「Live · 实时控屏伴随」。', 'Enable the official "Live" plugin first.'))
+      }
+      const next = mode === 'guide' ? 'guide' : 'collaborate'
+      await settings.update({ skydiveMode: next })
+      const st = await callHost('skydive.setMode', next)
+      if (st.conversationId) agent.setSkydiveMode(st.conversationId, next)
+      emit({ channel: 'skydive', payload: st })
+      return st
+    },
+    'skydive.send': async (opts) => {
+      requireAccount()
+      if (!plugins.hasFeature('live')) {
+        throw new Error(tr('请先在插件中启用官方插件「Live · 实时控屏伴随」。', 'Enable the official "Live" plugin first.'))
+      }
+      const cfg = settings.get()
+      const mode = opts.mode === 'guide' || opts.mode === 'collaborate'
+        ? opts.mode
+        : cfg.skydiveMode === 'guide'
+          ? 'guide'
+          : 'collaborate'
+
+      // Zero-model instant bypass (~20ms) for unambiguous, safe, reversible navigation/scroll/stop commands.
+      if (!opts.images || opts.images.length === 0) {
+        const instantCmd = parseInstantLiveCommand(opts.text, {
+          platform: process.platform,
+          lastScroll: lastInstantScroll,
+        })
+        if (instantCmd && (mode === 'collaborate' || instantCmd.safeInGuide)) {
+          const startedAt = Date.now()
+          if (instantCmd.kind === 'pause') {
+            if (opts.conversationId) agent.stop(opts.conversationId)
+            await callHost('computer.abort').catch(() => undefined)
+          } else if (instantCmd.kind === 'clear_annotations') {
+            await callHost('computer.annotate', { action: 'clear' }).catch(() => undefined)
+          } else if (instantCmd.kind === 'scroll') {
+            await Promise.all([
+              callHost('computer.resume').catch(() => undefined),
+              callHost('computer.mouse', {
+                action: 'scroll',
+                x: 640,
+                y: 360,
+                deltaX: instantCmd.deltaX,
+                deltaY: instantCmd.deltaY,
+                captureAfter: false,
+              }),
+            ])
+            lastInstantScroll = {
+              deltaX: instantCmd.deltaX,
+              deltaY: instantCmd.deltaY,
+              at: Date.now(),
+            }
+          } else if (instantCmd.kind === 'hotkey') {
+            // Overlap resume with window list; when triggered from the focused Atrium Live bar,
+            // focus the topmost non-Atrium window first so hotkeys hit the user's app instead of Live.
+            const [, winSnap] = await Promise.all([
+              callHost('computer.resume').catch(() => undefined),
+              withTimeoutFallback(
+                callHost('computer.window', { action: 'list', captureAfter: false }).catch(() => null),
+                1_500,
+                null,
+              ),
+            ])
+            if (winSnap?.windows?.length && !winSnap.windows.some((w) => w.foreground)) {
+              const targetWin = winSnap.windows.find((w) => !w.minimized)
+              if (targetWin?.hwnd) {
+                await withTimeoutFallback(
+                  callHost('computer.window', { action: 'focus', handle: targetWin.hwnd, captureAfter: false }).catch(() => null),
+                  1_500,
+                  null,
+                )
+              }
+            }
+            await callHost('computer.keyboard', {
+              action: 'hotkey',
+              keys: instantCmd.keys,
+              captureAfter: false,
+            })
+          }
+          return {
+            conversationId: opts.conversationId ?? '',
+            steered: false,
+            instant: {
+              label: tr(instantCmd.labelZh, instantCmd.labelEn),
+              elapsedMs: Math.max(1, Date.now() - startedAt),
+            },
+          }
+        }
+      }
+
+      const preferredProviderId = opts.providerId?.trim() || cfg.skydiveProviderId?.trim()
+      const preferredProvider =
+        (preferredProviderId ? settings.getProvider(preferredProviderId) : undefined) ?? settings.activeProvider()
+      const providerModels = preferredProvider
+        ? Array.from(new Set([preferredProvider.model, ...(preferredProvider.models ?? [])].filter(Boolean)))
+        : []
+      const requestedModel =
+        opts.model?.trim() ||
+        (preferredProviderId && preferredProvider?.id === preferredProviderId ? cfg.skydiveModel?.trim() : undefined)
+      const preferredModel =
+        requestedModel && (providerModels.length === 0 || providerModels.includes(requestedModel))
+          ? requestedModel
+          : preferredProvider?.model
+
+      let conversation = opts.conversationId ? await chats.get(opts.conversationId) : null
+      if (!conversation) {
+        conversation = await chats.create({
+          workspace: cfg.workspace,
+          providerId: preferredProvider?.id,
+          model: preferredModel,
+        })
+        emit({ channel: 'chats', payload: chats.list() })
+        emit({ channel: 'agent', payload: { type: 'conversation_sync', conversation } })
+      } else if (
+        preferredProvider &&
+        (conversation.providerId !== preferredProvider.id || (preferredModel && conversation.model !== preferredModel))
+      ) {
+        await chats.setModel(conversation.id, preferredProvider.id, preferredModel)
+        conversation = (await chats.get(conversation.id)) ?? conversation
+        emit({ channel: 'chats', payload: chats.list() })
+        emit({ channel: 'agent', payload: { type: 'conversation_sync', conversation } })
+      }
+      // Run independent pre-turn I/O concurrently (resume, snapshot capture, RelayPulse route sync,
+      // and Live active-conversation binding) without re-hydrating the conversation from disk.
+      let imgs = opts.images ? [...opts.images] : []
+      let liveTurnContext: string | undefined
+      const routeTarget = resolveConversationTarget(settings.listProviders(), settings.get().activeProviderId, conversation)
+      const capturePromise =
+        opts.autoCaptureScreen && imgs.length === 0
+          ? (async () => {
+              const useSom = opts.som ?? (cfg.skydiveSomOverlay !== false)
+              const snap = await withTimeoutFallback(
+                callHost('skydive.captureDesktopSnapshot', { som: useSom }).catch(() => null),
+                6_000,
+                null,
+              )
+              if (snap) return { snap, fallbackImg: null as ImageAttachment | null }
+              const fallbackImg = await withTimeoutFallback(callHost('skydive.captureScreen').catch(() => null), 4_000, null)
+              return { snap: null, fallbackImg }
+            })()
+          : Promise.resolve({ snap: null, fallbackImg: null as ImageAttachment | null })
+
+      const [, capturedResult] = await Promise.all([
+        withTimeoutFallback(callHost('computer.resume').catch(() => undefined), 1_500, undefined),
+        capturePromise,
+        withTimeoutFallback(ensureProviderRoute(routeTarget?.provider, routeTarget?.model), 4_000, undefined),
+        withTimeoutFallback(callHost('skydive.setConversation', conversation.id).catch(() => null), 1_500, null),
+      ])
+
+      if (capturedResult.snap) {
+        agent.recordDesktopSnapshot(conversation.id, capturedResult.snap)
+        const img = toDesktopImageAttachment(capturedResult.snap, 'live-screen')
+        if (img) imgs = [img]
+        const appHint = inferAppLiveHints(capturedResult.snap.windows, process.platform)
+        liveTurnContext =
+          `[Live Desktop Snapshot — coordinates in desktop_mouse / desktop_batch / desktop_annotate map directly to this attached screenshot and its [d1].. UI element refs]\n` +
+          formatDesktopSnapshotText(capturedResult.snap) +
+          (appHint ? `\n${appHint}` : '')
+      } else if (capturedResult.fallbackImg) {
+        imgs = [capturedResult.fallbackImg]
+      }
+      const { steered } = agent.steerOrSend(conversation, opts.text, imgs.length > 0 ? imgs : undefined, {
+        skydiveMode: mode,
+        turnContext: liveTurnContext,
+      })
+      return { conversationId: conversation.id, steered }
+    },
+    'skydive.resume': async () => {
+      await callHost('computer.resume')
+      const st = await callHost('skydive.state')
+      emit({ channel: 'skydive', payload: st })
+      return st
+    },
+    'skydive.clearAnnotations': async () => {
+      await callHost('computer.annotate', { action: 'clear' }).catch(() => undefined)
+    },
     'policy.inspect': (workspace) => inspectWorkspacePolicy(workspace ?? settings.get().workspace),
     'policy.save': (workspace, scope, config) => saveWorkspacePolicy(workspace ?? settings.get().workspace, scope, config),
     'policy.checkPath': (workspace, targetPath, op) => {
@@ -1268,23 +1595,65 @@ async function main(): Promise<void> {
   await platform.load()
   automations.startScheduler()
   syncDesktopPrefs()
+  await syncSkydiveConfig()
   if (settings.get().quickEntryShortcut) {
     void callHost('app.updateQuickShortcut', settings.get().quickEntryShortcut!).catch(() => undefined)
   }
 
   for (const port of waitingPorts.splice(0)) attach(port)
 
+  // Schedule idle startup & periodic mark-and-sweep GC for unreferenced blobs (keeping <1h blobs safe).
+  let blobGcStartTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    blobGcStartTimer = null
+    void chats.gcBlobs().catch(() => undefined)
+  }, 60_000)
+  blobGcStartTimer.unref?.()
+  let blobGcInterval: ReturnType<typeof setInterval> | null = setInterval(() => {
+    void chats.gcBlobs().catch(() => undefined)
+  }, 6 * 60 * 60 * 1000)
+  blobGcInterval.unref?.()
+
   let stopping = false
   shutdown = () => {
     if (stopping) return
     stopping = true
+    if (errorTaskbarTimer) {
+      clearTimeout(errorTaskbarTimer)
+      errorTaskbarTimer = null
+    }
+    if (blobGcStartTimer) {
+      clearTimeout(blobGcStartTimer)
+      blobGcStartTimer = null
+    }
+    if (blobGcInterval) {
+      clearInterval(blobGcInterval)
+      blobGcInterval = null
+    }
     coalescer.dispose()
-    platform.shutdown()
-    automations.shutdown()
+    agent.stopAll()
     previews.shutdown()
     terminal.shutdown()
+    disposeSpeechWorker()
     closeAllRemoteConnections()
-    void Promise.allSettled([ideBridge.shutdown(), mcp.shutdown()]).finally(() => process.exit(0))
+    const drain = (async () => {
+      await Promise.allSettled([
+        platform.shutdown(),
+        automations.shutdown(),
+        ideBridge.shutdown(),
+        mcp.shutdown(),
+      ])
+      await chats.flushAll().catch(() => undefined)
+    })()
+    let hardTimer: ReturnType<typeof setTimeout> | null = null
+    const deadline = new Promise<void>((resolve) => {
+      hardTimer = setTimeout(resolve, 6_000)
+      hardTimer.unref?.()
+    })
+    void Promise.race([drain, deadline])
+      .finally(() => {
+        if (hardTimer) clearTimeout(hardTimer)
+        process.exit(0)
+      })
   }
   process.on('SIGTERM', shutdown)
 }
@@ -1338,14 +1707,15 @@ async function computeWorkspaceChanges(
 async function resolveDraftKey(settings: SettingsStore, draft: ProviderDraft): Promise<{ ok: true; key: string } | { ok: false; error: string }> {
   const key = draft.apiKey?.trim() || (draft.id ? await settings.providerKey(draft.id) : '')
   const local = /^https?:\/\/(localhost|127\.)/.test(draft.baseUrl)
-  if (!key && !local) return { ok: false, error: '请先填写 API Key。' }
+  if (!key && !local) return { ok: false, error: tr('请先填写 API Key。', 'Enter an API key first.') }
   return { ok: true, key }
 }
 
 async function testDraft(settings: SettingsStore, draft: ProviderDraft) {
   const resolved = await resolveDraftKey(settings, draft)
   if (!resolved.ok) return resolved
-  return testConnection(draft, resolved.key)
+  const stored = draft.id ? settings.getProvider(draft.id) : undefined
+  return testConnection(stored?.managedBy ? { ...draft, managedBy: stored.managedBy } : draft, resolved.key)
 }
 
 async function fetchDraftModels(settings: SettingsStore, draft: ProviderDraft) {
@@ -1378,7 +1748,7 @@ async function suggestCommitMessage(
   try {
     await onBeforeModelCall?.(provider, model)
     const apiKey = await settings.providerKey(provider.id)
-    const endpoint = endpointFor(provider, apiKey)
+    const endpoint = endpointFor(provider, apiKey, { model })
     const diffSnippet = changes.items
       .slice(0, 8)
       .map((i) => `[${i.status}] ${i.path} (+${i.additions}/-${i.deletions})\n${i.diff.slice(0, 1200)}`)

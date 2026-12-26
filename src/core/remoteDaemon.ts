@@ -51,6 +51,8 @@ export interface RemoteDaemonOptions {
   port?: number
   token?: string
   version?: string
+  /** Disabled by default for security: remote RPC clients cannot mutate `.atrium/policy*.json`. */
+  allowPolicyWrites?: boolean
 }
 
 export interface RunningRemoteDaemon {
@@ -59,8 +61,23 @@ export interface RunningRemoteDaemon {
   url: string
   canonicalUri: string
   token: string
+  maskedToken: string
   workspace: string
   close: () => Promise<void>
+}
+
+export function formatHostForUrl(rawHost: string): string {
+  const clean = rawHost.trim().replace(/^\[|\]$/g, '')
+  if (!clean || clean === '0.0.0.0') return '127.0.0.1'
+  if (clean === '::') return '[::1]'
+  if (clean.includes(':')) return `[${clean}]`
+  return clean
+}
+
+export function maskBearerToken(token: string): string {
+  const clean = token.trim()
+  if (clean.length <= 8) return '****'
+  return `${clean.slice(0, 4)}…${clean.slice(-4)}`
 }
 
 function constantTimeBearerMatch(header: string | undefined, expectedToken: string): boolean {
@@ -151,8 +168,17 @@ export async function startRemoteWorkspaceDaemon(opts: RemoteDaemonOptions): Pro
       case 'files.readPreview':
         return readWorkspacePreview(ws, String(params.path ?? ''))
 
-      case 'files.saveArtifact':
-        return saveArtifactFile(ws, String(params.path ?? ''), String(params.content ?? ''))
+      case 'files.saveArtifact': {
+        const relPath = String(params.path ?? '').trim().replace(/^[/\\]+/, '')
+        const wsReal = await resolveInsideReal(ws, '.')
+        const abs = await resolveInsideReal(ws, relPath)
+        const rel = relative(wsReal, abs).replace(/\\/g, '/') || relPath
+        const decision = await evaluateFileWritePolicy(ws, rel)
+        if (!decision.allowed) {
+          throw new Error(decision.reason ?? `Writing to "${rel}" is blocked by project security policy.`)
+        }
+        return saveArtifactFile(ws, relPath, String(params.content ?? ''))
+      }
 
       case 'files.readTool': {
         const name = String(params.name ?? '')
@@ -219,6 +245,11 @@ export async function startRemoteWorkspaceDaemon(opts: RemoteDaemonOptions): Pro
         return inspectWorkspacePolicy(ws)
 
       case 'policy.save': {
+        if (opts.allowPolicyWrites !== true) {
+          throw new Error(
+            'Blocked: remote policy.save RPC is disabled by default for security. Edit .atrium/policy.json directly on the host machine.',
+          )
+        }
         const scope = params.scope === 'local' ? 'local' : 'project'
         const cfg =
           params.config && typeof params.config === 'object' && !Array.isArray(params.config)
@@ -358,16 +389,18 @@ export async function startRemoteWorkspaceDaemon(opts: RemoteDaemonOptions): Pro
 
   const addr = server.address() as AddressInfo
   const actualPort = addr.port
-  const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host
+  const displayHost = formatHostForUrl(host)
   const url = `http://${displayHost}:${actualPort}`
   const canonicalUri = `atrium-remote://${displayHost}:${actualPort}`
+  const maskedToken = maskBearerToken(token)
 
-  return {
+  const handle: RunningRemoteDaemon = {
     host,
     port: actualPort,
     url,
     canonicalUri,
     token,
+    maskedToken,
     workspace: rootWorkspace,
     close: () =>
       new Promise<void>((done) => {
@@ -375,4 +408,18 @@ export async function startRemoteWorkspaceDaemon(opts: RemoteDaemonOptions): Pro
         server.close(() => done())
       }),
   }
+
+  Object.defineProperty(handle, Symbol.for('nodejs.util.inspect.custom'), {
+    enumerable: false,
+    value: () => ({
+      host,
+      port: actualPort,
+      url,
+      canonicalUri,
+      token: maskedToken,
+      workspace: rootWorkspace,
+    }),
+  })
+
+  return handle
 }

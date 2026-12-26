@@ -14,6 +14,7 @@ import type {
   OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js'
 import type { McpServerConfig } from '../../shared/types.ts'
+import { tr } from '../locale.ts'
 import { netFetch } from '../net.ts'
 import { renderAtriumOAuthPage } from '../oauth_page.ts'
 import { getSecret, secretKey, setSecret } from '../secrets.ts'
@@ -61,8 +62,10 @@ export async function hasStoredOAuthBundle(serverId: string): Promise<boolean> {
 function callbackPage(ok: boolean, message: string): string {
   return renderAtriumOAuthPage({
     ok,
-    title: ok ? '连接成功' : '授权失败',
-    heading: ok ? 'MCP 服务已连接至 Atrium' : 'MCP OAuth 授权失败',
+    title: ok ? tr('连接成功', 'Connected') : tr('授权失败', 'Authorization failed'),
+    heading: ok
+      ? tr('MCP 服务已连接至 Atrium', 'MCP server connected to Atrium')
+      : tr('MCP OAuth 授权失败', 'MCP OAuth authorization failed'),
     message,
     providerLabel: 'MCP OAuth',
   })
@@ -256,19 +259,27 @@ export async function startMcpOAuthFlow(
     const returnedState = reqUrl.searchParams.get('state')
     if (returnedState !== stateToken) {
       res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(callbackPage(false, 'State verification failed. Please retry from Atrium.'))
+      res.end(callbackPage(false, tr('状态校验失败，请回到 Atrium 重试。', 'State verification failed. Please retry from Atrium.')))
       rejectCode(new Error('OAuth state mismatch.'))
       return
     }
     const code = reqUrl.searchParams.get('code')
     if (!code) {
       res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(callbackPage(false, 'Authorization code was missing in the callback.'))
+      res.end(callbackPage(false, tr('回调中缺少授权码。', 'Authorization code was missing in the callback.')))
       rejectCode(new Error('OAuth callback did not contain an authorization code.'))
       return
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-    res.end(callbackPage(true, 'Authorization complete. You can close this browser tab and return to Atrium.'))
+    res.end(
+      callbackPage(
+        true,
+        tr(
+          '授权完成，可以关闭此标签页并回到 Atrium。',
+          'Authorization complete. You can close this browser tab and return to Atrium.',
+        ),
+      ),
+    )
     resolveCode(code)
   })
 

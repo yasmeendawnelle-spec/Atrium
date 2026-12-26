@@ -3,7 +3,7 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { RpcPeer } from '../shared/rpc.ts'
 import type { AtriumApi, CoreEvent, CoreMethod } from '../shared/ipc.ts'
-import type { BrowserSnapshot, BrowserViewLayout, UpdateState } from '../shared/types.ts'
+import type { BrowserSnapshot, BrowserViewLayout, SkydiveState, UpdateState } from '../shared/types.ts'
 
 // The DOM MessagePort that Electron hands the preload. Declared locally
 // because the preload is typechecked with the Node config (no DOM lib).
@@ -58,6 +58,8 @@ ipcRenderer.on(
     payload:
       | { action: 'open_chat'; conversationId: string }
       | { action: 'focus_quick_input' }
+      | { action: 'focus_skydive_input' }
+      | { action: 'skydive_hidden' }
       | { action: 'new_chat' }
       | { action: 'open_settings'; section?: 'general' | 'system' },
   ) => {
@@ -67,6 +69,10 @@ ipcRenderer.on(
 
 ipcRenderer.on('app:browser', (_event, payload: BrowserSnapshot) => {
   dispatch({ channel: 'browser', payload })
+})
+
+ipcRenderer.on('app:skydive', (_event, payload: SkydiveState) => {
+  dispatch({ channel: 'skydive', payload })
 })
 
 ipcRenderer.send('core:connect')
@@ -99,6 +105,19 @@ const api: AtriumApi = {
     quickOpenChat: (conversationId: string) => ipcRenderer.invoke('app.quickOpenChat', conversationId),
     quickHide: () => ipcRenderer.invoke('app.quickHide'),
     quickResize: (height: number) => ipcRenderer.invoke('app.quickResize', height),
+    skydiveOpen: () => ipcRenderer.invoke('app.skydiveOpen'),
+    skydiveHide: () => ipcRenderer.invoke('app.skydiveHide'),
+    skydiveToggle: () => ipcRenderer.invoke('app.skydiveToggle'),
+    skydiveResize: (height: number) => {
+      ipcRenderer.send('app.skydiveResize', height)
+      return Promise.resolve()
+    },
+    skydiveOpenChat: (conversationId: string) => ipcRenderer.invoke('app.skydiveOpenChat', conversationId),
+    skydiveState: () => ipcRenderer.invoke('app.skydiveState'),
+    skydiveAbort: () => ipcRenderer.invoke('app.skydiveAbort'),
+    skydiveResume: () => ipcRenderer.invoke('app.skydiveResume'),
+    skydiveClearAnnotations: () => ipcRenderer.invoke('app.skydiveClearAnnotations'),
+    skydiveCaptureScreen: () => ipcRenderer.invoke('app.skydiveCaptureScreen'),
     openBrowserWindow: (url?: string) => ipcRenderer.invoke('app.openBrowserWindow', url),
     syncBrowserView: (layout: BrowserViewLayout | null) => ipcRenderer.invoke('app.syncBrowserView', layout),
     dockBrowserView: () => ipcRenderer.invoke('app.dockBrowserView'),

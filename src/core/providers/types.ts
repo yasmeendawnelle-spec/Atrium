@@ -1,4 +1,4 @@
-import type { Message, ReasoningEffort, ResponseTelemetry, ResponsesReasoning, ThinkingBlock, TokenUsage, ToolCall } from '../../shared/types.ts'
+import type { ImageAttachment, Message, ReasoningEffort, ResponseTelemetry, ResponsesReasoning, ThinkingBlock, TokenUsage, ToolCall } from '../../shared/types.ts'
 
 export interface ToolDef {
   name: string
@@ -198,24 +198,55 @@ export function repairHistory(messages: Message[]): Message[] {
   return out
 }
 
+function isAutoLiveScreenshot(img: ImageAttachment): boolean {
+  return (
+    img.id.startsWith('desktop_') ||
+    img.id.startsWith('skydive_') ||
+    img.name.startsWith('live-screen-') ||
+    img.name.startsWith('skydive-screen-')
+  )
+}
+
+function stripAutoLiveImages(m: Extract<Message, { role: 'user' }>): Message {
+  if (!m.images?.length) return m
+  const kept = m.images.filter((img) => !isAutoLiveScreenshot(img))
+  if (kept.length === m.images.length) return m
+  if (kept.length === 0) {
+    const { images: _dropped, ...rest } = m
+    return rest
+  }
+  return { ...m, images: kept }
+}
+
 /**
- * Keeps only the most recent `keepCount` tool screenshots when preparing API requests,
- * preventing multi-step Computer Use / Browser Use histories from overflowing request size or token budgets.
+ * Keeps only the most recent `keepCount` tool screenshots (and latest auto-captured Live
+ * user screenshot) when preparing API requests or estimating tokens, while preserving
+ * all manually attached user images.
  */
 export function retainRecentToolImages(messages: Message[], keepCount = 3): Message[] {
   let remaining = Math.max(0, Math.floor(keepCount))
   const keepIndices = new Set<number>()
-  for (let i = messages.length - 1; i >= 0 && remaining > 0; i--) {
+  let liveUserRemaining = 1
+  const keepLiveUserIndices = new Set<number>()
+  for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!
-    if (m.role === 'tool' && m.images && m.images.length > 0) {
+    if (m.role === 'tool' && m.images && m.images.length > 0 && remaining > 0) {
       keepIndices.add(i)
       remaining--
+    } else if (m.role === 'user' && liveUserRemaining > 0 && m.images?.some(isAutoLiveScreenshot)) {
+      keepLiveUserIndices.add(i)
+      liveUserRemaining--
     }
   }
   return messages.map((m, idx) => {
-    if (m.role !== 'tool' || !m.images?.length || keepIndices.has(idx)) return m
-    const { images: _dropped, ...rest } = m
-    return rest
+    if (m.role === 'tool' && m.images?.length && !keepIndices.has(idx)) {
+      const { images: _dropped, ...rest } = m
+      return rest
+    }
+    if (m.role === 'user' && m.images?.length && !keepLiveUserIndices.has(idx)) {
+      return stripAutoLiveImages(m)
+    }
+    return m
   })
 }
 
@@ -224,25 +255,47 @@ export function retainRecentToolImages(messages: Message[], keepCount = 3): Mess
  * Instead of evicting 1 image on every single step (which mutates the early prefix and
  * busts 100% of prompt cache on every frame after `keepMin`), retains between `keepMin`
  * and `keepMin + batchStep - 1` screenshots and evicts only at fixed `batchStep` boundaries.
+ * Also applies quantized eviction (keepMin=1, batchStep=2) to auto-captured Live desktop
+ * user screenshots while leaving manually attached user images untouched.
  */
 export function retainToolImagesForCache(messages: Message[], keepMin = 3, batchStep = 3): Message[] {
   const safeMin = Math.max(1, Math.floor(keepMin))
   const safeStep = Math.max(1, Math.floor(batchStep))
   const maxBeforeEvict = safeMin + safeStep - 1
-  const imageMsgIndices: number[] = []
+  const toolImageMsgIndices: number[] = []
+  const liveUserImageMsgIndices: number[] = []
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!
     if (m.role === 'tool' && m.images && m.images.length > 0) {
-      imageMsgIndices.push(i)
+      toolImageMsgIndices.push(i)
+    } else if (m.role === 'user' && m.images?.some(isAutoLiveScreenshot)) {
+      liveUserImageMsgIndices.push(i)
     }
   }
-  if (imageMsgIndices.length <= maxBeforeEvict) return messages
-  const evictCount = Math.floor((imageMsgIndices.length - safeMin) / safeStep) * safeStep
-  if (evictCount <= 0) return messages
-  const dropSet = new Set(imageMsgIndices.slice(0, evictCount))
+
+  const dropToolSet = new Set<number>()
+  if (toolImageMsgIndices.length > maxBeforeEvict) {
+    const evictCount = Math.floor((toolImageMsgIndices.length - safeMin) / safeStep) * safeStep
+    for (let i = 0; i < evictCount; i++) dropToolSet.add(toolImageMsgIndices[i]!)
+  }
+
+  const liveKeepMin = 1
+  const liveBatchStep = 2
+  const dropLiveUserSet = new Set<number>()
+  if (liveUserImageMsgIndices.length > liveKeepMin + liveBatchStep - 1) {
+    const evictLive = Math.floor((liveUserImageMsgIndices.length - liveKeepMin) / liveBatchStep) * liveBatchStep
+    for (let i = 0; i < evictLive; i++) dropLiveUserSet.add(liveUserImageMsgIndices[i]!)
+  }
+
+  if (dropToolSet.size === 0 && dropLiveUserSet.size === 0) return messages
   return messages.map((m, idx) => {
-    if (!dropSet.has(idx) || m.role !== 'tool') return m
-    const { images: _dropped, ...rest } = m
-    return rest
+    if (m.role === 'tool' && dropToolSet.has(idx)) {
+      const { images: _dropped, ...rest } = m
+      return rest
+    }
+    if (m.role === 'user' && dropLiveUserSet.has(idx)) {
+      return stripAutoLiveImages(m)
+    }
+    return m
   })
 }

@@ -28,8 +28,21 @@ import {
   type StreamHandlers,
 } from './types.ts'
 
+const CONTEXT_OVERFLOW_RE =
+  /context[_ ]?length|maximum context|too many tokens|token limit|prompt is too long|exceeds.*(?:context|limit)|input length.*exceeds|reduce the length/i
+
 function headers(endpoint: ProviderEndpoint): Record<string, string> {
   const h: Record<string, string> = { 'content-type': 'application/json' }
+  if (endpoint.extraHeaders) {
+    for (const [rawKey, rawVal] of Object.entries(endpoint.extraHeaders)) {
+      const k = rawKey.trim()
+      if (!k || !rawVal) continue
+      const lower = k.toLowerCase()
+      if (lower === 'content-type') continue
+      if (lower === 'authorization' && endpoint.apiKey) continue
+      h[k] = rawVal
+    }
+  }
   if (endpoint.apiKey) h.authorization = `Bearer ${endpoint.apiKey}`
   return h
 }
@@ -176,7 +189,7 @@ const effortCaps = new Map<string, WireEffort>()
 export const responsesAdapter: ProviderAdapter = {
   async chat(endpoint: ProviderEndpoint, req: ChatRequest, handlers: StreamHandlers): Promise<ChatResult> {
     const url = responsesUrl(endpoint.baseUrl, 'responses')
-    const hostKey = `${endpoint.baseUrl}::${req.model}`
+    const hostKey = `${endpoint.baseUrl.trim().replace(/\/+$/, '').toLowerCase()}::${req.model.trim().toLowerCase()}`
     const wantRich = (req.maxTokens ?? 1024) > 64 && !plainFallbackHosts.has(hostKey)
     const post = (body: Record<string, unknown>) =>
       netFetch(url, { method: 'POST', headers: headers(endpoint), body: JSON.stringify(body), signal: req.signal })
@@ -185,33 +198,34 @@ export const responsesAdapter: ProviderAdapter = {
     // A model that rejects only the effort level (e.g. `max` on a model that tops out at
     // `xhigh`) steps down one level at a time and keeps the rich fields.
     if (wantRich && (res.status === 400 || res.status === 422)) {
-      let errText = await res.text().catch(() => '')
-      let sent = (body.reasoning as { effort?: WireEffort } | undefined)?.effort
-      let lower = sent ? lowerEffort(sent) : undefined
-      while (lower && isEffortRejection(errText)) {
-        body = buildBody(req, true, lower)
-        res = await post(body)
-        if (res.ok) {
-          if (effortCaps.size > 200) effortCaps.clear()
-          effortCaps.set(hostKey, lower)
-          break
+      let errText = await res.clone().text().catch(() => '')
+      if (!CONTEXT_OVERFLOW_RE.test(errText)) {
+        let sent = (body.reasoning as { effort?: WireEffort } | undefined)?.effort
+        let lower = sent ? lowerEffort(sent) : undefined
+        while (lower && isEffortRejection(errText)) {
+          body = buildBody(req, true, lower)
+          res = await post(body)
+          if (res.ok) {
+            if (effortCaps.size > 200) effortCaps.clear()
+            effortCaps.set(hostKey, lower)
+            break
+          }
+          if (res.status !== 400 && res.status !== 422) break
+          errText = await res.clone().text().catch(() => '')
+          if (CONTEXT_OVERFLOW_RE.test(errText)) break
+          sent = lower
+          lower = lowerEffort(sent)
         }
-        if (res.status !== 400 && res.status !== 422) break
-        errText = await res.text().catch(() => '')
-        sent = lower
-        lower = lowerEffort(sent)
+        // Compatible Responses proxies may reject `include`, `store`, or `prompt_cache_key`.
+        // Only remember the fallback after the degraded retry actually succeeds.
+        if ((res.status === 400 || res.status === 422) && !CONTEXT_OVERFLOW_RE.test(errText)) {
+          res = await post(buildBody(req, false))
+          if (res.ok) {
+            if (plainFallbackHosts.size > 200) plainFallbackHosts.clear()
+            plainFallbackHosts.add(hostKey)
+          }
+        }
       }
-    }
-    // Compatible Responses proxies may reject `include`, `store`, or `prompt_cache_key`.
-    if (wantRich && (res.status === 400 || res.status === 422)) {
-      if (plainFallbackHosts.size > 200) plainFallbackHosts.clear()
-      plainFallbackHosts.add(hostKey)
-      res = await netFetch(url, {
-        method: 'POST',
-        headers: headers(endpoint),
-        body: JSON.stringify(buildBody(req, false)),
-        signal: req.signal,
-      })
     }
     if (!res.ok || !res.body) throw await httpError(res, 'The model API')
 

@@ -1,17 +1,28 @@
 // Sandboxed Programmatic Tool Calling (PTC) engine (`run_tool_script`).
 // Lets the model batch multiple read/search/MCP/edit tool calls, loops, and filtering
-// in a single isolated worker_threads + VM round-trip, returning only distilled output
-// to the context window. Running inside a dedicated Worker guarantees timeouts and
-// user aborts terminate infinite loops (even after `await` or inside `toJSON()`).
-import { Worker } from 'node:worker_threads'
+// in a single isolated child-process round-trip, returning only distilled output to the
+// context window.
+//
+// Security model (defense-in-depth):
+// 1. Dedicated child Node process launched with `--permission` and NO `--allow-fs-read`,
+//    `--allow-fs-write`, `--allow-child-process`, `--allow-worker`, or `--allow-addons`.
+// 2. Sanitized minimal `env` (no API keys, tokens, or host secrets) + `process.env` wiped
+//    and outbound networking (`fetch`, `WebSocket`, `net`, `dgram`, `dns`) disabled inside
+//    the child before untrusted code runs.
+// 3. Hardened `vm.Context` with `codeGeneration: { strings: false, wasm: false }`, captured
+//    VM intrinsics, and primitive-only host bridge callbacks wrapped in `try {} catch {}` so
+//    NO host-realm object or exception can ever cross into the untrusted script realm.
+// 4. Hard timeout + AbortSignal kill (`SIGKILL`), heap cap, and stdout/stderr size caps.
+import { spawn, type ChildProcess } from 'node:child_process'
 import type { ToolInfo } from '../../shared/types.ts'
 
 export const MAX_PTC_TOOL_CALLS = 40
 const DEFAULT_PTC_TIMEOUT_MS = 20_000
 const MAX_PTC_TIMEOUT_MS = 60_000
 const MAX_PTC_OUTPUT_CHARS = 32_000
-const WORKER_MAX_OLD_GEN_MB = 256
-const WORKER_MAX_YOUNG_GEN_MB = 64
+const MAX_CHILD_STDOUT_BYTES = 256 * 1024
+const MAX_CHILD_STDERR_BYTES = 16 * 1024
+const CHILD_MAX_OLD_GEN_MB = 256
 
 export const RUN_TOOL_SCRIPT_TOOL: ToolInfo = {
   name: 'run_tool_script',
@@ -69,6 +80,7 @@ const READ_ONLY_PTC_ALLOWED = new Set([
   'preview_logs',
   'search_memory',
   'knowledge_search',
+  'get_ide_diagnostics',
   'mcp_list_resources',
   'mcp_read_resource',
   'mcp_search_tools',
@@ -95,86 +107,170 @@ function formatTimeoutSeconds(timeoutMs: number): string {
   return timeoutMs % 1000 === 0 ? `${timeoutMs / 1000}s` : `${(timeoutMs / 1000).toFixed(1)}s`
 }
 
+export function resolveNodePermissionFlag(nodeVersion = process.versions.node): string {
+  const [majorRaw, minorRaw] = String(nodeVersion || '22.19.0').split('.')
+  const major = Number(majorRaw) || 0
+  const minor = Number(minorRaw) || 0
+  if (major > 22 || (major === 22 && minor >= 13)) {
+    return '--permission'
+  }
+  return '--experimental-permission'
+}
+
+function buildPtcChildEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    NODE_NO_WARNINGS: '1',
+    TZ: 'UTC',
+    LANG: 'C.UTF-8',
+  }
+  if (process.versions.electron) {
+    env.ELECTRON_RUN_AS_NODE = '1'
+  }
+  return env
+}
+
+function killPtcChild(child: ChildProcess): void {
+  try {
+    child.stdin?.destroy()
+  } catch {
+    /* ignore */
+  }
+  try {
+    child.kill('SIGKILL')
+  } catch {
+    try {
+      child.kill()
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 const VM_BOOTSTRAP_SOURCE = `(function(hostRequest, hostLog) {
   'use strict';
+  // Capture VM-realm intrinsics before user code can mutate prototypes.
+  const _ArrayIsArray = Array.isArray;
+  const _FunctionCall = Function.prototype.call;
+  const _JSONStringify = JSON.stringify;
+  const _JSONParse = JSON.parse;
+  const _Map = Map;
+  const _MapGet = Map.prototype.get;
+  const _MapSet = Map.prototype.set;
+  const _MapDelete = Map.prototype.delete;
+  const _ObjectAssign = Object.assign;
+  const _ObjectFreeze = Object.freeze;
+  const _Promise = Promise;
+  const _String = String;
+  const _Error = Error;
+  const _StringSlice = String.prototype.slice;
+
   let nextReqId = 1;
-  const pending = new Map();
+  const pending = new _Map();
+
+  const toSafeString = (v) => {
+    if (typeof v === 'string') return v;
+    try {
+      const s = _String(v);
+      return typeof s === 'string' ? s : '';
+    } catch {
+      return '';
+    }
+  };
 
   const resolveCall = (id, resJson) => {
-    const resolver = pending.get(id);
+    const resolver = _FunctionCall.call(_MapGet, pending, id);
     if (!resolver) return;
-    pending.delete(id);
-    resolver(resJson);
+    _FunctionCall.call(_MapDelete, pending, id);
+    resolver(typeof resJson === 'string' ? resJson : '{}');
   };
 
   const callRaw = async (name, argsObj) => {
-    const reqJson = JSON.stringify({
-      name: String(name || ''),
-      args: argsObj && typeof argsObj === 'object' && !Array.isArray(argsObj) ? argsObj : {},
-    });
+    let reqJson = '';
+    try {
+      const serialized = _JSONStringify({
+        name: toSafeString(name),
+        args: argsObj && typeof argsObj === 'object' && !_ArrayIsArray(argsObj) ? argsObj : {},
+      });
+      reqJson = typeof serialized === 'string' ? serialized : '{"name":"","args":{}}';
+    } catch {
+      throw new _Error('Tool arguments could not be serialized to JSON.');
+    }
     const reqId = nextReqId++;
-    const resJson = await new Promise((resolve) => {
-      pending.set(reqId, resolve);
+    const resJson = await new _Promise((resolve) => {
+      _FunctionCall.call(_MapSet, pending, reqId, resolve);
       hostRequest(reqId, reqJson);
     });
-    const parsed = JSON.parse(resJson);
-    if (parsed.fatalError) {
-      throw new Error(parsed.fatalError);
+    const parsed = _JSONParse(resJson);
+    if (parsed && parsed.fatalError) {
+      throw new _Error(toSafeString(parsed.fatalError));
     }
     return parsed;
   };
 
   const unwrapOutput = async (name, argsObj) => {
     const res = await callRaw(name, argsObj);
-    if (res.isError) {
-      throw new Error(res.output || ('Tool ' + name + ' failed'));
+    if (res && res.isError) {
+      throw new _Error(toSafeString(res.output) || ('Tool ' + toSafeString(name) + ' failed'));
     }
-    return res.output;
+    return res ? res.output : '';
   };
 
-  const tools = Object.freeze({
+  const tools = _ObjectFreeze({
     call: (name, args) => callRaw(name, args),
-    listDir: (path) => unwrapOutput('list_dir', path ? { path: String(path) } : {}),
+    listDir: (path) => unwrapOutput('list_dir', path ? { path: toSafeString(path) } : {}),
     list_dir: (opts) => unwrapOutput('list_dir', typeof opts === 'string' ? { path: opts } : (opts || {})),
-    readFile: (path, opts) => unwrapOutput('read_file', Object.assign({ path: String(path) }, opts || {})),
+    readFile: (path, opts) => unwrapOutput('read_file', _ObjectAssign({ path: toSafeString(path) }, opts || {})),
     read_file: (opts) => unwrapOutput('read_file', typeof opts === 'string' ? { path: opts } : (opts || {})),
     search: (query, opts) =>
       unwrapOutput(
         'search',
-        typeof query === 'string' ? Object.assign({ query }, opts || {}) : (query || {}),
+        typeof query === 'string' ? _ObjectAssign({ query }, opts || {}) : (query || {}),
       ),
-    writeFile: (path, content) => unwrapOutput('write_file', { path: String(path), content: String(content) }),
+    writeFile: (path, content) => unwrapOutput('write_file', { path: toSafeString(path), content: toSafeString(content) }),
     write_file: (opts) => unwrapOutput('write_file', opts || {}),
     editFile: (path, oldString, newString, replaceAll) =>
       unwrapOutput('edit_file', {
-        path: String(path),
-        old_string: String(oldString),
-        new_string: String(newString),
+        path: toSafeString(path),
+        old_string: toSafeString(oldString),
+        new_string: toSafeString(newString),
         ...(replaceAll ? { replace_all: true } : {}),
       }),
     edit_file: (opts) => unwrapOutput('edit_file', opts || {}),
     mcpListTools: (query, server) =>
       unwrapOutput('mcp_search_tools', {
-        ...(query ? { query: String(query) } : {}),
-        ...(server ? { server: String(server) } : {}),
+        ...(query ? { query: toSafeString(query) } : {}),
+        ...(server ? { server: toSafeString(server) } : {}),
       }),
-    mcpCall: (exposedName, args) => unwrapOutput(String(exposedName), args || {}),
+    mcpCall: (exposedName, args) => unwrapOutput(toSafeString(exposedName), args || {}),
   });
 
   const formatArg = (v) => {
     if (typeof v === 'string') return v;
     try {
-      return JSON.stringify(v);
-    } catch {
-      return String(v);
-    }
+      const j = _JSONStringify(v);
+      if (typeof j === 'string') return j;
+    } catch {}
+    try {
+      const s = _String(v);
+      if (typeof s === 'string') return s;
+    } catch {}
+    return '[unserializable]';
   };
 
-  const consoleFacade = Object.freeze({
-    log: (...items) => hostLog('LOG', items.map(formatArg).join(' ')),
-    info: (...items) => hostLog('INFO', items.map(formatArg).join(' ')),
-    warn: (...items) => hostLog('WARN', items.map(formatArg).join(' ')),
-    error: (...items) => hostLog('ERROR', items.map(formatArg).join(' ')),
+  const joinArgs = (items) => {
+    let out = '';
+    for (let i = 0; i < items.length; i++) {
+      if (i > 0) out += ' ';
+      out += formatArg(items[i]);
+    }
+    return out;
+  };
+
+  const consoleFacade = _ObjectFreeze({
+    log: (...items) => hostLog('LOG', joinArgs(items)),
+    info: (...items) => hostLog('INFO', joinArgs(items)),
+    warn: (...items) => hostLog('WARN', joinArgs(items)),
+    error: (...items) => hostLog('ERROR', joinArgs(items)),
   });
 
   const serializeReturn = (value, maxChars) => {
@@ -184,25 +280,27 @@ const VM_BOOTSTRAP_SOURCE = `(function(hostRequest, hostLog) {
       serialized = value;
     } else {
       try {
-        serialized = JSON.stringify(value, null, 2);
+        const j = _JSONStringify(value, null, 2);
+        serialized = typeof j === 'string' ? j : '';
       } catch {
         try {
-          serialized = String(value);
+          const s = _String(value);
+          serialized = typeof s === 'string' ? s : '[unserializable return value]';
         } catch {
           serialized = '[unserializable return value]';
         }
       }
     }
     if (typeof serialized !== 'string') return '';
-    return serialized.length > maxChars ? serialized.slice(0, maxChars) : serialized;
+    return serialized.length > maxChars ? _FunctionCall.call(_StringSlice, serialized, 0, maxChars) : serialized;
   };
 
   const formatError = (err) => {
     try {
       if (err && typeof err === 'object' && 'message' in err) {
-        return String(err.message);
+        return toSafeString(err.message) || 'Script failed.';
       }
-      return String(err);
+      return toSafeString(err) || 'Script failed.';
     } catch {
       return 'Script threw an unserializable error';
     }
@@ -210,76 +308,167 @@ const VM_BOOTSTRAP_SOURCE = `(function(hostRequest, hostLog) {
 
   globalThis.tools = tools;
   globalThis.console = consoleFacade;
-  return { resolveCall, serializeReturn, formatError };
+  return _ObjectFreeze({ resolveCall, serializeReturn, formatError });
 })`
 
-const PTC_WORKER_SOURCE = `
+const PTC_CHILD_RUNNER_SOURCE = `
 'use strict';
 const vm = require('node:vm');
-const { parentPort, workerData } = require('node:worker_threads');
+const net = require('node:net');
+const dgram = require('node:dgram');
+const dns = require('node:dns');
 
-const { bootstrapSource, code, maxOutputChars } = workerData;
-
-const hostRequest = (id, reqJson) => {
-  parentPort.postMessage({ type: 'call', id: Number(id), reqJson: String(reqJson ?? '') });
-};
-Object.setPrototypeOf(hostRequest, null);
-
-const hostLog = (level, text) => {
-  parentPort.postMessage({ type: 'log', level: String(level ?? 'LOG'), text: String(text ?? '') });
-};
-Object.setPrototypeOf(hostLog, null);
-
-const context = vm.createContext(Object.create(null), {
-  name: 'AtriumPTC',
-  codeGeneration: { strings: false, wasm: false },
-});
-
-let bridge;
-try {
-  const bootstrapFn = vm.runInContext(bootstrapSource, context, {
-    filename: 'ptc-bootstrap.js',
-    timeout: 1000,
-  });
-  bridge = bootstrapFn(hostRequest, hostLog);
-} catch (err) {
-  parentPort.postMessage({
-    type: 'error',
-    message: err && typeof err === 'object' && 'message' in err ? String(err.message) : String(err),
-  });
-  process.exit(0);
+// Wipe environment variables inside the isolated process.
+for (const k of Object.keys(process.env)) {
+  try { delete process.env[k]; } catch {}
 }
 
-parentPort.on('message', (msg) => {
-  if (msg && msg.type === 'result') {
-    bridge.resolveCall(Number(msg.id), String(msg.resJson ?? '{}'));
+// Defense-in-depth: disable outbound network primitives in addition to Node --permission.
+const denyNetwork = () => {
+  const err = new Error('Network access is disabled inside PTC sandbox');
+  err.code = 'ERR_ACCESS_DENIED';
+  throw err;
+};
+for (const g of ['fetch', 'WebSocket', 'EventSource', 'XMLHttpRequest']) {
+  try { delete globalThis[g]; } catch {}
+}
+try {
+  net.Socket.prototype.connect = denyNetwork;
+  net.connect = denyNetwork;
+  net.createConnection = denyNetwork;
+  dgram.createSocket = denyNetwork;
+  dns.lookup = denyNetwork;
+  dns.resolve = denyNetwork;
+} catch {}
+
+const writeStdout = process.stdout.write.bind(process.stdout);
+const safeStringify = JSON.stringify;
+
+const sendLine = (obj, exitAfter) => {
+  let line = '';
+  try {
+    line = safeStringify(obj) + '\\n';
+  } catch {
+    line = '{"type":"error","message":"Failed to serialize PTC IPC message."}\\n';
+  }
+  if (exitAfter) {
+    try {
+      writeStdout(line, () => process.exit(0));
+    } catch {
+      process.exit(0);
+    }
+    return;
+  }
+  try { writeStdout(line); } catch {}
+};
+
+let initialized = false;
+let bridge = null;
+let maxLogChars = 32000;
+let loggedChars = 0;
+
+// Host bridge callbacks: strictly check primitive types (never call String()/Number()
+// on VM values) and swallow all errors so no host-realm exception can ever leak to VM.
+const hostRequest = (id, reqJson) => {
+  try {
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) return;
+    if (typeof reqJson !== 'string' || reqJson.length > 262144) return;
+    sendLine({ type: 'call', id, reqJson }, false);
+  } catch {}
+};
+Object.setPrototypeOf(hostRequest, null);
+Object.freeze(hostRequest);
+
+const hostLog = (level, text) => {
+  try {
+    if (typeof level !== 'string' || typeof text !== 'string') return;
+    if (loggedChars >= maxLogChars) return;
+    const cleanLevel = level.slice(0, 16);
+    const remaining = maxLogChars - loggedChars;
+    const cleanText = text.length > remaining ? text.slice(0, remaining) : text;
+    loggedChars += cleanText.length + 1;
+    sendLine({ type: 'log', level: cleanLevel, text: cleanText }, false);
+  } catch {}
+};
+Object.setPrototypeOf(hostLog, null);
+Object.freeze(hostLog);
+
+const startExecution = (bootstrapSource, code, maxOutputChars) => {
+  maxLogChars = typeof maxOutputChars === 'number' && maxOutputChars > 0 ? maxOutputChars : 32000;
+  const context = vm.createContext(Object.create(null), {
+    name: 'AtriumPTC',
+    codeGeneration: { strings: false, wasm: false },
+  });
+
+  try {
+    const bootstrapFn = vm.runInContext(bootstrapSource, context, {
+      filename: 'ptc-bootstrap.js',
+      timeout: 1000,
+    });
+    bridge = bootstrapFn(hostRequest, hostLog);
+  } catch (err) {
+    sendLine({
+      type: 'error',
+      message: err && typeof err === 'object' && 'message' in err ? String(err.message) : 'Failed to initialize PTC sandbox.',
+    }, true);
+    return;
+  }
+
+  (async () => {
+    try {
+      const userWrapperSource = '(async () => {\\n' + code + '\\n})()';
+      const script = new vm.Script(userWrapperSource, { filename: 'tool_script.js' });
+      const returnValue = await Promise.resolve(script.runInContext(context));
+      const hasReturnValue = returnValue !== undefined;
+      let serializedReturn = '';
+      if (hasReturnValue) {
+        const rawRet = bridge.serializeReturn(returnValue, maxLogChars + 1024);
+        serializedReturn = typeof rawRet === 'string' ? rawRet : '';
+      }
+      sendLine({ type: 'done', hasReturnValue, serializedReturn }, true);
+    } catch (err) {
+      let msg = 'Script failed.';
+      try {
+        const formatted = bridge.formatError(err);
+        if (typeof formatted === 'string' && formatted) msg = formatted;
+      } catch {}
+      sendLine({ type: 'error', message: msg }, true);
+    }
+  })();
+};
+
+let stdinBuf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  stdinBuf += chunk;
+  let nl;
+  while ((nl = stdinBuf.indexOf('\\n')) >= 0) {
+    const line = stdinBuf.slice(0, nl).trim();
+    stdinBuf = stdinBuf.slice(nl + 1);
+    if (!line) continue;
+    let msg;
+    try { msg = JSON.parse(line); } catch { continue; }
+    if (!msg || typeof msg !== 'object') continue;
+    if (msg.type === 'init' && !initialized) {
+      initialized = true;
+      startExecution(
+        typeof msg.bootstrapSource === 'string' ? msg.bootstrapSource : '',
+        typeof msg.code === 'string' ? msg.code : '',
+        typeof msg.maxOutputChars === 'number' ? msg.maxOutputChars : 32000,
+      );
+    } else if (msg.type === 'result' && bridge) {
+      try {
+        bridge.resolveCall(Number(msg.id), typeof msg.resJson === 'string' ? msg.resJson : '{}');
+      } catch {}
+    }
   }
 });
-
-(async () => {
-  try {
-    const userWrapperSource = '(async () => {\\n' + code + '\\n})()';
-    const script = new vm.Script(userWrapperSource, { filename: 'tool_script.js' });
-    const returnValue = await Promise.resolve(script.runInContext(context));
-    const hasReturnValue = returnValue !== undefined;
-    const serializedReturn = hasReturnValue
-      ? bridge.serializeReturn(returnValue, maxOutputChars + 1024)
-      : '';
-    parentPort.postMessage({
-      type: 'done',
-      hasReturnValue,
-      serializedReturn,
-    });
-  } catch (err) {
-    parentPort.postMessage({
-      type: 'error',
-      message: bridge.formatError(err),
-    });
-  }
-})();
+process.stdin.on('end', () => {
+  if (!initialized) process.exit(0);
+});
 `
 
-type WorkerToParentMessage =
+type ChildToParentMessage =
   | { type: 'call'; id: number; reqJson: string }
   | { type: 'log'; level: string; text: string }
   | { type: 'done'; hasReturnValue: boolean; serializedReturn: string }
@@ -395,22 +584,23 @@ export async function executePtcScript(opts: ExecutePtcOptions): Promise<PtcTool
   return new Promise<PtcToolDispatchResult>((resolve) => {
     let settled = false
     let timer: ReturnType<typeof setTimeout> | null = null
-    let worker: Worker
+    let child: ChildProcess
+    let stdoutBuf = ''
+    let totalStdoutBytes = 0
+    let stderrBuf = ''
 
     try {
-      worker = new Worker(PTC_WORKER_SOURCE, {
-        eval: true,
-        execArgv: [],
-        workerData: {
-          bootstrapSource: VM_BOOTSTRAP_SOURCE,
-          code,
-          maxOutputChars: MAX_PTC_OUTPUT_CHARS,
+      const permFlag = resolveNodePermissionFlag()
+      child = spawn(
+        process.execPath,
+        [permFlag, `--max-old-space-size=${CHILD_MAX_OLD_GEN_MB}`, '--no-warnings', '-e', PTC_CHILD_RUNNER_SOURCE],
+        {
+          env: buildPtcChildEnv(),
+          windowsHide: true,
+          shell: false,
+          stdio: ['pipe', 'pipe', 'pipe'],
         },
-        resourceLimits: {
-          maxOldGenerationSizeMb: WORKER_MAX_OLD_GEN_MB,
-          maxYoungGenerationSizeMb: WORKER_MAX_YOUNG_GEN_MB,
-        },
-      })
+      )
     } catch (err) {
       resolve(formatErrorResult(err instanceof Error ? err.message : String(err)))
       return
@@ -428,10 +618,8 @@ export async function executePtcScript(opts: ExecutePtcOptions): Promise<PtcTool
       if (settled) return
       settled = true
       cleanup()
-      void worker
-        .terminate()
-        .catch(() => undefined)
-        .finally(() => resolve(result))
+      killPtcChild(child)
+      resolve(result)
     }
 
     const onAbort = () => {
@@ -443,20 +631,29 @@ export async function executePtcScript(opts: ExecutePtcOptions): Promise<PtcTool
     }, timeoutMs)
     opts.signal.addEventListener('abort', onAbort, { once: true })
 
-    worker.on('message', (msg: WorkerToParentMessage) => {
+    child.stdin?.on('error', () => {
+      /* ignore EPIPE when child exits or is killed */
+    })
+
+    const sendToChild = (payload: Record<string, unknown>) => {
+      if (settled || !child.stdin || child.stdin.destroyed) return
+      try {
+        child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8')
+      } catch {
+        /* child already terminating */
+      }
+    }
+
+    const handleChildMessage = (msg: ChildToParentMessage) => {
       if (settled || !msg || typeof msg !== 'object') return
       if (msg.type === 'log') {
-        appendLog(msg.level, msg.text)
+        appendLog(String(msg.level ?? 'LOG'), String(msg.text ?? ''))
         return
       }
       if (msg.type === 'call') {
-        void dispatchToolJson(msg.reqJson).then((resJson) => {
+        void dispatchToolJson(String(msg.reqJson ?? '')).then((resJson) => {
           if (settled) return
-          try {
-            worker.postMessage({ type: 'result', id: msg.id, resJson })
-          } catch {
-            /* worker already terminating */
-          }
+          sendToChild({ type: 'result', id: msg.id, resJson })
         })
         return
       }
@@ -467,15 +664,57 @@ export async function executePtcScript(opts: ExecutePtcOptions): Promise<PtcTool
       if (msg.type === 'error') {
         finish(formatErrorResult(String(msg.message ?? 'Script failed.')))
       }
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return
+      totalStdoutBytes += chunk.length
+      if (totalStdoutBytes > MAX_CHILD_STDOUT_BYTES) {
+        finish(formatErrorResult('PTC script exceeded maximum IPC output buffer limit.'))
+        return
+      }
+      stdoutBuf += chunk.toString('utf8')
+      let nl = stdoutBuf.indexOf('\n')
+      while (nl >= 0) {
+        const line = stdoutBuf.slice(0, nl).trim()
+        stdoutBuf = stdoutBuf.slice(nl + 1)
+        if (line) {
+          try {
+            const parsed = JSON.parse(line) as ChildToParentMessage
+            handleChildMessage(parsed)
+          } catch {
+            /* ignore non-protocol noise */
+          }
+        }
+        if (settled) return
+        nl = stdoutBuf.indexOf('\n')
+      }
     })
 
-    worker.on('error', (err) => {
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrBuf.length < MAX_CHILD_STDERR_BYTES) {
+        stderrBuf += chunk.toString('utf8').slice(0, MAX_CHILD_STDERR_BYTES - stderrBuf.length)
+      }
+    })
+
+    child.on('error', (err) => {
       finish(formatErrorResult(err instanceof Error ? err.message : String(err)))
     })
 
-    worker.on('exit', (exitCode) => {
+    child.on('exit', (exitCode, exitSignal) => {
       if (settled) return
-      finish(formatErrorResult(`PTC worker exited unexpectedly (code ${exitCode}).`))
+      const tail = stderrBuf.trim()
+      const detail = tail
+        ? `PTC sandbox exited unexpectedly (${exitSignal ?? `code ${exitCode}`}): ${tail.slice(0, 400)}`
+        : `PTC sandbox exited unexpectedly (${exitSignal ?? `code ${exitCode}`}).`
+      finish(formatErrorResult(detail))
+    })
+
+    sendToChild({
+      type: 'init',
+      bootstrapSource: VM_BOOTSTRAP_SOURCE,
+      code,
+      maxOutputChars: MAX_PTC_OUTPUT_CHARS,
     })
   })
 }

@@ -35,10 +35,12 @@ import {
   RELAYPULSE_PROD_ORIGIN,
   RELAYPULSE_STAGING_ORIGIN,
   SUBSCRIPTION_CATEGORY_SPECS,
+  USER_SUBSCRIPTIONS_PAUSED,
   getAvatarPreset,
   getCategoryPlans,
   isAllowedWhitelistEmail,
   isStagingOrigin,
+  type SubscriptionCategoryPlan,
 } from '@shared/relaypulse.ts'
 import type {
   RechargeOrderInfo,
@@ -163,34 +165,46 @@ async function processAvatarFile(file: File): Promise<string> {
 type PlanTranslationId =
   | 'gpt_standard'
   | 'gpt_pro'
+  | 'gpt_max'
   | 'claude_standard'
   | 'claude_pro'
+  | 'claude_max'
   | 'gemini_standard'
   | 'gemini_pro'
+  | 'gemini_max'
   | 'deepseek_standard'
   | 'deepseek_pro'
+  | 'deepseek_max'
   | 'zhipu_standard'
   | 'zhipu_pro'
+  | 'zhipu_max'
   | 'kimi_standard'
   | 'kimi_pro'
+  | 'kimi_max'
 
 function asPlanKey(planId: string): PlanTranslationId {
   switch (planId) {
     case 'gpt_standard':
     case 'gpt_pro':
+    case 'gpt_max':
     case 'claude_standard':
     case 'claude_pro':
+    case 'claude_max':
     case 'gemini_standard':
     case 'gemini_pro':
+    case 'gemini_max':
     case 'deepseek_standard':
     case 'deepseek_pro':
+    case 'deepseek_max':
     case 'zhipu_standard':
     case 'zhipu_pro':
+    case 'zhipu_max':
     case 'kimi_standard':
     case 'kimi_pro':
+    case 'kimi_max':
       return planId
     default:
-      return 'gpt_standard'
+      return 'claude_standard'
   }
 }
 
@@ -840,12 +854,14 @@ export function AccountStatusCard() {
   const [confirmPwd, setConfirmPwd] = useState('')
   const [passwordError, setPasswordError] = useState<string | null>(null)
   const [topUpOpen, setTopUpOpen] = useState(false)
+  const [checkoutPlan, setCheckoutPlan] = useState<SubscriptionCategoryPlan | null>(null)
   const [payChannel, setPayChannel] = useState<RechargePayChannel>('wxpay')
   const [amountInput, setAmountInput] = useState('50')
   const [activeOrder, setActiveOrder] = useState<RechargeOrderInfo | null>(null)
   const [orderStatus, setOrderStatus] = useState<RechargeOrderStatusResult['status'] | null>(null)
   const [topUpError, setTopUpError] = useState<string | null>(null)
   const avatarInputRef = useRef<HTMLInputElement>(null)
+  const topUpTrayRef = useRef<HTMLElement>(null)
 
   useEffect(() => {
     if (!account.connected || !topUpOpen || !activeOrder) return
@@ -859,7 +875,14 @@ export function AccountStatusCard() {
           setOrderStatus(res.status)
           if (res.paid) {
             if (res.state) setState({ account: res.state })
-            toast(t('account.topUpPaidToast', { amount: activeOrder.payCny.toFixed(2) }))
+            if (activeOrder.orderType === 'subscription') {
+              const planName = activeOrder.planId
+                ? t(`account.plans.${asPlanKey(activeOrder.planId)}.name`)
+                : (activeOrder.planName || t('account.sectionTitle'))
+              toast(t('account.subPaidToast', { name: planName, amount: activeOrder.payCny.toFixed(2) }))
+            } else {
+              toast(t('account.topUpPaidToast', { amount: activeOrder.payCny.toFixed(2) }))
+            }
           }
         })
         .catch(() => undefined)
@@ -939,7 +962,11 @@ export function AccountStatusCard() {
     category: SubscriptionCategory,
     level: SubscriptionTierLevel,
     planId: string,
-  ) => {
+  ): Promise<boolean> => {
+    if (USER_SUBSCRIPTIONS_PAUSED) {
+      toast(t('account.subscriptionsPausedToast'), 'error')
+      return false
+    }
     const prevEntry = account.subscriptions?.[category]
     const prevActive = Boolean(prevEntry?.active)
     setBusy('subscribe')
@@ -955,8 +982,10 @@ export function AccountStatusCard() {
         : t('account.subVerbActivated')
       const note = res.source === 'remote' ? t('account.subNoteRemote') : t('account.subNoteLocal')
       toast(t('account.subUpdatedToast', { verb, name: t(`account.plans.${planKey}.name`), note }))
+      return true
     } catch (err) {
       toast(errorMessage(err), 'error')
+      return false
     } finally {
       setBusy(null)
       setBusyPlanId(null)
@@ -1011,14 +1040,50 @@ export function AccountStatusCard() {
   }
 
   const openTopUpFor = () => {
+    setCheckoutPlan(null)
     setActiveOrder(null)
     setOrderStatus(null)
     setTopUpError(null)
     setTopUpOpen(true)
   }
 
+  const openSubscriptionCheckout = (plan: SubscriptionCategoryPlan) => {
+    if (USER_SUBSCRIPTIONS_PAUSED) {
+      toast(t('account.subscriptionsPausedToast'), 'error')
+      return
+    }
+    setCheckoutPlan(plan)
+    setActiveOrder(null)
+    setOrderStatus(null)
+    setTopUpError(null)
+    setTopUpOpen(true)
+    setTimeout(() => {
+      topUpTrayRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }, 30)
+  }
+
   const handleCreateOrder = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (checkoutPlan) {
+      setTopUpError(null)
+      setBusy('recharge')
+      try {
+        const order = await call('account.createRechargeOrder', {
+          orderType: 'subscription',
+          planId: checkoutPlan.id,
+          category: checkoutPlan.category,
+          level: checkoutPlan.level,
+          payChannel,
+        })
+        setActiveOrder(order)
+        setOrderStatus('pending')
+      } catch (err) {
+        setTopUpError(errorMessage(err))
+      } finally {
+        setBusy(null)
+      }
+      return
+    }
     const num = Number(amountInput)
     if (!Number.isFinite(num) || num < 1 || num > 50_000) {
       setTopUpError(t('account.topUpInvalidAmount'))
@@ -1028,6 +1093,7 @@ export function AccountStatusCard() {
     setBusy('recharge')
     try {
       const order = await call('account.createRechargeOrder', {
+        orderType: 'standard',
         payChannel,
         amountCny: num,
       })
@@ -1049,7 +1115,14 @@ export function AccountStatusCard() {
       setOrderStatus(res.status)
       if (res.paid) {
         if (res.state) setState({ account: res.state })
-        toast(t('account.topUpPaidToast', { amount: activeOrder.payCny.toFixed(2) }))
+        if (activeOrder.orderType === 'subscription') {
+          const planName = activeOrder.planId
+            ? t(`account.plans.${asPlanKey(activeOrder.planId)}.name`)
+            : (activeOrder.planName || t('account.sectionTitle'))
+          toast(t('account.subPaidToast', { name: planName, amount: activeOrder.payCny.toFixed(2) }))
+        } else {
+          toast(t('account.topUpPaidToast', { amount: activeOrder.payCny.toFixed(2) }))
+        }
       } else if (res.status === 'expired') {
         setTopUpError(t('account.topUpExpired'))
       } else if (res.status === 'amount_mismatch') {
@@ -1281,19 +1354,28 @@ export function AccountStatusCard() {
       </div>
 
       {topUpOpen && (
-        <section className="rp-topup-tray" aria-label={t('account.topUpTitle')}>
+        <section
+          ref={topUpTrayRef}
+          className="rp-topup-tray"
+          aria-label={checkoutPlan ? t('account.subPayTitle') : t('account.topUpTitle')}
+        >
           <div className="rp-topup-head">
             <div className="rp-topup-title-wrap">
               <div className="rp-sub-section-title">
                 <QrCode size={14} />
-                <span>{t('account.topUpTitle')}</span>
+                <span>{checkoutPlan ? t('account.subPayTitle') : t('account.topUpTitle')}</span>
               </div>
-              <p className="rp-topup-sub">{t('account.topUpSubtitle')}</p>
+              <p className="rp-topup-sub">
+                {checkoutPlan ? t('account.subPaySubtitle') : t('account.topUpSubtitle')}
+              </p>
             </div>
             <button
               type="button"
               className="rp-active-cancel-btn"
-              onClick={() => setTopUpOpen(false)}
+              onClick={() => {
+                setTopUpOpen(false)
+                setCheckoutPlan(null)
+              }}
               aria-label={t('common.close')}
             >
               <X size={14} />
@@ -1302,43 +1384,58 @@ export function AccountStatusCard() {
 
           {!activeOrder ? (
             <form className="rp-topup-form" onSubmit={(e) => void handleCreateOrder(e)}>
-              <div className="rp-topup-field">
-                <span className="rp-topup-label">{t('account.topUpAmountLabel')}</span>
-                <div className="rp-topup-amounts">
-                  {CNY_RECHARGE_PRESETS.map((amt) => {
-                    const isActive = Number(amountInput) === amt
-                    return (
-                      <button
-                        key={amt}
-                        type="button"
-                        className={`rp-amount-chip${isActive ? ' active' : ''}`}
-                        onClick={() => {
-                          setAmountInput(String(amt))
-                          setTopUpError(null)
-                        }}
-                      >
-                        {`¥${amt}`}
-                      </button>
-                    )
-                  })}
-                  <div className="rp-amount-custom">
-                    <span className="rp-amount-prefix">¥</span>
-                    <input
-                      className="input rp-amount-input"
-                      type="number"
-                      min={1}
-                      max={50_000}
-                      step="0.01"
-                      value={amountInput}
-                      onChange={(e) => {
-                        setAmountInput(e.target.value)
-                        setTopUpError(null)
-                      }}
-                      placeholder={t('account.topUpCustomPlaceholder')}
-                    />
+              {checkoutPlan ? (
+                <div className="rp-topup-field">
+                  <span className="rp-topup-label">{t('account.subPayPlanLabel')}</span>
+                  <div className="rp-topup-meta-row">
+                    <div>
+                      <strong>{t(`account.plans.${asPlanKey(checkoutPlan.id)}.name`)}</strong>
+                      <div className="rp-topup-sub" style={{ marginTop: 2 }}>{t('account.subPayCycleValue')}</div>
+                    </div>
+                    <strong className="rp-topup-due-val">
+                      ¥{Number.isInteger(checkoutPlan.priceCny) ? checkoutPlan.priceCny : checkoutPlan.priceCny.toFixed(1)}
+                    </strong>
                   </div>
                 </div>
-              </div>
+              ) : (
+                <div className="rp-topup-field">
+                  <span className="rp-topup-label">{t('account.topUpAmountLabel')}</span>
+                  <div className="rp-topup-amounts">
+                    {CNY_RECHARGE_PRESETS.map((amt) => {
+                      const isActive = Number(amountInput) === amt
+                      return (
+                        <button
+                          key={amt}
+                          type="button"
+                          className={`rp-amount-chip${isActive ? ' active' : ''}`}
+                          onClick={() => {
+                            setAmountInput(String(amt))
+                            setTopUpError(null)
+                          }}
+                        >
+                          {`¥${amt}`}
+                        </button>
+                      )
+                    })}
+                    <div className="rp-amount-custom">
+                      <span className="rp-amount-prefix">¥</span>
+                      <input
+                        className="input rp-amount-input"
+                        type="number"
+                        min={1}
+                        max={50_000}
+                        step="0.01"
+                        value={amountInput}
+                        onChange={(e) => {
+                          setAmountInput(e.target.value)
+                          setTopUpError(null)
+                        }}
+                        placeholder={t('account.topUpCustomPlaceholder')}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
 
               <div className="rp-topup-field">
                 <span className="rp-topup-label">{t('account.topUpChannelLabel')}</span>
@@ -1370,23 +1467,58 @@ export function AccountStatusCard() {
               )}
 
               <div className="rp-topup-submit-row">
-                <span className="rp-topup-tip">{t('account.topUpRedeemTip')}</span>
+                {checkoutPlan ? (
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    disabled={busy !== null}
+                    onClick={async () => {
+                      const ok = await handleSubscribeCategory(checkoutPlan.category, checkoutPlan.level, checkoutPlan.id)
+                      if (ok) {
+                        setTopUpOpen(false)
+                        setCheckoutPlan(null)
+                      }
+                    }}
+                  >
+                    <Wallet size={13} />
+                    <span>
+                      {t('account.subPayWithBalanceBtn', {
+                        price: Number.isInteger(checkoutPlan.priceCny) ? String(checkoutPlan.priceCny) : checkoutPlan.priceCny.toFixed(1),
+                      })}
+                    </span>
+                  </button>
+                ) : (
+                  <span className="rp-topup-tip">{t('account.topUpRedeemTip')}</span>
+                )}
                 <button type="submit" className="btn btn-primary btn-small" disabled={busy !== null}>
                   <QrCode size={13} />
-                  <span>{busy === 'recharge' ? t('account.topUpCreatingBtn') : t('account.topUpCreateBtn')}</span>
+                  <span>
+                    {busy === 'recharge'
+                      ? t('account.topUpCreatingBtn')
+                      : checkoutPlan
+                        ? t('account.subPayCreateBtn')
+                        : t('account.topUpCreateBtn')}
+                  </span>
                 </button>
               </div>
             </form>
           ) : orderStatus === 'paid' ? (
             <div className="rp-topup-paid-box">
               <CheckCircle2 size={30} className="rp-topup-paid-icon" />
-              <strong>{t('account.topUpPaidTitle')}</strong>
-              <span className="rp-topup-paid-meta">{`¥${activeOrder.payCny.toFixed(2)}`}</span>
+              <strong>
+                {activeOrder.orderType === 'subscription' ? t('account.subPaidTitle') : t('account.topUpPaidTitle')}
+              </strong>
+              <span className="rp-topup-paid-meta">
+                {activeOrder.orderType === 'subscription' && activeOrder.planId
+                  ? `${t(`account.plans.${asPlanKey(activeOrder.planId)}.name`)} · ¥${activeOrder.payCny.toFixed(2)}`
+                  : `¥${activeOrder.payCny.toFixed(2)}`}
+              </span>
               <button
                 type="button"
                 className="btn btn-primary btn-small"
                 onClick={() => {
                   setTopUpOpen(false)
+                  setCheckoutPlan(null)
                   setActiveOrder(null)
                   setOrderStatus(null)
                 }}
@@ -1404,6 +1536,16 @@ export function AccountStatusCard() {
                 />
               </div>
               <div className="rp-topup-order-info">
+                {activeOrder.orderType === 'subscription' && (
+                  <div className="rp-topup-meta-row">
+                    <span>{t('account.subPayPlanLabel')}</span>
+                    <strong>
+                      {activeOrder.planId
+                        ? t(`account.plans.${asPlanKey(activeOrder.planId)}.name`)
+                        : (activeOrder.planName || '')}
+                    </strong>
+                  </div>
+                )}
                 <div className="rp-topup-meta-row">
                   <span>{t('account.topUpAmountDue')}</span>
                   <strong className="rp-topup-due-val">¥{activeOrder.payCny.toFixed(2)}</strong>
@@ -1457,7 +1599,11 @@ export function AccountStatusCard() {
                     }}
                   >
                     <ArrowLeft size={13} />
-                    <span>{t('account.topUpBackToForm')}</span>
+                    <span>
+                      {activeOrder.orderType === 'subscription'
+                        ? t('account.subBackToForm')
+                        : t('account.topUpBackToForm')}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -1507,12 +1653,14 @@ export function AccountStatusCard() {
             <Crown size={14} />
             <span>{t('account.sectionTitle')}</span>
             <span className="rp-sub-count-pill">
-              {activeCategorySubs.length > 0
-                ? t('account.activeCountPill', { count: activeCategorySubs.length })
-                : t('account.multiZoneHint')}
+              {USER_SUBSCRIPTIONS_PAUSED
+                ? t('account.subscriptionsPausedBadge')
+                : activeCategorySubs.length > 0
+                  ? t('account.activeCountPill', { count: activeCategorySubs.length })
+                  : t('account.multiZoneHint')}
             </span>
           </div>
-          <span className="rp-sub-reset-hint">{t('account.resetHint')}</span>
+          {!USER_SUBSCRIPTIONS_PAUSED && <span className="rp-sub-reset-hint">{t('account.resetHint')}</span>}
         </div>
 
         {activeCategorySubs.length > 0 && (
@@ -1530,16 +1678,18 @@ export function AccountStatusCard() {
                         {entry.source === 'remote' ? t('account.sourceRemote') : t('account.sourceAtrium')}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      className="rp-active-cancel-btn"
-                      onClick={() => void handleCancelCategorySubscription(entry.category)}
-                      disabled={busy !== null}
-                      title={t('account.cancelCategoryTitle', { title: categoryTitle })}
-                      aria-label={t('account.cancelCategoryAria', { name: localizedName })}
-                    >
-                      <X size={12} />
-                    </button>
+                    {entry.source !== 'remote' && (
+                      <button
+                        type="button"
+                        className="rp-active-cancel-btn"
+                        onClick={() => void handleCancelCategorySubscription(entry.category)}
+                        disabled={busy !== null}
+                        title={t('account.cancelCategoryTitle', { title: categoryTitle })}
+                        aria-label={t('account.cancelCategoryAria', { name: localizedName })}
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
                   </div>
                   <div className="rp-sub-bar-head">
                     <span>{t('account.weeklyRemainingLabel')}</span>
@@ -1565,6 +1715,15 @@ export function AccountStatusCard() {
           </div>
         )}
 
+        {USER_SUBSCRIPTIONS_PAUSED ? (
+          <div className="rp-cat-meta" role="status">
+            <div className="rp-cat-meta-title">
+              <strong>{t('account.subscriptionsPausedTitle')}</strong>
+            </div>
+            <p className="rp-cat-meta-desc">{t('account.subscriptionsPausedDesc')}</p>
+          </div>
+        ) : (
+          <>
         <div className="rp-cat-tabs" role="tablist" aria-label={t('account.tabsAria')}>
           {SUBSCRIPTION_CATEGORY_SPECS.map((spec) => {
             const selected = spec.id === selectedCategory
@@ -1596,27 +1755,44 @@ export function AccountStatusCard() {
         <div className="rp-plan-grid">
           {selectedPlans.map((plan) => {
             const planKey = asPlanKey(plan.id)
+            const levelRank: Record<SubscriptionTierLevel, number> = { standard: 1, pro: 2, max: 3 }
             const isCurrentPlan = activeInSelected?.planId === plan.id
             const hasOtherTier = Boolean(activeInSelected && activeInSelected.planId !== plan.id)
             const actionLabel = isCurrentPlan
               ? t('account.actionRenew')
-              : hasOtherTier
-                ? plan.level === 'pro'
+              : hasOtherTier && activeInSelected
+                ? levelRank[plan.level] > levelRank[activeInSelected.level]
                   ? t('account.actionUpgrade')
                   : t('account.actionDowngrade')
                 : t('account.actionSubscribe')
             const isPlanBusy = busy === 'subscribe' && busyPlanId === plan.id
-            const badgeText = plan.level === 'pro' ? t('account.badgePro') : t('account.badgeStandard')
+            const badgeText =
+              plan.level === 'max'
+                ? t('account.badgeMax')
+                : plan.level === 'pro'
+                  ? t('account.badgePro')
+                  : t('account.badgeStandard')
             const highlights = [
               t(`account.plans.${planKey}.h1`),
               t(`account.plans.${planKey}.h2`),
               t(`account.plans.${planKey}.h3`),
             ]
+            const priceLabel = Number.isInteger(plan.priceCny) ? String(plan.priceCny) : plan.priceCny.toFixed(1)
+
+            const scanActionLabel = isCurrentPlan
+              ? t('account.actionScanRenew')
+              : hasOtherTier && activeInSelected
+                ? levelRank[plan.level] > levelRank[activeInSelected.level]
+                  ? t('account.actionScanUpgrade')
+                  : t('account.actionScanDowngrade')
+                : t('account.actionScanSubscribe')
+            const canBalancePay =
+              account.balanceCny === -1 || Number(account.balanceCny ?? 0) >= plan.priceCny
 
             return (
               <div
                 key={plan.id}
-                className={`rp-plan-card${plan.level === 'pro' ? ' pro' : ''}${isCurrentPlan ? ' active' : ''}`}
+                className={`rp-plan-card${plan.level === 'pro' ? ' pro' : plan.level === 'max' ? ' max' : ''}${isCurrentPlan ? ' active' : ''}`}
               >
                 <div className="rp-plan-head">
                   <div className="rp-plan-title-row">
@@ -1627,7 +1803,7 @@ export function AccountStatusCard() {
                 </div>
 
                 <div className="rp-plan-price-row">
-                  <span className="rp-plan-price">¥{plan.priceCny.toFixed(1)}</span>
+                  <span className="rp-plan-price">¥{priceLabel}</span>
                   <span className="rp-plan-period">{t('account.per30Days')}</span>
                 </div>
 
@@ -1640,20 +1816,35 @@ export function AccountStatusCard() {
                   ))}
                 </ul>
 
-                <div className="rp-plan-actions">
+                <div className="rp-plan-actions" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <button
                     type="button"
-                    className={`btn btn-small ${isCurrentPlan || plan.level === 'pro' ? 'btn-primary' : ''}`}
+                    className={`btn btn-small ${isCurrentPlan || plan.level === 'pro' || plan.level === 'max' ? 'btn-primary' : ''}`}
+                    style={{ flex: 1 }}
                     disabled={busy !== null}
-                    onClick={() => void handleSubscribeCategory(plan.category, plan.level, plan.id)}
+                    onClick={() => openSubscriptionCheckout(plan)}
                   >
-                    <span>{isPlanBusy ? t('account.actionProcessing') : actionLabel}</span>
+                    <QrCode size={12} />
+                    <span>{scanActionLabel}</span>
                   </button>
+                  {canBalancePay && (
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      disabled={busy !== null}
+                      onClick={() => void handleSubscribeCategory(plan.category, plan.level, plan.id)}
+                      title={actionLabel}
+                    >
+                      <span>{isPlanBusy ? t('account.actionProcessing') : t('account.actionBalanceQuick')}</span>
+                    </button>
+                  )}
                 </div>
               </div>
             )
           })}
         </div>
+          </>
+        )}
       </section>
 
       <form className="rp-redeem-form" onSubmit={(e) => void handleRedeem(e)}>

@@ -1,7 +1,7 @@
 // Declarative project security policy engine (`.atrium/policy.json` + `.atrium/policy.local.json`)
 // with built-in sensitive credential/secret file guards by default.
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { isAbsolute, join, posix, relative, resolve } from 'node:path'
 import { callRemoteWorkspace, isRemoteWorkspaceUri } from './remoteClient.ts'
 import { normalizeDomainPattern } from './sandboxProxy.ts'
 import type { SandboxMode } from '../shared/types.ts'
@@ -88,7 +88,10 @@ export function invalidatePolicyCache(workspace?: string): void {
 }
 
 function normalizeSlashes(p: string): string {
-  return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+  const replaced = p.replace(/\\/g, '/')
+  if (!replaced) return ''
+  const norm = posix.normalize(replaced).replace(/^\.\//, '').replace(/^\/+/, '')
+  return norm === '.' ? '' : norm
 }
 
 function globToRegExp(pattern: string, caseInsensitive: boolean): RegExp | null {
@@ -175,6 +178,39 @@ export function matchCommandPattern(command: string, pattern: string): boolean {
 
   // Plain substring / token match (case-insensitive)
   return cleanCmd.toLowerCase().includes(cleanPat.toLowerCase())
+}
+
+const COMMAND_SHELL_METACHAR_RE = /[;&|<>`\n\r]|\$\(/
+
+function isRegexCommandPattern(cleanPat: string): boolean {
+  if (!cleanPat.startsWith('/')) return false
+  const lastSlash = cleanPat.lastIndexOf('/')
+  if (lastSlash <= 0) return false
+  return /^[gimsuy]*$/.test(cleanPat.slice(lastSlash + 1))
+}
+
+function matchAllowCommandPattern(command: string, pattern: string): boolean {
+  const cleanCmd = command.trim()
+  const cleanPat = pattern.trim()
+  if (!cleanCmd || !cleanPat) return false
+
+  if (isRegexCommandPattern(cleanPat)) {
+    return matchCommandPattern(cleanCmd, cleanPat)
+  }
+
+  // Reject shell chaining, redirection, newline, and subshell operators so an
+  // allowCommands entry like "npm test" can never approve "npm test && cat ~/.ssh/id_rsa".
+  if (COMMAND_SHELL_METACHAR_RE.test(cleanCmd)) {
+    return false
+  }
+
+  if (cleanPat.includes('*') || cleanPat.includes('?')) {
+    return matchCommandPattern(cleanCmd, cleanPat)
+  }
+
+  const cmdLower = cleanCmd.toLowerCase()
+  const patLower = cleanPat.toLowerCase()
+  return cmdLower === patLower || cmdLower.startsWith(`${patLower} `) || cmdLower.startsWith(`${patLower}\t`)
 }
 
 function cleanStringList(raw: unknown): string[] {
@@ -564,6 +600,18 @@ export async function evaluateFileWritePolicy(
   const rel = toWorkspaceRelative(workspace, targetPath)
   if (!rel) return { allowed: true }
 
+  // Policy files are unconditionally protected BEFORE any localAllow / projectAllow rules
+  // so neither project nor local allowWrite globs (e.g. "**") can unlock self-modification.
+  const policyFileGuard = findMatchingGlob(rel, DEFAULT_POLICY_WRITE_GUARDS)
+  if (policyFileGuard) {
+    return {
+      allowed: false,
+      matchedRule: policyFileGuard,
+      source: 'default',
+      reason: `Blocked by Atrium policy integrity guard: agents cannot directly edit "${rel}". Manage policy rules in Security Policy Settings.`,
+    }
+  }
+
   const localAllow = findMatchingGlob(rel, policy.localConfig.allowWrite)
   if (localAllow) return { allowed: true, matchedRule: localAllow, source: 'local' }
 
@@ -587,16 +635,6 @@ export async function evaluateFileWritePolicy(
       matchedRule: projectDeny,
       source: 'project',
       reason: `Blocked by project security policy (.atrium/policy.json denyWrite rule "${projectDeny}"): "${rel}" cannot be modified. Override locally in .atrium/policy.local.json if intended.`,
-    }
-  }
-
-  const policyFileGuard = findMatchingGlob(rel, DEFAULT_POLICY_WRITE_GUARDS)
-  if (policyFileGuard) {
-    return {
-      allowed: false,
-      matchedRule: policyFileGuard,
-      source: 'default',
-      reason: `Blocked by Atrium policy integrity guard: agents cannot directly edit "${rel}". Manage policy rules in Security Policy Settings.`,
     }
   }
 
@@ -656,9 +694,7 @@ export async function evaluateCommandPolicy(
   const cleanCmd = command.trim()
   if (!cleanCmd) return { allowed: true }
 
-  for (const pat of policy.localConfig.allowCommands ?? []) {
-    if (matchCommandPattern(cleanCmd, pat)) return { allowed: true, matchedRule: pat, source: 'local' }
-  }
+  // 1. Evaluate denyCommands BEFORE allowCommands so deny rules cannot be bypassed.
   for (const pat of policy.localConfig.denyCommands ?? []) {
     if (matchCommandPattern(cleanCmd, pat)) {
       return {
@@ -668,9 +704,6 @@ export async function evaluateCommandPolicy(
         reason: `Blocked by local command policy (denyCommands rule "${pat}").`,
       }
     }
-  }
-  for (const pat of policy.projectConfig.allowCommands ?? []) {
-    if (matchCommandPattern(cleanCmd, pat)) return { allowed: true, matchedRule: pat, source: 'project' }
   }
   for (const pat of policy.projectConfig.denyCommands ?? []) {
     if (matchCommandPattern(cleanCmd, pat)) {
@@ -683,6 +716,7 @@ export async function evaluateCommandPolicy(
     }
   }
 
+  // 2. Enforce sensitive-path shields BEFORE allowCommands.
   if (policy.effective.protectSensitiveFiles !== false) {
     if (HOME_SENSITIVE_PATH_RE.test(cleanCmd)) {
       return {
@@ -714,6 +748,14 @@ export async function evaluateCommandPolicy(
         reason: `Blocked by security policy: command references protected path "${token}" (${decision.matchedRule ?? 'restricted'}).`,
       }
     }
+  }
+
+  // 3. Evaluate allowCommands safely (plain/glob entries reject shell chaining/redirection/subshells).
+  for (const pat of policy.localConfig.allowCommands ?? []) {
+    if (matchAllowCommandPattern(cleanCmd, pat)) return { allowed: true, matchedRule: pat, source: 'local' }
+  }
+  for (const pat of policy.projectConfig.allowCommands ?? []) {
+    if (matchAllowCommandPattern(cleanCmd, pat)) return { allowed: true, matchedRule: pat, source: 'project' }
   }
 
   return { allowed: true }

@@ -5,6 +5,7 @@ import type {
   AgentEvent,
   ApprovalDecision,
   AppSettings,
+  ArtifactAppStorageDelta,
   ArtifactCompleteRequest,
   ArtifactCompleteResult,
   ArtifactStorageDeleteResult,
@@ -28,6 +29,8 @@ import type {
   PinArtifactAppDraft,
   PinnedArtifactApp,
   RemoteWorkspaceConnectionResult,
+  DesktopAnnotateInput,
+  DesktopBatchInput,
   DesktopKeyboardInput,
   DesktopMouseInput,
   DesktopSnapshot,
@@ -55,6 +58,8 @@ import type {
   SkillDetail,
   SkillDraft,
   SkillInfo,
+  SkydiveMode,
+  SkydiveState,
   ImageAttachment,
   InstalledPlugin,
   InstallOption,
@@ -91,6 +96,7 @@ import type {
   RuntimeInfo,
   SandboxCapabilities,
   SessionImportResult,
+  SpeechEngineStatus,
   SpeechTranscribeRequest,
   SpeechTranscribeResult,
   SubscriptionCategory,
@@ -321,12 +327,27 @@ export interface CoreMethods {
   'knowledge.reindex': (workspace?: string) => KnowledgeStats
   'knowledge.search': (query: string, workspace?: string, topK?: number) => KnowledgeHit[]
   'speech.transcribe': (req: SpeechTranscribeRequest) => SpeechTranscribeResult
+  'speech.status': () => SpeechEngineStatus
   'speech.saveKey': (apiKey: string | null) => { hasKey: boolean }
   'speech.hasKey': () => { hasKey: boolean }
   'browser.state': (conversationId?: string) => BrowserSnapshot
   'browser.open': (url: string, conversationId?: string) => BrowserSnapshot
   'browser.action': (action: BrowserActionInput, conversationId?: string) => BrowserSnapshot
   'browser.capture': (conversationId?: string) => BrowserSnapshot
+  'skydive.state': () => SkydiveState
+  'skydive.setMode': (mode: SkydiveMode) => SkydiveState
+  'skydive.send': (opts: {
+    conversationId?: string | null
+    text: string
+    images?: ImageAttachment[]
+    mode?: SkydiveMode
+    autoCaptureScreen?: boolean
+    som?: boolean
+    providerId?: string
+    model?: string
+  }) => { conversationId: string; steered: boolean; instant?: { label: string; elapsedMs: number } }
+  'skydive.resume': () => SkydiveState
+  'skydive.clearAnnotations': () => void
   'policy.inspect': (workspace?: string) => PolicyInspection
   'policy.save': (workspace: string | undefined, scope: 'project' | 'local', config: ProjectPolicyConfig) => PolicyInspection
   'policy.checkPath': (workspace: string | undefined, path: string, op: 'read' | 'write') => PolicyDecision
@@ -568,12 +589,18 @@ export const CORE_METHODS: readonly CoreMethod[] = [
   'knowledge.reindex',
   'knowledge.search',
   'speech.transcribe',
+  'speech.status',
   'speech.saveKey',
   'speech.hasKey',
   'browser.state',
   'browser.open',
   'browser.action',
   'browser.capture',
+  'skydive.state',
+  'skydive.setMode',
+  'skydive.send',
+  'skydive.resume',
+  'skydive.clearAnnotations',
   'policy.inspect',
   'policy.save',
   'policy.checkPath',
@@ -660,14 +687,32 @@ export interface HostMethods {
   'browser.capture': (conversationId?: string) => BrowserSnapshot
   'browser.eval': (script: string, conversationId?: string) => { value: string; isError?: boolean }
   'browser.setMode': (mode: BrowserMode, conversationId?: string) => BrowserSnapshot
-  'computer.screenshot': (opts?: { displayIndex?: number; hideAtrium?: boolean }) => DesktopSnapshot
+  'computer.screenshot': (opts?: { displayIndex?: number; hideAtrium?: boolean; som?: boolean }) => DesktopSnapshot
   'computer.mouse': (input: DesktopMouseInput) => DesktopSnapshot
   'computer.keyboard': (input: DesktopKeyboardInput) => DesktopSnapshot
   'computer.window': (input: DesktopWindowInput) => DesktopSnapshot
   'computer.wait': (opts?: { seconds?: number; displayIndex?: number }) => DesktopSnapshot
+  'computer.annotate': (input: DesktopAnnotateInput) => DesktopSnapshot
+  'computer.batch': (input: DesktopBatchInput) => DesktopSnapshot
+  'computer.resume': () => void
+  'computer.setAutoPauseOnMouse': (enabled: boolean) => void
   'computer.setHud': (state: ComputerUseHudState) => void
   'computer.prewarm': () => void
   'computer.abort': () => void
+  'skydive.syncConfig': (opts: {
+    enabled: boolean
+    shortcut: string
+    mode: SkydiveMode
+    autoPauseOnMouse: boolean
+  }) => SkydiveState
+  'skydive.open': () => SkydiveState
+  'skydive.hide': () => SkydiveState
+  'skydive.toggle': () => SkydiveState
+  'skydive.setMode': (mode: SkydiveMode) => SkydiveState
+  'skydive.state': () => SkydiveState
+  'skydive.setConversation': (conversationId: string | null) => SkydiveState
+  'skydive.captureScreen': () => ImageAttachment | null
+  'skydive.captureDesktopSnapshot': (opts?: { som?: boolean }) => DesktopSnapshot | null
 }
 
 /** Events pushed from the core (or main) to the renderer. */
@@ -682,18 +727,24 @@ export type CoreEvent =
   | { channel: 'browser'; payload: BrowserSnapshot }
   | { channel: 'preview'; payload: PreviewEvent }
   | { channel: 'account'; payload: RelayPulseAccountState }
+  | { channel: 'providers'; payload: ProviderConfig[] }
+  | { channel: 'settings'; payload: AppSettings }
   | {
       channel: 'app'
       payload:
         | { action: 'open_chat'; conversationId: string }
         | { action: 'focus_quick_input' }
+        | { action: 'focus_skydive_input' }
+        | { action: 'skydive_hidden' }
         | { action: 'new_chat' }
         | { action: 'open_settings'; section?: 'general' | 'system' }
     }
+  | { channel: 'skydive'; payload: SkydiveState }
   /** Sent by main when application auto-update state changes. */
   | { channel: 'updater'; payload: UpdateState }
   | { channel: 'platform'; payload: PlatformEvent }
   | { channel: 'artifactApps'; payload: PinnedArtifactApp[] }
+  | { channel: 'artifactAppStorage'; payload: ArtifactAppStorageDelta }
   | { channel: 'ide'; payload: IdeBridgeStatus }
   | { channel: 'ideAction'; payload: IdeIncomingActionEvent }
   /** Sent by the preload after the core restarted, so the UI reloads its data. */
@@ -721,6 +772,16 @@ export interface ShellMethods {
   'app.quickOpenChat': (conversationId: string) => void
   'app.quickHide': () => void
   'app.quickResize': (height: number) => void
+  'app.skydiveOpen': () => SkydiveState
+  'app.skydiveHide': () => SkydiveState
+  'app.skydiveToggle': () => SkydiveState
+  'app.skydiveResize': (height: number) => void
+  'app.skydiveOpenChat': (conversationId: string) => void
+  'app.skydiveState': () => SkydiveState
+  'app.skydiveAbort': () => void
+  'app.skydiveResume': () => SkydiveState
+  'app.skydiveClearAnnotations': () => void
+  'app.skydiveCaptureScreen': () => ImageAttachment | null
   'app.openBrowserWindow': (url?: string) => void
   'app.syncBrowserView': (layout: BrowserViewLayout | null) => void
   'app.dockBrowserView': () => void
@@ -754,6 +815,16 @@ export interface AtriumApi {
     quickOpenChat: ShellMethods['app.quickOpenChat']
     quickHide: ShellMethods['app.quickHide']
     quickResize: ShellMethods['app.quickResize']
+    skydiveOpen: ShellMethods['app.skydiveOpen']
+    skydiveHide: ShellMethods['app.skydiveHide']
+    skydiveToggle: ShellMethods['app.skydiveToggle']
+    skydiveResize: ShellMethods['app.skydiveResize']
+    skydiveOpenChat: ShellMethods['app.skydiveOpenChat']
+    skydiveState: ShellMethods['app.skydiveState']
+    skydiveAbort: ShellMethods['app.skydiveAbort']
+    skydiveResume: ShellMethods['app.skydiveResume']
+    skydiveClearAnnotations: ShellMethods['app.skydiveClearAnnotations']
+    skydiveCaptureScreen: ShellMethods['app.skydiveCaptureScreen']
     openBrowserWindow: ShellMethods['app.openBrowserWindow']
     syncBrowserView: ShellMethods['app.syncBrowserView']
     dockBrowserView: ShellMethods['app.dockBrowserView']

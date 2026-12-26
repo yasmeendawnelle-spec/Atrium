@@ -340,7 +340,7 @@ export async function runAiCodeReview(opts: RunAiCodeReviewOptions): Promise<Cod
 
   await opts.onBeforeModelCall?.(provider, model)
   const apiKey = await opts.settings.providerKey(provider.id)
-  const endpoint = endpointFor(provider, apiKey)
+  const endpoint = endpointFor(provider, apiKey, { model })
   const startedAt = performance.now()
 
   const res = await chat(

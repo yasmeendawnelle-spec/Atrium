@@ -81,6 +81,17 @@
   --topbar-h: 48px;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 
+  /* Unified z-index layering scale */
+  --z-base: 1;
+  --z-sticky: 20;
+  --z-dropdown: 30;
+  --z-popover: 36;
+  --z-modal: 40;
+  --z-update-prompt: 45;
+  --z-toast: 50;
+  --z-context-menu: 220;
+  --z-modal-popover: 260;
+
   --tok-comment: #8a8279;
   --tok-string: #2b7a4b;
   --tok-keyword: #b54524;

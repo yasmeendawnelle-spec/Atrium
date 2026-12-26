@@ -1,8 +1,21 @@
+import { createHash } from 'node:crypto'
 import * as vscode from 'vscode'
 import {
   AtriumCompanionClient,
   type CompanionDiagnosticPayload,
 } from './client.ts'
+
+/** Computes a deterministic hash across all workspace diagnostics so changes beyond index 0 always trigger sync. */
+export function computeDiagnosticsHash(diagnostics: readonly CompanionDiagnosticPayload[]): string {
+  if (diagnostics.length === 0) return ''
+  const hash = createHash('sha256')
+  for (const d of diagnostics) {
+    hash.update(
+      `${d.file}\0${d.line}:${d.column}-${d.endLine ?? ''}:${d.endColumn ?? ''}\0${d.severity}\0${d.code ?? ''}\0${d.source ?? ''}\0${d.message}\n`,
+    )
+  }
+  return hash.digest('hex')
+}
 
 let client: AtriumCompanionClient | null = null
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null
@@ -129,7 +142,7 @@ export function activate(context: vscode.ExtensionContext): void {
       a: activeFile ?? '',
       s: selection ? `${selection.startLine}:${selection.startColumn}-${selection.endLine}:${selection.endColumn}:${selection.text.length}` : '',
       d: cachedDiagnostics.length,
-      dHead: cachedDiagnostics[0] ? `${cachedDiagnostics[0].file}:${cachedDiagnostics[0].line}:${cachedDiagnostics[0].message}` : '',
+      dHash: computeDiagnosticsHash(cachedDiagnostics),
     })
 
     if (!forceHeartbeat && sig === lastSentSignature && Date.now() - lastSentAt < 20_000) {

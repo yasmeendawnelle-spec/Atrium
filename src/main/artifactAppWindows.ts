@@ -1,21 +1,85 @@
 // Standalone desktop micro-app window controller for Pinned Artifacts ("Pin as App").
-import { BrowserWindow, nativeTheme, shell, type WebContents } from 'electron'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { BrowserWindow, nativeTheme, screen, shell, type WebContents } from 'electron'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { applyAppWindowIcon, loadAppWindowIcon } from './appIcon.ts'
 
-interface SavedAppBounds {
+export interface SavedAppBounds {
   width: number
   height: number
   x?: number
   y?: number
 }
 
-const TITLEBAR_HEIGHT = 40
+export interface DisplayWorkArea {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export const ARTIFACT_APP_TITLEBAR_HEIGHT = 40
+const TITLEBAR_HEIGHT = ARTIFACT_APP_TITLEBAR_HEIGHT
+const MIN_APP_WIDTH = 420
+const MIN_APP_HEIGHT = 340
 const mac = process.platform === 'darwin'
 const win32 = process.platform === 'win32'
 const chrome = (dark: boolean) =>
   dark ? { color: '#00000000', symbolColor: '#edece6' } : { color: '#00000000', symbolColor: '#22211f' }
+
+export function clampBoundsToWorkAreas(
+  bounds: SavedAppBounds,
+  workAreas: readonly DisplayWorkArea[],
+  minWidth = MIN_APP_WIDTH,
+  minHeight = MIN_APP_HEIGHT,
+): SavedAppBounds {
+  const baseWidth = Math.max(minWidth, Math.round(bounds.width))
+  const baseHeight = Math.max(minHeight, Math.round(bounds.height))
+  if (workAreas.length === 0) {
+    return { width: baseWidth, height: baseHeight }
+  }
+
+  const primary = workAreas[0]!
+  if (typeof bounds.x !== 'number' || typeof bounds.y !== 'number' || !Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)) {
+    const width = Math.min(baseWidth, Math.max(1, primary.width))
+    const height = Math.min(baseHeight, Math.max(1, primary.height))
+    return { width, height }
+  }
+
+  const rx = Math.round(bounds.x)
+  const ry = Math.round(bounds.y)
+  let bestArea = 0
+  let bestDisplay: DisplayWorkArea | null = null
+  for (const wa of workAreas) {
+    const ix1 = Math.max(rx, wa.x)
+    const iy1 = Math.max(ry, wa.y)
+    const ix2 = Math.min(rx + baseWidth, wa.x + wa.width)
+    const iy2 = Math.min(ry + baseHeight, wa.y + wa.height)
+    const iw = ix2 - ix1
+    const ih = iy2 - iy1
+    if (iw >= 80 && ih >= 40) {
+      const area = iw * ih
+      if (area > bestArea) {
+        bestArea = area
+        bestDisplay = wa
+      }
+    }
+  }
+
+  if (bestDisplay) {
+    const width = Math.min(baseWidth, Math.max(1, bestDisplay.width))
+    const height = Math.min(baseHeight, Math.max(1, bestDisplay.height))
+    const x = Math.max(bestDisplay.x, Math.min(bestDisplay.x + bestDisplay.width - width, rx))
+    const y = Math.max(bestDisplay.y, Math.min(bestDisplay.y + bestDisplay.height - height, ry))
+    return { width, height, x, y }
+  }
+
+  const width = Math.min(baseWidth, Math.max(1, primary.width))
+  const height = Math.min(baseHeight, Math.max(1, primary.height))
+  const x = Math.round(primary.x + Math.max(0, (primary.width - width) / 2))
+  const y = Math.round(primary.y + Math.max(0, (primary.height - height) / 2))
+  return { width, height, x, y }
+}
 
 export class ArtifactAppWindowController {
   private readonly wins = new Map<string, BrowserWindow>()
@@ -52,16 +116,26 @@ export class ArtifactAppWindowController {
   private loadBounds(appId: string): SavedAppBounds {
     const map = this.readAllBounds()
     const item = map[appId]
-    if (item && typeof item.width === 'number' && typeof item.height === 'number') {
-      return {
-        width: Math.max(420, Math.round(item.width)),
-        height: Math.max(340, Math.round(item.height)),
-        ...(typeof item.x === 'number' && typeof item.y === 'number'
-          ? { x: Math.round(item.x), y: Math.round(item.y) }
-          : {}),
-      }
+    const raw: SavedAppBounds =
+      item && typeof item.width === 'number' && typeof item.height === 'number'
+        ? {
+            width: Math.max(MIN_APP_WIDTH, Math.round(item.width)),
+            height: Math.max(MIN_APP_HEIGHT, Math.round(item.height)),
+            ...(typeof item.x === 'number' && typeof item.y === 'number'
+              ? { x: Math.round(item.x), y: Math.round(item.y) }
+              : {}),
+          }
+        : { width: 880, height: 660 }
+    try {
+      const displays = screen.getAllDisplays()
+      const primary = screen.getPrimaryDisplay()
+      const ordered = primary
+        ? [primary.workArea, ...displays.filter((d) => d.id !== primary.id).map((d) => d.workArea)]
+        : displays.map((d) => d.workArea)
+      return clampBoundsToWorkAreas(raw, ordered)
+    } catch {
+      return raw
     }
-    return { width: 880, height: 660 }
   }
 
   private saveBounds(appId: string, win: BrowserWindow): void {
@@ -84,6 +158,14 @@ export class ArtifactAppWindowController {
       if (!w.isDestroyed()) n++
     }
     return n
+  }
+
+  ownsWindow(win: BrowserWindow | null | undefined): boolean {
+    if (!win || win.isDestroyed()) return false
+    for (const w of this.wins.values()) {
+      if (w === win) return true
+    }
+    return false
   }
 
   allWebContents(): WebContents[] {

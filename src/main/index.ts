@@ -12,9 +12,11 @@ import {
   Notification,
   powerSaveBlocker,
   protocol,
+  safeStorage,
   screen,
   session,
   shell,
+  systemPreferences,
   Tray,
   utilityProcess,
   type UtilityProcess,
@@ -22,6 +24,7 @@ import {
 } from 'electron'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { open, stat } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { classifyDocumentExt, extractDocument, MAX_DOCUMENT_BYTES } from '../core/tools/documents.ts'
 import { RpcPeer } from '../shared/rpc.ts'
@@ -30,15 +33,18 @@ import type { PickedFileResult } from '../shared/types.ts'
 import type { HostMethods } from '../shared/ipc.ts'
 import { BuiltinBrowserController } from './browser.ts'
 import { applyAppWindowIcon, ATRIUM_APP_USER_MODEL_ID, loadAppTrayIcon, loadAppWindowIcon } from './appIcon.ts'
-import { ArtifactAppWindowController } from './artifactAppWindows.ts'
+import { ARTIFACT_APP_TITLEBAR_HEIGHT, ArtifactAppWindowController } from './artifactAppWindows.ts'
 import { ComputerController } from './computer.ts'
+import { applyLinuxAutostart, linuxLaunchPath } from './linuxAutostart.ts'
 import { QuickEntryController } from './quick.ts'
 import { SecretStore } from './secrets.ts'
 import { prepareScreenshots, runScreenshots } from './screenshots.ts'
+import { SkydiveController } from './skydive.ts'
 import { AppUpdaterController, loadElectronAutoUpdater } from './updater.ts'
 
 const isDev = Boolean(process.env.ELECTRON_RENDERER_URL)
 let core: UtilityProcess | null = null
+let coreRestartTimer: ReturnType<typeof setTimeout> | null = null
 let quitting = false
 let coreShutdownPromise: Promise<void> | null = null
 let coreShutdownDone = false
@@ -88,6 +94,41 @@ const computer = new ComputerController({
   getMainWindows: () => [...windows],
   onEmergencyStop: () => core?.postMessage({ kind: 'emergency_stop' }),
   skipHud: screenshotRun,
+})
+let lastTraySkydiveKey = ''
+const skydive = new SkydiveController({
+  isDev,
+  connectWindow: (contents) => connectWindow(contents),
+  skipShortcut: screenshotRun,
+  onDisableCleanup: () => {
+    computer.clearAnnotations()
+  },
+  onStateChange: (state) => {
+    for (const win of windows) {
+      if (!win.isDestroyed()) win.webContents.send('app:skydive', state)
+    }
+    const swc = skydive.getWebContents()
+    if (swc && !swc.isDestroyed()) swc.send('app:skydive', state)
+    const trayKey = `${state.enabled}:${state.shortcut}`
+    if (trayKey !== lastTraySkydiveKey) {
+      lastTraySkydiveKey = trayKey
+      updateTray()
+    }
+  },
+})
+computer.setSkydiveHooks({
+  onPauseChange: (paused, reason) => {
+    skydive.setPaused(paused, reason)
+  },
+  onHudLabelChange: (label) => {
+    skydive.setActiveLabel(label)
+  },
+  onAnnotationCountChange: (count) => {
+    skydive.setAnnotationCount(count)
+  },
+  isSkydiveOpen: () => skydive.isOpen(),
+  getSkydiveBounds: () => skydive.getBounds(),
+  setSkydivePassThrough: (ignore) => skydive.setPassThrough(ignore),
 })
 
 protocol.registerSchemesAsPrivileged([
@@ -172,9 +213,21 @@ function hideMainWindowsToTray(): void {
 
 function applyLoginItemSettings(): void {
   if (screenshotRun || !app.isPackaged) return
+  const launchHidden = Boolean(openAtLoginPref && closeToTrayPref && startMinimizedPref)
+  if (process.platform === 'linux') {
+    try {
+      applyLinuxAutostart({
+        enabled: Boolean(openAtLoginPref),
+        execPath: linuxLaunchPath(),
+        args: launchHidden ? ['--start-minimized'] : [],
+      })
+    } catch {
+      /* ignore an unwritable ~/.config/autostart */
+    }
+    return
+  }
   if (process.platform !== 'win32' && process.platform !== 'darwin') return
   try {
-    const launchHidden = Boolean(openAtLoginPref && closeToTrayPref && startMinimizedPref)
     app.setLoginItemSettings({
       openAtLogin: Boolean(openAtLoginPref),
       args: launchHidden ? ['--start-minimized'] : [],
@@ -245,6 +298,16 @@ function updateTray(): void {
         label: `${zh ? '全局快捷浮窗' : 'Quick Entry'}${shortcutSuffix}`,
         click: () => quickEntry.toggle(),
       },
+      ...(skydive.isEnabled()
+        ? [
+            {
+              label: `${zh ? 'Live 实时伴随' : 'Atrium Live'}${
+                skydive.getShortcut() ? ` (${skydive.getShortcut().replace('CommandOrControl', 'Ctrl')})` : ''
+              }`,
+              click: () => skydive.toggle(),
+            },
+          ]
+        : []),
       ...appItems,
       { type: 'separator' },
       {
@@ -288,6 +351,10 @@ function ensureUpdater(): AppUpdaterController {
 
 async function shutdownCore(): Promise<void> {
   quitting = true
+  if (coreRestartTimer) {
+    clearTimeout(coreRestartTimer)
+    coreRestartTimer = null
+  }
   if (coreShutdownPromise) return coreShutdownPromise
   const child = core
   if (!child) {
@@ -325,7 +392,7 @@ async function shutdownCore(): Promise<void> {
   return coreShutdownPromise
 }
 
-const secrets = new SecretStore(join(app.getPath('userData'), 'secrets.json'))
+const secrets = new SecretStore(join(app.getPath('userData'), 'secrets.json'), safeStorage)
 
 const hostMethods: { [M in keyof HostMethods]: (...args: Parameters<HostMethods[M]>) => Promise<ReturnType<HostMethods[M]>> } = {
   'secrets.get': (key) => secrets.get(key),
@@ -451,7 +518,10 @@ const hostMethods: { [M in keyof HostMethods]: (...args: Parameters<HostMethods[
   },
   'browser.state': async (conversationId) => builtinBrowser.state(conversationId),
   'browser.open': async (url, conversationId) => builtinBrowser.open(url, conversationId),
-  'browser.action': async (action, conversationId) => builtinBrowser.action(action, conversationId),
+  'browser.action': async (action, conversationId) =>
+    action.kind === 'close'
+      ? builtinBrowser.closeSession(action.conversationId ?? conversationId)
+      : builtinBrowser.action(action, conversationId),
   'browser.capture': async (conversationId) => builtinBrowser.capture(conversationId),
   'browser.eval': async (script, conversationId) => builtinBrowser.evalScript(script, conversationId),
   'browser.setMode': async (mode, conversationId) => builtinBrowser.setMode(mode, { navigateIfHome: false, conversationId }),
@@ -460,9 +530,29 @@ const hostMethods: { [M in keyof HostMethods]: (...args: Parameters<HostMethods[
   'computer.keyboard': (input) => computer.keyboard(input),
   'computer.window': (input) => computer.window(input),
   'computer.wait': (opts) => computer.wait(opts),
+  'computer.annotate': (input) => computer.annotate(input),
+  'computer.batch': (input) => computer.batch(input),
+  'computer.resume': async () => computer.resumeExecution(),
+  'computer.setAutoPauseOnMouse': async (enabled) => computer.setAutoPauseOnMouse(enabled),
   'computer.setHud': (state) => computer.setHud(state),
   'computer.prewarm': () => computer.prewarm(),
   'computer.abort': async () => computer.abortExecution(),
+  'skydive.syncConfig': async (opts) => {
+    computer.setAutoPauseOnMouse(opts.autoPauseOnMouse)
+    return skydive.syncConfig({ enabled: opts.enabled, shortcut: opts.shortcut, mode: opts.mode })
+  },
+  'skydive.open': async () => skydive.show(),
+  'skydive.hide': async () => skydive.hide(),
+  'skydive.toggle': async () => skydive.toggle(),
+  'skydive.setMode': async (mode) => skydive.setMode(mode),
+  'skydive.state': async () => skydive.getState(),
+  'skydive.setConversation': async (conversationId) => skydive.setConversation(conversationId),
+  'skydive.captureScreen': () => skydive.captureActiveScreen(),
+  'skydive.captureDesktopSnapshot': (opts) =>
+    skydive.withWindowHidden((anchorPoint) => {
+      const displayIndex = computer.getDisplayIndexForPoint(anchorPoint)
+      return computer.capture({ displayIndex, captureImage: true, som: opts?.som })
+    }),
 }
 
 function startCore(): void {
@@ -484,18 +574,28 @@ function startCore(): void {
     // Restart with backoff, then hand every window a fresh port.
     const delay = Math.min(10_000, 500 * 2 ** restarts++)
     process.stderr.write(`[main] core exited with code ${code}; restarting in ${delay}ms\n`)
-    setTimeout(() => {
+    if (coreRestartTimer) clearTimeout(coreRestartTimer)
+    coreRestartTimer = setTimeout(() => {
+      coreRestartTimer = null
+      if (quitting) return
       startCore()
       for (const win of windows) if (!win.isDestroyed()) connectWindow(win.webContents)
       for (const wc of artifactAppWindows.allWebContents()) connectWindow(wc)
       const qwc = quickEntry.getWebContents()
       if (qwc && !qwc.isDestroyed()) connectWindow(qwc)
+      const swc = skydive.getWebContents()
+      if (swc && !swc.isDestroyed()) connectWindow(swc)
     }, delay)
   })
   child.on('spawn', () => {
     setTimeout(() => (restarts = 0), 30_000)
   })
-  child.postMessage({ kind: 'start', dir: app.getPath('userData') })
+  child.postMessage({
+    kind: 'start',
+    dir: app.getPath('userData'),
+    systemLocale: app.getLocale(),
+    appVersion: app.getVersion(),
+  })
 }
 
 /** Gives a window its own private channel to the core. */
@@ -758,6 +858,23 @@ const PICKED_IMAGE_MIMES: Record<string, string> = {
 const MAX_PICKED_IMAGE_BYTES = 12 * 1024 * 1024
 const MAX_PICKED_TEXT_BYTES = 120 * 1024
 
+async function readFileBounded(filePath: string, maxBytes: number): Promise<Buffer> {
+  if (maxBytes <= 0) return Buffer.alloc(0)
+  const fh = await open(filePath, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes)
+    let offset = 0
+    while (offset < maxBytes) {
+      const { bytesRead } = await fh.read(buf, offset, maxBytes - offset, offset)
+      if (bytesRead <= 0) break
+      offset += bytesRead
+    }
+    return buf.subarray(0, offset)
+  } finally {
+    await fh.close()
+  }
+}
+
 async function inspectLocalFiles(rawPaths: string[], workspace?: unknown): Promise<PickedFileResult[]> {
   const ws = typeof workspace === 'string' && workspace.trim() ? resolve(workspace.trim()) : ''
   const items: PickedFileResult[] = []
@@ -769,7 +886,7 @@ async function inspectLocalFiles(rawPaths: string[], workspace?: unknown): Promi
     const mimeType = PICKED_IMAGE_MIMES[ext]
     let size = 0
     try {
-      const st = statSync(filePath)
+      const st = await stat(filePath)
       if (!st.isFile()) continue
       size = st.size
     } catch {
@@ -781,7 +898,16 @@ async function inspectLocalFiles(rawPaths: string[], workspace?: unknown): Promi
         items.push({ kind: 'file', name, path: filePath, tooLarge: true })
         continue
       }
-      const buf = readFileSync(filePath)
+      let buf: Buffer
+      try {
+        buf = await readFileBounded(filePath, MAX_PICKED_IMAGE_BYTES + 1)
+      } catch {
+        continue
+      }
+      if (buf.byteLength > MAX_PICKED_IMAGE_BYTES) {
+        items.push({ kind: 'file', name, path: filePath, tooLarge: true })
+        continue
+      }
       items.push({
         kind: 'image',
         name,
@@ -809,7 +935,12 @@ async function inspectLocalFiles(rawPaths: string[], workspace?: unknown): Promi
         continue
       }
       try {
-        const extracted = await extractDocument(filePath, readFileSync(filePath))
+        const docBuf = await readFileBounded(filePath, MAX_DOCUMENT_BYTES + 1)
+        if (docBuf.byteLength > MAX_DOCUMENT_BYTES) {
+          items.push({ kind: 'file', name, path: filePath, ...(rel ? { relativePath: rel } : {}), tooLarge: true })
+          continue
+        }
+        const extracted = await extractDocument(filePath, docBuf)
         items.push({
           kind: 'document',
           name,
@@ -849,13 +980,19 @@ async function inspectLocalFiles(rawPaths: string[], workspace?: unknown): Promi
       continue
     }
 
-    const buf = readFileSync(filePath)
+    const maxRead = Math.min(size, MAX_PICKED_TEXT_BYTES + 1)
+    let buf: Buffer
+    try {
+      buf = await readFileBounded(filePath, maxRead)
+    } catch {
+      continue
+    }
     if (buf.subarray(0, 8192).includes(0)) {
       items.push({ kind: 'file', name, path: filePath, binary: true })
       continue
     }
-    const truncated = buf.byteLength > MAX_PICKED_TEXT_BYTES
-    const content = (truncated ? buf.subarray(0, MAX_PICKED_TEXT_BYTES) : buf).toString('utf8')
+    const truncated = size > MAX_PICKED_TEXT_BYTES || buf.byteLength > MAX_PICKED_TEXT_BYTES
+    const content = (buf.byteLength > MAX_PICKED_TEXT_BYTES ? buf.subarray(0, MAX_PICKED_TEXT_BYTES) : buf).toString('utf8')
     items.push({ kind: 'file', name, path: filePath, content, truncated })
   }
   return items
@@ -885,8 +1022,10 @@ ipcMain.handle('app.inspectFiles', async (_event, paths: unknown, workspace?: un
 ipcMain.on('app.titleBarTheme', (event, dark: unknown) => {
   if (!win32) return
   const win = BrowserWindow.fromWebContents(event.sender)
+  if (!win || win.isDestroyed()) return
+  const height = artifactAppWindows.ownsWindow(win) ? ARTIFACT_APP_TITLEBAR_HEIGHT : TITLEBAR_HEIGHT
   try {
-    win?.setTitleBarOverlay({ ...chrome(dark === true), height: TITLEBAR_HEIGHT })
+    win.setTitleBarOverlay({ ...chrome(dark === true), height })
   } catch {
     /* the platform has no overlay: nothing to update */
   }
@@ -981,6 +1120,21 @@ function findEditorExecutable(): { name: string; command: string } | null {
   return null
 }
 
+function selectExecutableFromLookup(stdout: string, platform: NodeJS.Platform = process.platform): string | null {
+  const candidates = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (candidates.length === 0) return null
+  if (platform === 'win32') {
+    const exeMatch = candidates.find((p) => /\.(exe|com)$/i.test(p))
+    if (exeMatch) return exeMatch
+    const cmdMatch = candidates.find((p) => /\.(cmd|bat)$/i.test(p))
+    if (cmdMatch) return cmdMatch
+  }
+  return candidates[0] ?? null
+}
+
 function launchOnPath(bin: string, args: string[]): Promise<boolean> {
   return new Promise((res) => {
     const lookup = process.platform === 'win32' ? 'where' : 'which'
@@ -989,18 +1143,29 @@ function launchOnPath(bin: string, args: string[]): Promise<boolean> {
         res(false)
         return
       }
-      const exe = stdout.trim().split(/\r?\n/)[0]?.trim()
+      const exe = selectExecutableFromLookup(stdout, process.platform)
       if (!exe) {
         res(false)
         return
       }
       try {
-        const child = spawn(exe, args, {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true,
-          shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe),
-        })
+        const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe)
+        const child = isWinBatch
+          ? spawn(
+              process.env.ComSpec || 'cmd.exe',
+              ['/d', '/s', '/c', `"${[exe, ...args].map((a) => `"${a.replace(/"/g, '""')}"`).join(' ')}"`],
+              {
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: true,
+                windowsVerbatimArguments: true,
+              },
+            )
+          : spawn(exe, args, {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: true,
+            })
         child.unref()
         res(true)
       } catch {
@@ -1108,6 +1273,33 @@ ipcMain.handle('app.quickResize', (_event, height: unknown) => {
   if (typeof height === 'number' && Number.isFinite(height)) quickEntry.resize(height)
 })
 
+ipcMain.handle('app.skydiveOpen', () => skydive.show())
+ipcMain.handle('app.skydiveHide', () => skydive.hide())
+ipcMain.handle('app.skydiveToggle', () => skydive.toggle())
+ipcMain.on('app.skydiveResize', (_event, height: unknown) => {
+  if (typeof height === 'number' && Number.isFinite(height)) skydive.resize(height)
+})
+ipcMain.handle('app.skydiveOpenChat', (_event, conversationId: unknown) => {
+  const cid = typeof conversationId === 'string' ? conversationId : ''
+  focusOrCreateWindow((win) => {
+    if (cid && !win.isDestroyed()) {
+      win.webContents.send('app:event', { action: 'open_chat', conversationId: cid })
+    }
+  })
+})
+ipcMain.handle('app.skydiveState', () => skydive.getState())
+ipcMain.handle('app.skydiveAbort', () => {
+  computer.triggerEmergencyStop()
+})
+ipcMain.handle('app.skydiveResume', () => {
+  computer.resumeExecution()
+  return skydive.getState()
+})
+ipcMain.handle('app.skydiveClearAnnotations', () => {
+  computer.clearAnnotations()
+})
+ipcMain.handle('app.skydiveCaptureScreen', () => skydive.captureActiveScreen())
+
 ipcMain.handle('app.openBrowserWindow', (_event, url?: unknown) =>
   builtinBrowser.openInteractiveWindow(typeof url === 'string' ? url : undefined),
 )
@@ -1132,6 +1324,94 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(() => {
     if (win32) app.setAppUserModelId(ATRIUM_APP_USER_MODEL_ID)
+    const devRendererOrigin = process.env.ELECTRON_RENDERER_URL
+      ? (() => {
+          try {
+            return new URL(process.env.ELECTRON_RENDERER_URL).origin
+          } catch {
+            return ''
+          }
+        })()
+      : ''
+    const isTrustedAppOrigin = (rawUrl: string): boolean => {
+      if (!rawUrl || rawUrl === 'null') return false
+      if (rawUrl === 'file://' || rawUrl.startsWith('file:///')) return true
+      if (devRendererOrigin) {
+        try {
+          if (new URL(rawUrl).origin === devRendererOrigin) return true
+        } catch {
+          return false
+        }
+      }
+      return false
+    }
+    const isTrustedPermissionFrame = (opts: {
+      requestingOrigin?: string
+      requestingUrl?: string
+      securityOrigin?: string
+      embeddingOrigin?: string
+      isMainFrame?: boolean
+      webContentsUrl?: string
+    }): boolean => {
+      if (opts.embeddingOrigin) return false
+      if (opts.isMainFrame === false) {
+        const own = opts.requestingOrigin || opts.requestingUrl || opts.securityOrigin || ''
+        if (!own) return false
+        if (opts.requestingUrl && !isTrustedAppOrigin(opts.requestingUrl)) return false
+        if (opts.requestingOrigin && !isTrustedAppOrigin(opts.requestingOrigin)) return false
+        return isTrustedAppOrigin(own)
+      }
+      const own = opts.requestingOrigin || opts.requestingUrl || opts.securityOrigin || ''
+      if (own) {
+        if (own === 'null' && opts.isMainFrame === true && opts.requestingUrl) {
+          return isTrustedAppOrigin(opts.requestingUrl)
+        }
+        return isTrustedAppOrigin(own)
+      }
+      if (opts.isMainFrame === true && opts.webContentsUrl) {
+        return isTrustedAppOrigin(opts.webContentsUrl)
+      }
+      return false
+    }
+    session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+      const trusted = isTrustedPermissionFrame({
+        requestingOrigin,
+        requestingUrl: details?.requestingUrl,
+        securityOrigin: details?.securityOrigin,
+        embeddingOrigin: details?.embeddingOrigin,
+        isMainFrame: details?.isMainFrame,
+        webContentsUrl: webContents?.getURL(),
+      })
+      if (permission === 'media' || (permission as string) === 'audioCapture') {
+        return trusted
+      }
+      return trusted
+    })
+    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      const securityOrigin = (details as { securityOrigin?: string } | undefined)?.securityOrigin
+      const trusted = isTrustedPermissionFrame({
+        requestingUrl: details?.requestingUrl,
+        securityOrigin,
+        isMainFrame: details?.isMainFrame,
+        webContentsUrl: webContents?.getURL(),
+      })
+      if (permission === 'media' || (permission as string) === 'audioCapture') {
+        if (!trusted) {
+          callback(false)
+          return
+        }
+        if (mac) {
+          void systemPreferences
+            .askForMediaAccess('microphone')
+            .then((granted) => callback(granted))
+            .catch(() => callback(false))
+          return
+        }
+        callback(true)
+        return
+      }
+      callback(trusted)
+    })
     loadInitialDesktopPrefs()
     installMacApplicationMenu()
     if (mac && isDev) {
@@ -1169,6 +1449,10 @@ if (!app.requestSingleInstanceLock()) {
   // Give the core a moment to stop MCP servers, so no child processes are orphaned.
   app.on('before-quit', (event) => {
     quitting = true
+    if (coreRestartTimer) {
+      clearTimeout(coreRestartTimer)
+      coreRestartTimer = null
+    }
     if (powerSaveBlockerId !== null) {
       try {
         if (powerSaveBlocker.isStarted(powerSaveBlockerId)) powerSaveBlocker.stop(powerSaveBlockerId)
@@ -1180,6 +1464,7 @@ if (!app.requestSingleInstanceLock()) {
     tray?.destroy()
     tray = null
     quickEntry.dispose()
+    skydive.dispose()
     artifactAppWindows.dispose()
     computer.dispose()
     builtinBrowser.dispose()

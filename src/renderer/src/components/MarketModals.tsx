@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowUpCircle,
   BadgeCheck,
   Check,
   ExternalLink,
@@ -13,19 +14,22 @@ import {
   XCircle,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import type {
-  GithubImportResult,
-  InstallOption,
-  MarketBundleFile,
-  MarketIdentity,
-  MarketLocalPackPreview,
-  MarketPluginDetail,
-  MarketPluginListing,
-  MarketPluginSection,
-  MarketReviewQueueResult,
+import {
+  checkPluginAppVersion,
+  formatPluginAppVersionRequirement,
+  normalizeAppVersion,
+  type GithubImportResult,
+  type InstallOption,
+  type MarketBundleFile,
+  type MarketIdentity,
+  type MarketLocalPackPreview,
+  type MarketPluginDetail,
+  type MarketPluginListing,
+  type MarketPluginSection,
+  type MarketReviewQueueResult,
 } from '@shared/types.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
-import { navigate, refreshPlugins, toast, useStore } from '../lib/store.ts'
+import { navigate, openSettings, refreshPlugins, toast, useStore } from '../lib/store.ts'
 import { useFeatureText } from '../locales/features.ts'
 import { Dialog } from './Dialog.tsx'
 import { OptionList } from './OptionList.tsx'
@@ -88,6 +92,7 @@ export function MarketUploadModal({
   const [ghResult, setGhResult] = useState<GithubImportResult | null>(null)
   const [name, setName] = useState('')
   const [version, setVersion] = useState('1.0.0')
+  const [minAppVersion, setMinAppVersion] = useState('')
   const [description, setDescription] = useState('')
   const [tagsRaw, setTagsRaw] = useState('')
   const [targetSection, setTargetSection] = useState<MarketPluginSection>(
@@ -106,6 +111,7 @@ export function MarketUploadModal({
       setPack(preview)
       setName(preview.displayName || preview.name)
       setVersion(preview.version || '1.0.0')
+      setMinAppVersion(preview.minAppVersion || '')
       setDescription(preview.description || '')
     } catch (e) {
       setErr(errorMessage(e))
@@ -125,6 +131,7 @@ export function MarketUploadModal({
       const fallbackName = res.plugin?.displayName || res.plugin?.name || res.repo.split('/').pop() || ''
       if (!name) setName(fallbackName)
       if (res.plugin?.version) setVersion(res.plugin.version)
+      if (res.plugin?.minAppVersion) setMinAppVersion(res.plugin.minAppVersion)
       if (!description) setDescription(res.plugin?.description || res.description || '')
     } catch (e) {
       setErr(errorMessage(e))
@@ -155,6 +162,13 @@ export function MarketUploadModal({
       return
     }
 
+    const rawMinVer = minAppVersion.trim()
+    const normalizedMinVer = rawMinVer ? normalizeAppVersion(rawMinVer) : undefined
+    if (rawMinVer && !normalizedMinVer) {
+      setErr(ft('marketHub.invalidMinAppVersion'))
+      return
+    }
+
     const tags = tagsRaw
       .split(/[,，]/)
       .map((s) => s.trim())
@@ -166,6 +180,9 @@ export function MarketUploadModal({
         name: cleanName,
         displayName: cleanName,
         version: version.trim() || '1.0.0',
+        ...(normalizedMinVer ? { minAppVersion: normalizedMinVer } : {}),
+        ...(mode === 'local' && pack?.maxAppVersion ? { maxAppVersion: pack.maxAppVersion } : {}),
+        ...(mode === 'github' && ghResult?.plugin?.maxAppVersion ? { maxAppVersion: ghResult.plugin.maxAppVersion } : {}),
         description: cleanDesc,
         tags,
         submissionKind: mode === 'local' ? 'bundle' : 'github',
@@ -292,6 +309,17 @@ export function MarketUploadModal({
             <input className="input mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder="1.0.0" />
           </label>
         </div>
+
+        <label className="field">
+          <span>{ft('marketHub.pluginMinAppVersion')}</span>
+          <input
+            className="input mono"
+            value={minAppVersion}
+            onChange={(e) => setMinAppVersion(e.target.value)}
+            placeholder="1.3.2"
+          />
+          <span className="muted small">{ft('marketHub.pluginMinAppVersionHint')}</span>
+        </label>
 
         <label className="field">
           <span>{ft('marketHub.pluginDesc')}</span>
@@ -641,6 +669,11 @@ export function MarketReviewModal({
                     <div className="market-card-top">
                       <strong>{detail.plugin.displayName || detail.plugin.name}</strong>
                       <span className="chip">v{detail.plugin.version}</span>
+                      {formatPluginAppVersionRequirement(detail.plugin) && (
+                        <span className="chip">
+                          {ft('plugins.appVersionChip', { req: formatPluginAppVersionRequirement(detail.plugin) })}
+                        </span>
+                      )}
                       {detail.plugin.hasHooks && (
                         <span className="plugin-warn-chip">
                           <AlertTriangle size={11} />
@@ -761,12 +794,14 @@ export function MarketReviewModal({
 
 export function MarketPluginDetailModal({
   listing,
+  appVersion = '',
   installed,
   installing,
   onInstall,
   onClose,
 }: {
   listing: MarketPluginListing
+  appVersion?: string
   installed: boolean
   installing: boolean
   onInstall: () => void
@@ -792,6 +827,8 @@ export function MarketPluginDetailModal({
   }, [listing.id])
 
   const p = detail?.plugin ?? listing
+  const compat = checkPluginAppVersion(p, appVersion)
+  const reqLabel = formatPluginAppVersionRequirement(p)
 
   return (
     <Dialog title={p.displayName || p.name} onClose={onClose} wide>
@@ -825,7 +862,28 @@ export function MarketPluginDetailModal({
 
         <p className="market-detail-desc">{p.description}</p>
 
+        {!compat.compatible && (
+          <div className="market-offline-banner">
+            <AlertTriangle size={15} />
+            <span>
+              {compat.reason === 'too_old' && compat.minAppVersion
+                ? ft('plugins.appVersionTooOldBanner', { min: compat.minAppVersion, current: compat.currentVersion || appVersion })
+                : compat.maxAppVersion
+                  ? ft('plugins.appVersionTooNewBanner', { max: compat.maxAppVersion, current: compat.currentVersion || appVersion })
+                  : ft('plugins.appVersionIncompatibleChip', { req: reqLabel })}
+            </span>
+          </div>
+        )}
+
         <div className="plugin-meta-chips">
+          {reqLabel && (
+            <span className={`skill-asset-chip${compat.compatible ? '' : ' plugin-warn-chip'}`}>
+              {!compat.compatible && <AlertTriangle size={10} />}
+              {compat.compatible
+                ? ft('plugins.appVersionChip', { req: reqLabel })
+                : ft('plugins.appVersionIncompatibleChip', { req: reqLabel })}
+            </span>
+          )}
           {p.skillNames.map((s) => (
             <span key={s} className="skill-asset-chip">Skill: {s}</span>
           ))}
@@ -871,18 +929,37 @@ export function MarketPluginDetailModal({
           <button type="button" className="btn" onClick={onClose}>
             {t('common.close')}
           </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={installing}
-            onClick={onInstall}
-          >
-            {installing
-              ? ft('marketHub.installingBtn')
-              : installed
-                ? ft('marketHub.installedBadge')
-                : ft('marketHub.installBtn')}
-          </button>
+          {!compat.compatible ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  onClose()
+                  openSettings('system')
+                }}
+              >
+                <ArrowUpCircle size={13} />
+                <span>{ft('marketHub.updateAtriumBtn')}</span>
+              </button>
+              <button type="button" className="btn" disabled>
+                {ft('marketHub.updateRequiredBtn', { req: reqLabel })}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={installing}
+              onClick={onInstall}
+            >
+              {installing
+                ? ft('marketHub.installingBtn')
+                : installed
+                  ? ft('marketHub.installedBadge')
+                  : ft('marketHub.installBtn')}
+            </button>
+          )}
         </div>
       </div>
     </Dialog>
@@ -899,7 +976,9 @@ export function MarketGithubImportModal({
   onClose: () => void
 }) {
   const { t } = useTranslation()
+  const ft = useFeatureText()
   const workspace = useStore((s) => s.settings?.workspace)
+  const appVersion = useStore((s) => s.appVersion || s.update?.currentVersion || '')
   const [url, setUrl] = useState(initialUrl)
   const [busy, setBusy] = useState(false)
   const [installingBundle, setInstallingBundle] = useState(false)
@@ -963,38 +1042,54 @@ export function MarketGithubImportModal({
           <div className="github-result">
             {result.description && <p>{result.description}</p>}
             {result.sources.length > 0 && <p className="muted small">{t('market.sources', { files: result.sources.join(', ') })}</p>}
-            {result.plugin && (
-              <div className="plugin-bundle-card">
-                <div className="plugin-bundle-main">
-                  <div className="row-line">
-                    <Package size={15} />
-                    <strong>{t('plugins.bundleDetected', { name: result.plugin.name })}</strong>
+            {result.plugin && (() => {
+              const ghCompat = checkPluginAppVersion(result.plugin, appVersion)
+              const ghReq = formatPluginAppVersionRequirement(result.plugin)
+              return (
+                <div className="plugin-bundle-card">
+                  <div className="plugin-bundle-main">
+                    <div className="row-line">
+                      <Package size={15} />
+                      <strong>{t('plugins.bundleDetected', { name: result.plugin.name })}</strong>
+                    </div>
+                    <div className="plugin-meta-chips">
+                      {ghReq && (
+                        <span className={`skill-asset-chip${ghCompat.compatible ? '' : ' plugin-warn-chip'}`}>
+                          {!ghCompat.compatible && <AlertTriangle size={10} />}
+                          {ghCompat.compatible
+                            ? ft('plugins.appVersionChip', { req: ghReq })
+                            : ft('plugins.appVersionIncompatibleChip', { req: ghReq })}
+                        </span>
+                      )}
+                      {result.plugin.skillNames.length > 0 && (
+                        <span className="skill-asset-chip">{t('plugins.skillsCount', { count: result.plugin.skillNames.length })}</span>
+                      )}
+                      {result.plugin.commandNames.length > 0 && (
+                        <span className="skill-asset-chip">{t('plugins.commandsCount', { count: result.plugin.commandNames.length })}</span>
+                      )}
+                      {result.plugin.ruleFiles.length > 0 && (
+                        <span className="skill-asset-chip">{t('plugins.rulesCount', { count: result.plugin.ruleFiles.length })}</span>
+                      )}
+                      {result.plugin.mcpCount > 0 && (
+                        <span className="skill-asset-chip">{t('plugins.mcpCount', { count: result.plugin.mcpCount })}</span>
+                      )}
+                    </div>
                   </div>
-                  <div className="plugin-meta-chips">
-                    {result.plugin.skillNames.length > 0 && (
-                      <span className="skill-asset-chip">{t('plugins.skillsCount', { count: result.plugin.skillNames.length })}</span>
-                    )}
-                    {result.plugin.commandNames.length > 0 && (
-                      <span className="skill-asset-chip">{t('plugins.commandsCount', { count: result.plugin.commandNames.length })}</span>
-                    )}
-                    {result.plugin.ruleFiles.length > 0 && (
-                      <span className="skill-asset-chip">{t('plugins.rulesCount', { count: result.plugin.ruleFiles.length })}</span>
-                    )}
-                    {result.plugin.mcpCount > 0 && (
-                      <span className="skill-asset-chip">{t('plugins.mcpCount', { count: result.plugin.mcpCount })}</span>
-                    )}
-                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-small"
+                    disabled={installingBundle || !ghCompat.compatible}
+                    onClick={() => void installBundle()}
+                  >
+                    {!ghCompat.compatible
+                      ? ft('marketHub.updateRequiredBtn', { req: ghReq })
+                      : installingBundle
+                        ? t('plugins.installing')
+                        : t('plugins.bundleInstall')}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-small"
-                  disabled={installingBundle}
-                  onClick={() => void installBundle()}
-                >
-                  {installingBundle ? t('plugins.installing') : t('plugins.bundleInstall')}
-                </button>
-              </div>
-            )}
+              )
+            })()}
             {result.warning && <p className="warn">{result.warning}</p>}
             {result.installs.length > 0 && <OptionList options={result.installs} onPick={onPickMcp} />}
           </div>

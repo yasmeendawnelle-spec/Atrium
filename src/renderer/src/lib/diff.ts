@@ -113,19 +113,22 @@ export function buildSplitDiffRows(parsed: ParsedDiffLine[]): SplitDiffRow[] {
 /** Extracts a standalone unified diff patch for a 0-based hunk index inside a file diff. */
 export function extractHunkPatch(fileDiff: string, hunkIndex: number, fallbackPath?: string): string | null {
   if (!fileDiff.trim() || hunkIndex < 0) return null
-  const lines = fileDiff.replace(/\r\n/g, '\n').split('\n')
+  // Split on LF only: in a file stored with CRLF the "\r" ends every content line, and
+  // `git apply` rejects a hunk whose lines lost it. Only header lines get a stray "\r" removed.
+  const lines = fileDiff.split('\n')
   const headers: string[] = []
   const hunks: string[][] = []
   let currentHunk: string[] | null = null
 
-  for (const line of lines) {
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\r$/, '')
     if (line.startsWith('@@ ')) {
       currentHunk = [line]
       hunks.push(currentHunk)
       continue
     }
     if (currentHunk) {
-      currentHunk.push(line)
+      currentHunk.push(rawLine)
     } else if (
       line.startsWith('diff --git ') ||
       line.startsWith('index ') ||

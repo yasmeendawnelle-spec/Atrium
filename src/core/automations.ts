@@ -7,6 +7,7 @@ import type {
   AutomationRunRecord,
   AutomationSchedule,
   Conversation,
+  ProviderConfig,
 } from '../shared/types.ts'
 import { AgentLoop } from './agent.ts'
 import type { ChatStore } from './chats.ts'
@@ -156,6 +157,7 @@ export interface AutomationDeps {
   memory?: MemoryStore
   knowledge?: KnowledgeBaseManager
   emitAgent: (event: AgentEvent) => void
+  onBeforeModelCall?: (provider: ProviderConfig, model: string) => Promise<void>
   onChange: (rules: AutomationRule[]) => void
   onChatsChanged: () => void
   notify?: (opts: { title: string; body: string; conversationId?: string }) => Promise<void> | void
@@ -166,6 +168,9 @@ export interface AutomationDeps {
 export class AutomationManager {
   private rules: AutomationRule[] = []
   private inFlight = new Set<string>()
+  private activeRunners = new Map<string, { runner: AgentLoop; conversationId: string }>()
+  private activeExecutions = new Set<Promise<void>>()
+  private shuttingDown = false
   private timer: ReturnType<typeof setInterval> | null = null
   private readonly deps: AutomationDeps
 
@@ -207,7 +212,7 @@ export class AutomationManager {
   }
 
   startScheduler(): void {
-    if (this.timer) return
+    if (this.timer || this.shuttingDown) return
     const interval = this.deps.tickMs ?? 15_000
     this.timer = setInterval(() => {
       void this.tickDueRules()
@@ -215,11 +220,31 @@ export class AutomationManager {
     this.timer.unref?.()
   }
 
-  shutdown(): void {
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true
     if (this.timer) {
       clearInterval(this.timer)
       this.timer = null
     }
+    for (const { runner, conversationId } of this.activeRunners.values()) {
+      runner.stop(conversationId)
+      runner.stopAll()
+    }
+    if (this.activeExecutions.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null
+      try {
+        await Promise.race([
+          Promise.allSettled([...this.activeExecutions]),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 3_000)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    }
+    this.activeRunners.clear()
   }
 
   list(): AutomationRule[] {
@@ -312,12 +337,13 @@ export class AutomationManager {
   async runNow(id: string): Promise<AutomationRule> {
     const cur = this.rules.find((r) => r.id === id)
     if (!cur) throw new Error(`Automation "${id}" was not found.`)
-    if (this.inFlight.has(id)) return structuredClone(cur)
+    if (this.shuttingDown || this.inFlight.has(id)) return structuredClone(cur)
     void this.executeRule(id)
     return structuredClone(this.rules.find((r) => r.id === id)!)
   }
 
   async tickDueRules(now = Date.now()): Promise<void> {
+    if (this.shuttingDown) return
     const due = this.rules.filter((r) => r.enabled && !this.inFlight.has(r.id) && r.nextRunAt !== undefined && r.nextRunAt <= now)
     for (const rule of due) {
       void this.executeRule(rule.id, now)
@@ -325,6 +351,7 @@ export class AutomationManager {
   }
 
   async executeRule(id: string, now = Date.now()): Promise<void> {
+    if (this.shuttingDown) return
     const rule = this.rules.find((r) => r.id === id)
     if (!rule || this.inFlight.has(id)) return
     this.inFlight.add(id)
@@ -333,146 +360,174 @@ export class AutomationManager {
     const outcome: { status: AutomationRunRecord['status']; error?: string } = { status: 'done' }
     let conv: Conversation | null = null
 
-    try {
-      const targetWs = rule.workspace ?? this.deps.settings.get().workspace
-      if (targetWs && rule.useWorktree) {
-        const git = await getGitRepoStatus(targetWs).catch(() => ({ isRepo: false }))
-        if (git.isRepo) {
-          const convId = newId('chat')
-          const slug = rule.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24) || 'auto'
-          const wt = await createGitWorktree(targetWs, this.deps.dataDir, convId, `auto/${slug}-${Date.now().toString(36)}`)
+    const execPromise = (async () => {
+      try {
+        const targetWs = rule.workspace ?? this.deps.settings.get().workspace
+        const activeProvider = this.deps.settings.activeProvider()
+        if (targetWs && rule.useWorktree) {
+          const git = await getGitRepoStatus(targetWs).catch(() => ({ isRepo: false }))
+          if (git.isRepo) {
+            const convId = newId('chat')
+            const slug = rule.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24) || 'auto'
+            const wt = await createGitWorktree(
+              targetWs,
+              this.deps.dataDir,
+              convId,
+              `auto/${slug}-${Date.now().toString(36)}`,
+              { copyEnv: this.deps.settings.get().copyEnvOnWorktree !== false },
+            )
+            conv = await this.deps.chats.create({
+              id: convId,
+              workspace: wt.worktreePath,
+              providerId: activeProvider?.id,
+              model: activeProvider?.model,
+              worktreeBaseWorkspace: wt.baseWorkspace,
+              worktreeBranch: wt.branch,
+              worktreeBaseBranch: wt.baseBranch,
+            })
+          }
+        }
+        if (!conv) {
           conv = await this.deps.chats.create({
-            id: convId,
-            workspace: wt.worktreePath,
-            providerId: this.deps.settings.activeProvider()?.id,
-            worktreeBaseWorkspace: wt.baseWorkspace,
-            worktreeBranch: wt.branch,
-            worktreeBaseBranch: wt.baseBranch,
+            workspace: targetWs,
+            providerId: activeProvider?.id,
+            model: activeProvider?.model,
           })
         }
-      }
-      if (!conv) {
-        conv = await this.deps.chats.create({
-          workspace: targetWs,
-          providerId: this.deps.settings.activeProvider()?.id,
-        })
-      }
-      conv.title = `[Auto] ${rule.name}`
-      await this.deps.chats.save(conv)
-      this.deps.onChatsChanged()
+        conv.title = `[Auto] ${rule.name}`
+        await this.deps.chats.save(conv)
+        this.deps.onChatsChanged()
 
-      const startRecord: AutomationRunRecord = {
-        runId,
-        startedAt: now,
-        status: 'running',
-        conversationId: conv.id,
-      }
-      this.patchRule(id, {
-        lastRunAt: now,
-        lastStatus: 'running',
-        lastConversationId: conv.id,
-        lastError: undefined,
-        ...(rule.enabled ? { nextRunAt: computeNextScheduleRun(rule.schedule, now) } : {}),
-        history: [startRecord, ...(rule.history ?? [])].slice(0, MAX_HISTORY),
-      })
-      await writeJson(this.path(), this.rules)
-      this.deps.onChange(this.list())
-
-      const runner = new AgentLoop({
-        settings: this.deps.settings,
-        mcp: this.deps.mcp,
-        dataDir: this.deps.dataDir,
-        checkpoints: this.deps.checkpoints,
-        skills: this.deps.skills,
-        customAgents: this.deps.customAgents,
-        plugins: this.deps.plugins,
-        terminal: this.deps.terminal,
-        memory: this.deps.memory,
-        knowledge: this.deps.knowledge,
-        forcedMode: rule.agentMode ?? 'auto',
-        unattended: true,
-        emit: (ev) => {
-          this.deps.emitAgent(ev)
-          if (ev.type === 'error') outcome.error = ev.message
-          else if (ev.type === 'turn_end') {
-            outcome.status = ev.reason === 'max_rounds' ? 'done' : ev.reason
-          }
-        },
-        save: async (c) => {
-          await this.deps.chats.save(c)
-          this.deps.onChatsChanged()
-        },
-        systemPrompt,
-      })
-
-      await runner.run(conv, rule.prompt)
-
-      let summary = ''
-      for (let i = conv.messages.length - 1; i >= 0; i--) {
-        const m = conv.messages[i]
-        if (m?.role === 'assistant' && m.text.trim()) {
-          summary = m.text.trim().slice(0, 240)
-          break
-        }
-      }
-
-      const finishedAt = Date.now()
-      const freshRule = this.rules.find((r) => r.id === id)
-      const nextHistory = (freshRule?.history ?? []).map((h) =>
-        h.runId === runId
-          ? {
-              ...h,
-              finishedAt,
-              status: outcome.status,
-              ...(summary ? { summary } : {}),
-              ...(outcome.error ? { error: outcome.error } : {}),
-            }
-          : h,
-      )
-      this.patchRule(id, {
-        lastStatus: outcome.status,
-        ...(summary ? { lastSummary: summary } : {}),
-        ...(outcome.error ? { lastError: outcome.error } : {}),
-        history: nextHistory,
-      })
-      await writeJson(this.path(), this.rules)
-      this.deps.onChange(this.list())
-
-      if (rule.notifyOnComplete !== false) {
-        const body =
-          outcome.status === 'error'
-            ? outcome.error || 'Scheduled automation failed.'
-            : summary || 'Completed scheduled task.'
-        await this.deps.notify?.({
-          title: `Atrium · ${rule.name}`,
-          body: body.slice(0, 160),
+        const startRecord: AutomationRunRecord = {
+          runId,
+          startedAt: now,
+          status: 'running',
           conversationId: conv.id,
+        }
+        this.patchRule(id, {
+          lastRunAt: now,
+          lastStatus: 'running',
+          lastConversationId: conv.id,
+          lastError: undefined,
+          ...(rule.enabled ? { nextRunAt: computeNextScheduleRun(rule.schedule, now) } : {}),
+          history: [startRecord, ...(rule.history ?? [])].slice(0, MAX_HISTORY),
         })
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      const finishedAt = Date.now()
-      const freshRule = this.rules.find((r) => r.id === id)
-      const nextHistory = (freshRule?.history ?? []).map((h) =>
-        h.runId === runId ? { ...h, finishedAt, status: 'error' as const, error: msg } : h,
-      )
-      this.patchRule(id, {
-        lastStatus: 'error',
-        lastError: msg,
-        history: nextHistory,
-      })
-      await writeJson(this.path(), this.rules).catch(() => undefined)
-      this.deps.onChange(this.list())
-      if (rule.notifyOnComplete !== false) {
-        await this.deps.notify?.({
-          title: `Atrium · ${rule.name}`,
-          body: msg.slice(0, 160),
-          ...(conv?.id ? { conversationId: conv.id } : {}),
+        await writeJson(this.path(), this.rules)
+        this.deps.onChange(this.list())
+
+        const runner = new AgentLoop({
+          settings: this.deps.settings,
+          mcp: this.deps.mcp,
+          dataDir: this.deps.dataDir,
+          checkpoints: this.deps.checkpoints,
+          skills: this.deps.skills,
+          customAgents: this.deps.customAgents,
+          plugins: this.deps.plugins,
+          terminal: this.deps.terminal,
+          memory: this.deps.memory,
+          knowledge: this.deps.knowledge,
+          forcedMode: rule.agentMode ?? 'auto',
+          unattended: true,
+          onBeforeModelCall: this.deps.onBeforeModelCall,
+          emit: (ev) => {
+            this.deps.emitAgent(ev)
+            if (ev.type === 'error') outcome.error = ev.message
+            else if (ev.type === 'turn_end') {
+              outcome.status = ev.reason === 'max_rounds' ? 'done' : ev.reason
+            }
+          },
+          save: async (c) => {
+            await this.deps.chats.save(c)
+            this.deps.onChatsChanged()
+          },
+          systemPrompt,
         })
+
+        this.activeRunners.set(runId, { runner, conversationId: conv.id })
+        try {
+          if (this.shuttingDown) {
+            outcome.status = 'aborted'
+          } else {
+            await runner.run(conv, rule.prompt)
+          }
+        } finally {
+          this.activeRunners.delete(runId)
+        }
+
+        let summary = ''
+        for (let i = conv.messages.length - 1; i >= 0; i--) {
+          const m = conv.messages[i]
+          if (m?.role === 'assistant' && m.text.trim()) {
+            summary = m.text.trim().slice(0, 240)
+            break
+          }
+        }
+
+        const finishedAt = Date.now()
+        const freshRule = this.rules.find((r) => r.id === id)
+        const nextHistory = (freshRule?.history ?? []).map((h) =>
+          h.runId === runId
+            ? {
+                ...h,
+                finishedAt,
+                status: outcome.status,
+                ...(summary ? { summary } : {}),
+                ...(outcome.error ? { error: outcome.error } : {}),
+              }
+            : h,
+        )
+        this.patchRule(id, {
+          lastStatus: outcome.status,
+          ...(summary ? { lastSummary: summary } : {}),
+          ...(outcome.error ? { lastError: outcome.error } : {}),
+          history: nextHistory,
+        })
+        await writeJson(this.path(), this.rules)
+        this.deps.onChange(this.list())
+
+        if (rule.notifyOnComplete !== false && !this.shuttingDown) {
+          const body =
+            outcome.status === 'error'
+              ? outcome.error || 'Scheduled automation failed.'
+              : summary || 'Completed scheduled task.'
+          await this.deps.notify?.({
+            title: `Atrium · ${rule.name}`,
+            body: body.slice(0, 160),
+            conversationId: conv.id,
+          })
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const finishedAt = Date.now()
+        const freshRule = this.rules.find((r) => r.id === id)
+        const nextHistory = (freshRule?.history ?? []).map((h) =>
+          h.runId === runId ? { ...h, finishedAt, status: 'error' as const, error: msg } : h,
+        )
+        this.patchRule(id, {
+          lastStatus: 'error',
+          lastError: msg,
+          history: nextHistory,
+        })
+        await writeJson(this.path(), this.rules).catch(() => undefined)
+        this.deps.onChange(this.list())
+        if (rule.notifyOnComplete !== false && !this.shuttingDown) {
+          await this.deps.notify?.({
+            title: `Atrium · ${rule.name}`,
+            body: msg.slice(0, 160),
+            ...(conv?.id ? { conversationId: conv.id } : {}),
+          })
+        }
+      } finally {
+        this.inFlight.delete(id)
+        this.syncBackgroundState()
       }
+    })()
+
+    this.activeExecutions.add(execPromise)
+    try {
+      await execPromise
     } finally {
-      this.inFlight.delete(id)
-      this.syncBackgroundState()
+      this.activeExecutions.delete(execPromise)
     }
   }
 

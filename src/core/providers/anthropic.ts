@@ -44,12 +44,26 @@ interface WireMessage {
   content: Block[]
 }
 
+const CONTEXT_OVERFLOW_RE =
+  /context[_ ]?length|maximum context|too many tokens|token limit|prompt is too long|exceeds.*(?:context|limit)|input length.*exceeds|reduce the length/i
+
 function headers(endpoint: ProviderEndpoint): Record<string, string> {
-  return {
+  const h: Record<string, string> = {
     'content-type': 'application/json',
     'anthropic-version': VERSION,
-    'x-api-key': endpoint.apiKey,
   }
+  if (endpoint.extraHeaders) {
+    for (const [rawKey, rawVal] of Object.entries(endpoint.extraHeaders)) {
+      const k = rawKey.trim()
+      if (!k || !rawVal) continue
+      const lower = k.toLowerCase()
+      if (lower === 'content-type' || lower === 'anthropic-version') continue
+      if (lower === 'x-api-key' && endpoint.apiKey) continue
+      h[k] = rawVal
+    }
+  }
+  h['x-api-key'] = endpoint.apiKey
+  return h
 }
 
 /** Anthropic wants base URLs without `/v1`; accept both. */
@@ -191,7 +205,7 @@ const effortCaps = new Map<string, WireEffort>()
 export const anthropicAdapter: ProviderAdapter = {
   async chat(endpoint: ProviderEndpoint, req: ChatRequest, handlers: StreamHandlers): Promise<ChatResult> {
     const url = messagesUrl(endpoint.baseUrl, 'messages')
-    const cacheKey = `${endpoint.baseUrl}::${req.model}`
+    const cacheKey = `${endpoint.baseUrl.trim().replace(/\/+$/, '').toLowerCase()}::${req.model.trim().toLowerCase()}`
     const allowRich = Boolean(endpoint.anthropicDirect) && (req.maxTokens ?? 64_000) > 64
     const wantCache = allowRich && !noCacheHosts.has(cacheKey)
     const wantThinking = allowRich && !noThinkingHosts.has(cacheKey)
@@ -206,44 +220,54 @@ export const anthropicAdapter: ProviderAdapter = {
     // Staged fallback on 400/422: step down effort -> drop thinking/output_config while
     // preserving prompt cache_control -> drop cache_control only as a last resort.
     if ((wantCache || wantThinking) && (res.status === 400 || res.status === 422)) {
-      let errText = await res.text().catch(() => '')
-      const isContextOverflow =
-        /context[_ ]?length|maximum context|too many tokens|prompt is too long|exceeds.*(?:context|limit)|reduce the length/i.test(errText)
-      if (isContextOverflow) {
-        throw await httpError(new Response(errText, { status: res.status, headers: res.headers }), 'The model API')
-      }
-      // 1. Step down effort level (max -> xhigh -> high) while keeping caching and thinking.
-      let sent = (body.output_config as { effort?: WireEffort } | undefined)?.effort
-      let lower = sent ? lowerEffort(sent) : undefined
-      while (lower && isEffortRejection(errText)) {
-        body = buildBody(endpoint, req, { cache: wantCache, thinking: wantThinking, effortCap: lower })
-        res = await post(body)
-        if (res.ok) {
-          if (effortCaps.size > 200) effortCaps.clear()
-          effortCaps.set(cacheKey, lower)
-          break
+      let errText = await res.clone().text().catch(() => '')
+      if (!CONTEXT_OVERFLOW_RE.test(errText)) {
+        // 1. Step down effort level (max -> xhigh -> high) while keeping caching and thinking.
+        let sent = (body.output_config as { effort?: WireEffort } | undefined)?.effort
+        let lower = sent ? lowerEffort(sent) : undefined
+        while (lower && isEffortRejection(errText)) {
+          body = buildBody(endpoint, req, { cache: wantCache, thinking: wantThinking, effortCap: lower })
+          res = await post(body)
+          if (res.ok) {
+            if (effortCaps.size > 200) effortCaps.clear()
+            effortCaps.set(cacheKey, lower)
+            break
+          }
+          if (res.status !== 400 && res.status !== 422) break
+          errText = await res.clone().text().catch(() => '')
+          if (CONTEXT_OVERFLOW_RE.test(errText)) break
+          sent = lower
+          lower = lowerEffort(sent)
         }
-        if (res.status !== 400 && res.status !== 422) break
-        errText = await res.text().catch(() => '')
-        sent = lower
-        lower = lowerEffort(sent)
-      }
-      // 2. If thinking/output_config was sent, drop only thinking/output_config and KEEP cache_control!
-      if ((res.status === 400 || res.status === 422) && wantThinking && (body.thinking || body.output_config)) {
-        body = buildBody(endpoint, req, { cache: wantCache, thinking: false })
-        res = await post(body)
-        if (res.ok) {
-          if (noThinkingHosts.size > 200) noThinkingHosts.clear()
-          noThinkingHosts.add(cacheKey)
+        // 2. If thinking/output_config was sent, drop only thinking/output_config and KEEP cache_control!
+        if (
+          (res.status === 400 || res.status === 422) &&
+          !CONTEXT_OVERFLOW_RE.test(errText) &&
+          wantThinking &&
+          (body.thinking || body.output_config)
+        ) {
+          body = buildBody(endpoint, req, { cache: wantCache, thinking: false })
+          res = await post(body)
+          if (res.ok) {
+            if (noThinkingHosts.size > 200) noThinkingHosts.clear()
+            noThinkingHosts.add(cacheKey)
+          } else if (res.status === 400 || res.status === 422) {
+            errText = await res.clone().text().catch(() => '')
+          }
         }
-      }
-      // 3. Only if cache_control itself was rejected, drop cache_control too.
-      if ((res.status === 400 || res.status === 422) && wantCache) {
-        if (noThinkingHosts.size > 200) noThinkingHosts.clear()
-        if (noCacheHosts.size > 200) noCacheHosts.clear()
-        noThinkingHosts.add(cacheKey)
-        noCacheHosts.add(cacheKey)
-        res = await post(buildBody(endpoint, req, { cache: false, thinking: false }))
+        // 3. Only if cache_control itself was rejected, drop cache_control too.
+        // Record capability fallbacks ONLY after the degraded retry succeeds.
+        if ((res.status === 400 || res.status === 422) && !CONTEXT_OVERFLOW_RE.test(errText) && wantCache) {
+          res = await post(buildBody(endpoint, req, { cache: false, thinking: false }))
+          if (res.ok) {
+            if (wantThinking) {
+              if (noThinkingHosts.size > 200) noThinkingHosts.clear()
+              noThinkingHosts.add(cacheKey)
+            }
+            if (noCacheHosts.size > 200) noCacheHosts.clear()
+            noCacheHosts.add(cacheKey)
+          }
+        }
       }
     }
     if (!res.ok || !res.body) throw await httpError(res, 'The model API')

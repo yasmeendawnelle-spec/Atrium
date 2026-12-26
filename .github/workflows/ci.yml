@@ -24,7 +24,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # macOS runs on the Intel image: hosted arm64 runners are often out of capacity and
+        # GitHub cancels queued jobs after ~15 min. desktop-release.yml tests on the same image.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
 
     steps:
       - name: Checkout repository
@@ -41,25 +43,60 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: npm ci
 
-      - name: Check version parity and script line endings
+      - name: Check version parity, script syntax, and working-tree LF hygiene
         shell: bash
         run: |
+          node scripts/bump-version.mjs --check
           node -e '
             const fs = require("node:fs");
-            const files = ["package.json", "packages/cli/package.json", "extensions/vscode-atrium/package.json"];
-            const versions = files.map((f) => [f, JSON.parse(fs.readFileSync(f, "utf8")).version]);
-            const unique = new Set(versions.map(([, v]) => v));
-            if (unique.size !== 1) {
-              console.error("Version mismatch:", versions);
-              process.exit(1);
-            }
+            const path = require("node:path");
             const { execFileSync } = require("node:child_process");
-            const installSh = execFileSync("git", ["show", "HEAD:scripts/install.sh"]).toString("utf8");
-            if (installSh.includes("\r")) {
-              console.error("scripts/install.sh in git tree contains CRLF line endings");
+
+            const syntaxTargets = [];
+            for (const entry of fs.readdirSync("scripts")) {
+              if (entry.endsWith(".mjs")) syntaxTargets.push(path.join("scripts", entry));
+            }
+            if (fs.existsSync("deploy")) {
+              for (const worker of fs.readdirSync("deploy", { withFileTypes: true })) {
+                if (!worker.isDirectory()) continue;
+                const srcDir = path.join("deploy", worker.name, "src");
+                if (!fs.existsSync(srcDir)) continue;
+                for (const file of fs.readdirSync(srcDir)) {
+                  if (file.endsWith(".js") || file.endsWith(".mjs")) {
+                    syntaxTargets.push(path.join(srcDir, file));
+                  }
+                }
+              }
+            }
+            for (const file of syntaxTargets) {
+              execFileSync(process.execPath, ["--check", file], { stdio: "inherit" });
+            }
+            console.log("Syntax check OK:", syntaxTargets.length, "files");
+
+            const lfTargets = [
+              "scripts/install.sh",
+              "scripts/install.ps1",
+              ".gitattributes",
+              ...syntaxTargets,
+            ];
+            for (const wf of fs.readdirSync(".github/workflows")) {
+              if (wf.endsWith(".yml") || wf.endsWith(".yaml")) {
+                lfTargets.push(path.join(".github/workflows", wf));
+              }
+            }
+            if (fs.existsSync("plugins")) {
+              for (const dir of fs.readdirSync("plugins", { withFileTypes: true })) {
+                if (!dir.isDirectory()) continue;
+                const manifest = path.join("plugins", dir.name, "plugin.json");
+                if (fs.existsSync(manifest)) lfTargets.push(manifest);
+              }
+            }
+            const crlfFiles = lfTargets.filter((f) => fs.readFileSync(f).includes(13));
+            if (crlfFiles.length > 0) {
+              console.error("Working-tree files contain CRLF line endings:", crlfFiles);
               process.exit(1);
             }
-            console.log("Version parity OK:", versions[0][1]);
+            console.log("Working-tree LF hygiene OK:", lfTargets.length, "files");
           '
 
       - name: Typecheck (node + web)
@@ -78,7 +115,8 @@ jobs:
         run: |
           node dist-cli/atrium.cjs --version
           node dist-cli/atrium.cjs --help > /dev/null
-          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            # macOS checks install.sh with its own bash 3.2.
             bash -n scripts/install.sh
           fi
           if [ "${{ matrix.os }}" = "windows-latest" ]; then

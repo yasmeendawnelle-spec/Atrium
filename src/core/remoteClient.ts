@@ -209,8 +209,9 @@ export async function getRemoteWorkspaceToken(canonicalUri: string): Promise<str
 
 // ---- Zero-Install SSH Stdio Node Worker ----
 
-const SSH_REMOTE_NODE_AGENT = `
+export const SSH_REMOTE_NODE_AGENT = `
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const cp = require('node:child_process');
@@ -218,14 +219,123 @@ const cp = require('node:child_process');
 const ROOT = path.resolve(process.env.ATRIUM_SSH_ROOT || process.cwd());
 const SKIP = new Set(['.git', 'node_modules', 'dist', 'out', 'build', '.next', 'target', '__pycache__']);
 
+function isInsideReal(realRoot, targetPath) {
+  if (process.platform === 'win32') {
+    const r = realRoot.toLowerCase();
+    const p = targetPath.toLowerCase();
+    const prefix = r.endsWith(path.sep) ? r : r + path.sep;
+    return p === r || p.startsWith(prefix);
+  }
+  const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  return targetPath === realRoot || targetPath.startsWith(prefix);
+}
+
 async function resolveSafe(rel) {
-  const realRoot = await fs.realpath(ROOT);
+  const realRoot = fsSync.realpathSync(ROOT);
   const clean = String(rel || '.').replace(/\\\\/g, '/');
   const candidate = path.resolve(realRoot, clean);
-  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+  if (!isInsideReal(realRoot, candidate)) {
     throw new Error('Path escapes workspace: ' + rel);
   }
-  return { realRoot, target: candidate };
+  // Walk upward to resolve the target or nearest existing ancestor via realpathSync
+  // so symlinks (including symlinked parent dirs and dangling symlinks) can never escape ROOT.
+  let probe = candidate;
+  const tailParts = [];
+  while (true) {
+    try {
+      const realProbe = fsSync.realpathSync(probe);
+      if (!isInsideReal(realRoot, realProbe)) {
+        throw new Error('Path escapes workspace via symlink: ' + rel);
+      }
+      const finalTarget = tailParts.length ? path.join(realProbe, ...tailParts.reverse()) : realProbe;
+      if (!isInsideReal(realRoot, finalTarget)) {
+        throw new Error('Path escapes workspace via symlink: ' + rel);
+      }
+      return { realRoot, target: finalTarget };
+    } catch (err) {
+      if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+        throw err;
+      }
+      // Reject dangling symlinks that realpathSync reports as ENOENT.
+      try {
+        const lst = fsSync.lstatSync(probe);
+        if (lst.isSymbolicLink()) {
+          const linkTarget = fsSync.readlinkSync(probe);
+          const resolvedLink = path.resolve(path.dirname(probe), linkTarget);
+          if (!isInsideReal(realRoot, resolvedLink)) {
+            throw new Error('Path escapes workspace via dangling symlink: ' + rel);
+          }
+          throw new Error('Refusing to follow dangling symlink inside workspace: ' + rel);
+        }
+      } catch (lstatErr) {
+        if (lstatErr && lstatErr.code !== 'ENOENT' && lstatErr.code !== 'ENOTDIR') {
+          throw lstatErr;
+        }
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) {
+        throw new Error('Path escapes workspace: ' + rel);
+      }
+      tailParts.push(path.basename(probe));
+      probe = parent;
+    }
+  }
+}
+
+function escapeSeatbelt(val) {
+  return String(val).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+}
+
+function buildSshShellSpawn(realRoot, command, sandboxMode, allowNetwork) {
+  const needsSandbox = sandboxMode !== 'off' || !allowNetwork;
+  if (!needsSandbox) {
+    return { ok: true, cmd: command, args: [], shell: true };
+  }
+  if (process.platform === 'linux') {
+    const whichRes = cp.spawnSync('which', ['bwrap'], { encoding: 'utf8' });
+    const bwrap = whichRes.status === 0 ? String(whichRes.stdout || '').trim() : '';
+    if (!bwrap) {
+      return {
+        ok: false,
+        error: 'Remote SSH sandbox (' + sandboxMode + (allowNetwork ? '' : ', offline') + ') requires bubblewrap (bwrap) on Linux.',
+      };
+    }
+    const args = ['--ro-bind', '/', '/', '--tmpfs', '/tmp', '--dev', '/dev', '--proc', '/proc'];
+    args.push(sandboxMode === 'workspace_write' ? '--bind' : '--ro-bind', realRoot, realRoot);
+    args.push('--die-with-parent', '--chdir', realRoot);
+    if (!allowNetwork) args.push('--unshare-net');
+    args.push('/bin/sh', '-c', command);
+    return { ok: true, cmd: bwrap, args, shell: false };
+  }
+  if (process.platform === 'darwin') {
+    if (!fsSync.existsSync('/usr/bin/sandbox-exec')) {
+      return { ok: false, error: 'Remote SSH sandbox requires /usr/bin/sandbox-exec on macOS.' };
+    }
+    const rules = [
+      '(version 1)',
+      '(deny default)',
+      '(allow process-exec)',
+      '(allow process-fork)',
+      '(allow signal (target self))',
+      '(allow signal (target same-sandbox))',
+      '(allow mach-lookup)',
+      '(allow sysctl-read)',
+      '(allow ipc-posix-shm)',
+      '(allow file-read*)',
+      '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (regex #"^/dev/fd/"))',
+    ];
+    if (sandboxMode === 'workspace_write') {
+      rules.push('(allow file-write* (subpath "' + escapeSeatbelt(realRoot) + '"))');
+    }
+    if (allowNetwork) {
+      rules.push('(allow network*)');
+    }
+    return { ok: true, cmd: '/usr/bin/sandbox-exec', args: ['-p', rules.join('\\n'), '/bin/sh', '-c', command], shell: false };
+  }
+  return {
+    ok: false,
+    error: 'Remote SSH sandbox (' + sandboxMode + (allowNetwork ? '' : ', offline') + ') is not supported on platform "' + process.platform + '".',
+  };
 }
 
 function execGit(args) {
@@ -335,7 +445,8 @@ async function handle(method, params) {
   if (method === 'files.loadInstructions') {
     for (const f of ['AGENTS.md', 'CLAUDE.md']) {
       try {
-        const txt = await fs.readFile(path.join(ROOT, f), 'utf8');
+        const { target } = await resolveSafe(f);
+        const txt = await fs.readFile(target, 'utf8');
         if (txt.trim()) return '# Workspace Instructions\\n## ' + f + '\\n' + txt.slice(0, 12000);
       } catch {}
     }
@@ -343,8 +454,18 @@ async function handle(method, params) {
   }
   if (method === 'shell.run') {
     const timeoutMs = Math.min(600, Math.max(5, Number(params.timeoutSeconds) || 120)) * 1000;
+    const rawSandbox = typeof params.sandboxMode === 'string' ? params.sandboxMode : 'off';
+    const sandboxMode = rawSandbox === 'read_only' || rawSandbox === 'workspace_write' ? rawSandbox : 'off';
+    const allowNetwork = params.allowNetwork !== false;
+    const realRoot = fsSync.realpathSync(ROOT);
+    const spec = buildSshShellSpawn(realRoot, String(params.command || ''), sandboxMode, allowNetwork);
+    if (!spec.ok) {
+      return { output: spec.error, isError: true, exitCode: null };
+    }
     return new Promise((done) => {
-      const child = cp.spawn(String(params.command || ''), { cwd: ROOT, shell: true });
+      const child = spec.shell
+        ? cp.spawn(spec.cmd, { cwd: realRoot, shell: true })
+        : cp.spawn(spec.cmd, spec.args, { cwd: realRoot, shell: false });
       let out = '';
       const collect = (d) => { if (out.length < 100000) out += d.toString('utf8'); };
       child.stdout.on('data', collect);

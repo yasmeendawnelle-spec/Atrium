@@ -58,6 +58,13 @@ function lookupModelRate(model?: string): ModelRateCard | null {
     return { in: inp, out, cacheRead: inp * 0.1, cacheWrite: inp * 1.25 }
   }
   // OpenAI GPT / o-series / Codex
+  if (m.includes('gpt-6')) {
+    if (m.includes('nano') || m.includes('luna')) return { in: 0.2, out: 0.8, cacheRead: 0.02, cacheWrite: 0.2 }
+    if (m.includes('mini')) return { in: 0.5, out: 2, cacheRead: 0.05, cacheWrite: 0.5 }
+    if (m.includes('sol') || m.includes('terra')) return { in: 1.25, out: 5, cacheRead: 0.125, cacheWrite: 1.25 }
+    if (m.includes('astra')) return { in: 5, out: 25, cacheRead: 0.5, cacheWrite: 5 }
+    return { in: 2.5, out: 10, cacheRead: 0.25, cacheWrite: 2.5 }
+  }
   if (m.includes('gpt-5') || m.includes('codex')) {
     if (m.includes('nano')) return { in: 0.1, out: 0.4, cacheRead: 0.01, cacheWrite: 0.1 }
     if (m.includes('mini')) return { in: 0.4, out: 1.6, cacheRead: 0.04, cacheWrite: 0.4 }

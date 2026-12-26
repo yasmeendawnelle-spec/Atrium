@@ -73,7 +73,7 @@ import {
   type CliPalette,
   type CliRenderer,
 } from './render.ts'
-import { loadCliHistory, saveCliHistory } from './history.ts'
+import { loadCliHistory, redactHistoryEntry, saveCliHistory } from './history.ts'
 import type { CliApprovalOutcome, CliRuntime } from './runtime.ts'
 import { selectOption, type SelectOption } from './select.ts'
 import { renderFramedCard, renderHelpCard, renderWelcomeScreen, setTerminalTitle } from './ui.ts'
@@ -152,6 +152,15 @@ const SLASH_COMMANDS: readonly ComposerCommandItem[] = [
 ]
 
 const MODE_CYCLE: readonly AgentMode[] = ['auto', 'accept_edits', 'plan', 'manual', 'bypass']
+const PLUGIN_UNLOCK_INLINE_RE = /^(\s*\/plugins?\s+unlock\s+\S+)\s+\S.*$/is
+
+/** Masks inline passwords and secrets before echoing a submitted REPL line to the transcript. */
+export function maskSubmittedPromptEcho(entry: string): string {
+  if (PLUGIN_UNLOCK_INLINE_RE.test(entry)) {
+    return entry.replace(PLUGIN_UNLOCK_INLINE_RE, '$1 ••••••••')
+  }
+  return redactHistoryEntry(entry)
+}
 
 function sanitizeMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err)
@@ -208,6 +217,9 @@ async function promptSecretTty(
 
     const onData = (chunk: Buffer) => {
       const str = chunk.toString('utf8')
+      if (str.length > 1 && str.startsWith('\x1b')) {
+        return
+      }
       for (const ch of str) {
         if (ch === '\r' || ch === '\n') {
           output.write('\n')
@@ -246,6 +258,11 @@ async function promptSecretTty(
   })
 }
 
+/** Asks one hidden question on a TTY (for passwords outside the REPL, such as `atrium plugin unlock`). */
+export function askSecretLine(question: string, stdin: NodeJS.ReadableStream, stdout: NodeJS.WritableStream): Promise<string> {
+  return askOnce(question, { secret: true, stdin, stdout })
+}
+
 async function askOnce(
   question: string,
   opts: {
@@ -258,6 +275,24 @@ async function askOnce(
   const output = opts.stdout
   if (opts.secret && input.isTTY && typeof input.setRawMode === 'function') {
     return promptSecretTty(question, input, output)
+  }
+
+  if (opts.secret) {
+    output.write(question)
+    const rl = createInterface({
+      input,
+      terminal: false,
+    })
+    const onSigint = () => rl.close()
+    rl.on('SIGINT', onSigint)
+    try {
+      const line = await rl.question('')
+      output.write('\n')
+      return line
+    } finally {
+      rl.off('SIGINT', onSigint)
+      rl.close()
+    }
   }
 
   const rl = createInterface({
@@ -1745,8 +1780,10 @@ export async function runInteractiveRepl(
       const trimmed = fullInput.trim()
       if (!trimmed) continue
 
-      if (history[0] !== fullInput) {
-        history.unshift(fullInput)
+      // History keeps the command but never a password or API key typed on the line.
+      const historyEntry = redactHistoryEntry(fullInput)
+      if (history[0] !== historyEntry) {
+        history.unshift(historyEntry)
         if (history.length > 200) history.pop()
         void saveCliHistory(runtime.dataDir, history)
       }
@@ -1783,7 +1820,7 @@ export async function runInteractiveRepl(
         trimmed !== '/q'
       ) {
         const cols = (rawStdout as NodeJS.WriteStream).columns || 80
-        const echoBlock = renderSubmittedPromptBlock(fullInput, palette, cols)
+        const echoBlock = renderSubmittedPromptBlock(maskSubmittedPromptEcho(fullInput), palette, cols)
         if (echoBlock) stdout.write(echoBlock)
       }
 

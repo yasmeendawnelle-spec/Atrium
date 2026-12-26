@@ -745,5 +745,7 @@ test('GitHub Actions CI workflow exists and validates version parity, typecheck,
   assert.match(ci, /npm test/)
   assert.match(ci, /npm run build/)
   assert.match(ci, /npm run build:cli/)
-  assert.match(ci, /extensions\/vscode-atrium\/package\.json/)
+  assert.match(ci, /scripts\/bump-version\.mjs --check/)
+  const bumpScript = await readFile(join(process.cwd(), 'scripts', 'bump-version.mjs'), 'utf8')
+  assert.match(bumpScript, /extensions\/vscode-atrium\/package\.json/)
 })

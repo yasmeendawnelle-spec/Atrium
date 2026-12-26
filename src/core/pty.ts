@@ -4,7 +4,9 @@
 // Both backends speak a minimal line-framed stdin protocol (`I <b64>`, `R <cols> <rows>`, `K`)
 // while streaming raw ANSI/VT100 bytes directly on stdout.
 import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -496,71 +498,133 @@ os.close(master)
 sys.exit(proc.wait())
 `
 
-let cachedConPtyExe: string | null = null
-let conPtyCompilePromise: Promise<string | null> | null = null
+const cachedConPtyExes = new Set<string>()
+const conPtyCompilePromises = new Map<string, Promise<string | null>>()
 let cachedPython3: boolean | null = null
 
-function winHelperPaths(dataDir?: string): { csPath: string; exePath: string; baseDir: string } {
+function winHelperPaths(dataDir?: string): { exePath: string; baseDir: string } {
   const baseDir =
     dataDir && resolve(dataDir).toLowerCase() !== resolve('.').toLowerCase()
       ? join(dataDir, 'terminal')
       : join(tmpdir(), 'atrium-pty-bin')
   return {
     baseDir,
-    csPath: join(baseDir, `atrium-win-conpty-${WIN_CONPTY_VERSION}.cs`),
     exePath: join(baseDir, `atrium-win-conpty-${WIN_CONPTY_VERSION}.exe`),
   }
 }
 
-/** Pre-compiles and caches the Windows ConPTY host executable asynchronously during startup. */
+function uniqueCompileTempPaths(baseDir: string): { tmpCs: string; tmpExe: string } {
+  const nonce = `${process.pid}-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`
+  return {
+    tmpCs: join(baseDir, `atrium-win-conpty-${WIN_CONPTY_VERSION}.${nonce}.tmp.cs`),
+    tmpExe: join(baseDir, `atrium-win-conpty-${WIN_CONPTY_VERSION}.${nonce}.tmp.exe`),
+  }
+}
+
+function finalizeCompiledHelperSync(tmpExe: string, exePath: string): string | null {
+  if (!existsSync(tmpExe)) return existsSync(exePath) ? exePath : null
+  try {
+    renameSync(tmpExe, exePath)
+  } catch {
+    // Another concurrent compiler may have atomically placed the identical executable first.
+    if (!existsSync(exePath)) return null
+  }
+  if (existsSync(exePath)) {
+    cachedConPtyExes.add(exePath)
+    return exePath
+  }
+  return null
+}
+
+/** Pre-compiles and caches the Windows ConPTY host executable asynchronously via unique temp files + atomic rename. */
 export async function prewarmPtyHelper(dataDir?: string): Promise<string | null> {
   if (process.platform !== 'win32') return null
-  if (cachedConPtyExe && existsSync(cachedConPtyExe)) return cachedConPtyExe
-  if (conPtyCompilePromise) return conPtyCompilePromise
-  conPtyCompilePromise = (async () => {
+  const { baseDir, exePath } = winHelperPaths(dataDir)
+  if (cachedConPtyExes.has(exePath) && existsSync(exePath)) return exePath
+  if (existsSync(exePath)) {
+    cachedConPtyExes.add(exePath)
+    return exePath
+  }
+  const inflight = conPtyCompilePromises.get(exePath)
+  if (inflight) return inflight
+
+  const compilePromise = (async () => {
     const csc = winCscPath()
     if (!csc) return null
-    const { baseDir, csPath, exePath } = winHelperPaths(dataDir)
-    mkdirSync(baseDir, { recursive: true })
-    if (!existsSync(exePath)) {
-      writeFileSync(csPath, WIN_CONPTY_CS, 'utf8')
+    await mkdir(baseDir, { recursive: true })
+    if (existsSync(exePath)) {
+      cachedConPtyExes.add(exePath)
+      return exePath
+    }
+    const { tmpCs, tmpExe } = uniqueCompileTempPaths(baseDir)
+    try {
+      await writeFile(tmpCs, WIN_CONPTY_CS, 'utf8')
+      const platFlag = process.arch === 'x64' ? '/platform:x64' : '/platform:anycpu'
+      await execFileAsync(csc, ['/nologo', '/optimize+', platFlag, '/target:exe', `/out:${tmpExe}`, tmpCs], {
+        windowsHide: true,
+        timeout: 20_000,
+      })
+      return finalizeCompiledHelperSync(tmpExe, exePath)
+    } catch {
+      return existsSync(exePath) ? exePath : null
+    } finally {
       try {
-        const platFlag = process.arch === 'x64' ? '/platform:x64' : '/platform:anycpu'
-        await execFileAsync(csc, ['/nologo', '/optimize+', platFlag, '/target:exe', `/out:${exePath}`, csPath], {
-          windowsHide: true,
-        })
+        rmSync(tmpCs, { force: true })
       } catch {
-        return null
+        /* ignore */
+      }
+      try {
+        rmSync(tmpExe, { force: true })
+      } catch {
+        /* ignore */
       }
     }
-    cachedConPtyExe = existsSync(exePath) ? exePath : null
-    return cachedConPtyExe
   })().finally(() => {
-    conPtyCompilePromise = null
+    if (conPtyCompilePromises.get(exePath) === compilePromise) {
+      conPtyCompilePromises.delete(exePath)
+    }
   })
-  return conPtyCompilePromise
+  conPtyCompilePromises.set(exePath, compilePromise)
+  return compilePromise
 }
 
 function ensureWinConPtyExeSync(dataDir?: string): string | null {
-  if (cachedConPtyExe && existsSync(cachedConPtyExe)) return cachedConPtyExe
+  const { baseDir, exePath } = winHelperPaths(dataDir)
+  if (cachedConPtyExes.has(exePath) && existsSync(exePath)) return exePath
+  if (existsSync(exePath)) {
+    cachedConPtyExes.add(exePath)
+    return exePath
+  }
   const csc = winCscPath()
   if (!csc) return null
-  const { baseDir, csPath, exePath } = winHelperPaths(dataDir)
   mkdirSync(baseDir, { recursive: true })
-  if (!existsSync(exePath)) {
-    writeFileSync(csPath, WIN_CONPTY_CS, 'utf8')
+  if (existsSync(exePath)) {
+    cachedConPtyExes.add(exePath)
+    return exePath
+  }
+  const { tmpCs, tmpExe } = uniqueCompileTempPaths(baseDir)
+  try {
+    writeFileSync(tmpCs, WIN_CONPTY_CS, 'utf8')
+    const platFlag = process.arch === 'x64' ? '/platform:x64' : '/platform:anycpu'
+    execFileSync(csc, ['/nologo', '/optimize+', platFlag, '/target:exe', `/out:${tmpExe}`, tmpCs], {
+      windowsHide: true,
+      timeout: 15_000,
+    })
+    return finalizeCompiledHelperSync(tmpExe, exePath)
+  } catch {
+    return existsSync(exePath) ? exePath : null
+  } finally {
     try {
-      const platFlag = process.arch === 'x64' ? '/platform:x64' : '/platform:anycpu'
-      execFileSync(csc, ['/nologo', '/optimize+', platFlag, '/target:exe', `/out:${exePath}`, csPath], {
-        windowsHide: true,
-        timeout: 15_000,
-      })
+      rmSync(tmpCs, { force: true })
     } catch {
-      return null
+      /* ignore */
+    }
+    try {
+      rmSync(tmpExe, { force: true })
+    } catch {
+      /* ignore */
     }
   }
-  cachedConPtyExe = existsSync(exePath) ? exePath : null
-  return cachedConPtyExe
 }
 
 function hasPython3(): boolean {
@@ -580,6 +644,43 @@ function defaultPosixShell(): string {
   return process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash'
 }
 
+function spawnWinConPtyWithExe(exePath: string, cwd: string, cols: number, rows: number): PtySpawnResult {
+  const sysRoot = process.env.SystemRoot || 'C:\\Windows'
+  const psExe = join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const exeQuoted = `"${existsSync(psExe) ? psExe : 'powershell.exe'}"`
+  const utf8Init = '[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=[System.Text.UTF8Encoding]::new($false)'
+  const cmdLine = `${exeQuoted} -NoLogo -NoExit -Command "${utf8Init}"`
+  const proc = spawn(exePath, [], {
+    cwd,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      TERM: 'xterm-256color',
+      ATRIUM_PTY_CMD_B64: Buffer.from(cmdLine, 'utf8').toString('base64'),
+      ATRIUM_PTY_CWD: cwd,
+      ATRIUM_PTY_COLS: String(cols),
+      ATRIUM_PTY_ROWS: String(rows),
+    },
+  })
+  return { proc, shellLabel: 'powershell', ptyFramed: true, cols, rows }
+}
+
+/** Async PTY launcher that awaits `prewarmPtyHelper()` without blocking the event loop on C# compilation. */
+export async function spawnInteractivePtyAsync(opts: {
+  cwd: string
+  cols?: number
+  rows?: number
+  dataDir?: string
+}): Promise<PtySpawnResult | null> {
+  const { cols, rows } = clampPtySize(opts.cols, opts.rows)
+  if (process.platform === 'win32') {
+    const exePath = await prewarmPtyHelper(opts.dataDir)
+    if (!exePath) return null
+    return spawnWinConPtyWithExe(exePath, opts.cwd, cols, rows)
+  }
+  return spawnInteractivePty(opts)
+}
+
 /** Spawns a real interactive PTY session (Windows ConPTY or Unix Python pty) if supported by the OS. */
 export function spawnInteractivePty(opts: {
   cwd: string
@@ -591,24 +692,7 @@ export function spawnInteractivePty(opts: {
   if (process.platform === 'win32') {
     const exePath = ensureWinConPtyExeSync(opts.dataDir)
     if (!exePath) return null
-    const sysRoot = process.env.SystemRoot || 'C:\\Windows'
-    const psExe = join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    const exeQuoted = `"${existsSync(psExe) ? psExe : 'powershell.exe'}"`
-    const utf8Init = '[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=[System.Text.UTF8Encoding]::new($false)'
-    const cmdLine = `${exeQuoted} -NoLogo -NoExit -Command "${utf8Init}"`
-    const proc = spawn(exePath, [], {
-      cwd: opts.cwd,
-      windowsHide: true,
-      env: {
-        ...process.env,
-        TERM: 'xterm-256color',
-        ATRIUM_PTY_CMD_B64: Buffer.from(cmdLine, 'utf8').toString('base64'),
-        ATRIUM_PTY_CWD: opts.cwd,
-        ATRIUM_PTY_COLS: String(cols),
-        ATRIUM_PTY_ROWS: String(rows),
-      },
-    })
-    return { proc, shellLabel: 'powershell', ptyFramed: true, cols, rows }
+    return spawnWinConPtyWithExe(exePath, opts.cwd, cols, rows)
   }
   if (!hasPython3()) return null
   const sh = defaultPosixShell()

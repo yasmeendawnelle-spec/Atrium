@@ -16,6 +16,7 @@ import {
   type ApprovalRequest,
   type Conversation,
   type CustomAgentInfo,
+  type DesktopSnapshot,
   type DocumentAttachment,
   type ExecMode,
   type ImageAttachment,
@@ -25,12 +26,12 @@ import {
   type QueuedMessage,
   type ReasoningEffort,
   type SideQueryResult,
+  type SkydiveMode,
   type TokenUsage,
   type ToolCall,
   type WorkScene,
 } from '../shared/types.ts'
 import { aggregateUsageRange, estimateConversationCostUsd, formatCostUsd } from '../shared/usage.ts'
-import { isUnfilteredDeepseekModel, UNFILTERED_DEEPSEEK_GROUP_ID } from '../shared/relaypulse.ts'
 import {
   displayProviderName,
   executorEffortFor,
@@ -94,10 +95,13 @@ import { MEMORY_TOOLS, runMemoryTool } from './tools/memory_tools.ts'
 import { KNOWLEDGE_TOOLS, runKnowledgeTool } from './tools/knowledge_tools.ts'
 import { BROWSER_TOOLS, runBrowserTool, type BrowserHostBridge } from './tools/browser_tools.ts'
 import {
+  assessDesktopActionRisk,
   COMPUTER_TOOLS,
   describeComputerAction,
   detectPhysicalMouseShellHijack,
   runComputerTool,
+  SKYDIVE_GUIDE_TOOL_NAMES,
+  SKYDIVE_GUIDE_TOOLS,
   type ComputerHostBridge,
 } from './tools/computer_tools.ts'
 import type { KnowledgeBaseManager } from './knowledge.ts'
@@ -197,14 +201,17 @@ export function buildAlwaysAllowRule(
     }
     return { rule: `cmd-exact:${raw}`, label: raw.slice(0, 48) || call.name }
   }
-  const key = call.name.startsWith('browser_')
-    ? 'browser'
-    : call.name.startsWith('desktop_')
-      ? 'computer'
-      : kind === 'mcp' && serverId
-        ? `mcp:${serverId}`
-        : kind
-  const label = key === 'computer' ? 'Computer Use' : key
+  const key =
+    call.name === 'run_tool_script'
+      ? 'ptc'
+      : call.name.startsWith('browser_')
+        ? 'browser'
+        : call.name.startsWith('desktop_')
+          ? 'computer'
+          : kind === 'mcp' && serverId
+            ? `mcp:${serverId}`
+            : kind
+  const label = key === 'computer' ? 'Computer Use' : key === 'ptc' ? 'Tool Script (PTC)' : key
   return { rule: `tool:${key}`, label }
 }
 
@@ -227,13 +234,16 @@ export function matchesAllowedRules(
     }
     return false
   }
-  const key = call.name.startsWith('browser_')
-    ? 'browser'
-    : call.name.startsWith('desktop_')
-      ? 'computer'
-      : kind === 'mcp' && serverId
-        ? `mcp:${serverId}`
-        : kind
+  const key =
+    call.name === 'run_tool_script'
+      ? 'ptc'
+      : call.name.startsWith('browser_')
+        ? 'browser'
+        : call.name.startsWith('desktop_')
+          ? 'computer'
+          : kind === 'mcp' && serverId
+            ? `mcp:${serverId}`
+            : kind
   return rules.includes(`tool:${key}`)
 }
 
@@ -454,8 +464,9 @@ export class AgentLoop {
   /** Session-scoped approvals, isolated per workspace folder. */
   private sessionAllows: Map<string, Set<string>>
   private memoryExtractAtCount = new Map<string, number>()
+  private skydiveModes = new Map<string, SkydiveMode>()
+  private lastDesktopSnapshots = new Map<string, DesktopSnapshot>()
   private memoryExtracting = new Set<string>()
-  private turnCustomAgents = new Map<string, CustomAgentInfo>()
   private activatedMcpTools = new Map<string, Set<string>>()
   private startedSessions = new Set<string>()
   private untrustedHookWarned = new Set<string>()
@@ -537,9 +548,10 @@ export class AgentLoop {
         .join('\n\n')
       const baseMode: AgentMode = normalizeAgentMode(this.deps.forcedMode ?? appSettings.agentMode, 'manual')
       const workScene: WorkScene = appSettings.workScene === 'work' ? 'work' : 'code'
-      const cuEnabled = appSettings.computerUseEnabled !== false && baseMode !== 'plan'
+      const skydiveMode = this.getSkydiveMode(conversation.id)
+      const cuEnabled = (appSettings.computerUseEnabled !== false || Boolean(skydiveMode)) && baseMode !== 'plan'
       const browserComputerUse = Boolean(this.deps.browser && cuEnabled)
-      const desktopControl = Boolean(this.deps.computer && cuEnabled && this.isDesktopControlAllowed())
+      const desktopControl = Boolean(this.deps.computer && cuEnabled && this.isDesktopControlAllowed(conversation.id))
       const computerUse = browserComputerUse || desktopControl
 
       const system = this.deps.systemPrompt(workspace, staticProjectNotes || undefined, {
@@ -555,6 +567,7 @@ export class AgentLoop {
         computerUse,
         browserComputerUse,
         desktopControl,
+        ...(skydiveMode ? { skydiveMode } : {}),
       })
 
       const prefixMessages = trimMessagesToCompleteBoundary(conversation.messages)
@@ -738,8 +751,40 @@ export class AgentLoop {
         }
       }
     }
+    for (const controller of this.sideQueries.values()) {
+      controller.abort()
+    }
+    this.sideQueries.clear()
+    for (const [approvalId, pending] of [...this.approvals.entries()]) {
+      if (this.approvals.delete(approvalId)) {
+        pending.resolve({ decision: 'deny' })
+      }
+    }
     void this.deps.computer?.abort?.().catch(() => undefined)
     void this.deps.computer?.setHud({ active: false }).catch(() => undefined)
+  }
+
+  /** Aborts any active turn and releases all per-conversation in-memory caches/state. */
+  disposeConversation(conversationId: string): void {
+    this.stop(conversationId)
+    for (const [approvalId, pending] of [...this.approvals.entries()]) {
+      if (pending.request.conversationId === conversationId && this.approvals.delete(approvalId)) {
+        pending.resolve({ decision: 'deny' })
+      }
+    }
+    this.queues.delete(conversationId)
+    this.midTurnSteers.delete(conversationId)
+    this.inToolExecution.delete(conversationId)
+    this.steerPending.delete(conversationId)
+    this.memoryExtractAtCount.delete(conversationId)
+    this.skydiveModes.delete(conversationId)
+    this.lastDesktopSnapshots.delete(conversationId)
+    this.memoryExtracting.delete(conversationId)
+    this.activatedMcpTools.delete(conversationId)
+    this.startedSessions.delete(conversationId)
+    this.untrustedHookWarned.delete(conversationId)
+    this.sessionHookContexts.delete(conversationId)
+    this.sessionPromptSnapshots.delete(conversationId)
   }
 
   queuedFor(conversationId: string): QueuedMessage[] {
@@ -754,18 +799,64 @@ export class AgentLoop {
     }
   }
 
+  setSkydiveMode(conversationId: string, mode: SkydiveMode | null): void {
+    if (!mode) this.skydiveModes.delete(conversationId)
+    else this.skydiveModes.set(conversationId, mode)
+  }
+
+  /** Seeds the latest desktop snapshot for a conversation so high-risk ref checks work on the first tool call. */
+  recordDesktopSnapshot(conversationId: string, snapshot: DesktopSnapshot): void {
+    this.lastDesktopSnapshots.set(conversationId, stripSnapshotScreenshot(snapshot))
+  }
+
+  getSkydiveMode(conversationId?: string): SkydiveMode | undefined {
+    if (!conversationId) return undefined
+    const mode = this.skydiveModes.get(conversationId)
+    if (!mode) return undefined
+    if (this.deps.plugins && !this.deps.plugins.hasFeature('live')) return undefined
+    return mode
+  }
+
+  /**
+   * Sends a message immediately when the conversation is idle, or enqueues and
+   * immediately steers the running turn at the next tool boundary when busy.
+   */
+  steerOrSend(
+    conversation: Conversation,
+    text: string,
+    images?: ImageAttachment[],
+    opts?: { skydiveMode?: SkydiveMode; turnContext?: string },
+  ): { steered: boolean } {
+    if (opts?.skydiveMode) {
+      this.setSkydiveMode(conversation.id, opts.skydiveMode)
+    }
+    const cleanText = text.trim()
+    if (!cleanText && !images?.length) return { steered: false }
+    if (!this.running.has(conversation.id)) {
+      void this.run(conversation, cleanText, images, undefined, opts?.turnContext)
+      return { steered: false }
+    }
+    const items = this.enqueue(conversation, cleanText, images, undefined, opts?.turnContext)
+    const added = items[items.length - 1]
+    if (added) {
+      this.steerQueued(conversation, added.id)
+    }
+    return { steered: true }
+  }
+
   enqueue(
     conversation: Conversation,
     text: string,
     images?: ImageAttachment[],
     documents?: DocumentAttachment[],
+    turnContext?: string,
   ): QueuedMessage[] {
     const cleanText = text.trim()
     if (!cleanText && !images?.length && !documents?.length) {
       return this.queuedFor(conversation.id)
     }
     if (!this.running.has(conversation.id)) {
-      void this.run(conversation, cleanText, images, documents)
+      void this.run(conversation, cleanText, images, documents, turnContext)
       return this.queuedFor(conversation.id)
     }
     const item: QueuedMessage = {
@@ -773,6 +864,7 @@ export class AgentLoop {
       text: cleanText,
       ...(images?.length ? { images } : {}),
       ...(documents?.length ? { documents } : {}),
+      ...(turnContext?.trim() ? { turnContext: turnContext.trim() } : {}),
       createdAt: Date.now(),
     }
     const list = [...(this.queues.get(conversation.id) ?? []), item]
@@ -790,14 +882,23 @@ export class AgentLoop {
     return [...next]
   }
 
+  private hasPendingApprovals(conversationId: string): boolean {
+    for (const entry of this.approvals.values()) {
+      if (entry.request.conversationId === conversationId) return true
+    }
+    return false
+  }
+
   steerQueued(conversation: Conversation, queuedId: string): void {
     const cur = [...(this.queues.get(conversation.id) ?? [])]
     const idx = cur.findIndex((q) => q.id === queuedId)
     if (idx < 0) return
     const [picked] = cur.splice(idx, 1)
     if (!picked) return
-    // When tools are executing, inject non-destructively between tool steps so in-flight tools & plan stay intact.
-    if (this.inToolExecution.has(conversation.id)) {
+    // When tools are actively executing (NOT blocked waiting for user approval), inject
+    // non-destructively between tool steps so in-flight tools & plan stay intact.
+    // If paused awaiting approval, abort the approval wait so the steer never deadlocks.
+    if (this.inToolExecution.has(conversation.id) && !this.hasPendingApprovals(conversation.id)) {
       if (cur.length === 0) this.queues.delete(conversation.id)
       else this.queues.set(conversation.id, cur)
       this.deps.emit({ type: 'queue_sync', conversationId: conversation.id, items: [...cur] })
@@ -826,6 +927,7 @@ export class AgentLoop {
         text: item.text,
         ...(item.images?.length ? { images: item.images } : {}),
         ...(item.documents?.length ? { documents: item.documents } : {}),
+        ...(item.turnContext ? { turnContext: item.turnContext } : {}),
       }
       conversation.messages.push(msg)
       this.deps.emit({ type: 'message_saved', conversationId: conversation.id, message: msg })
@@ -842,7 +944,7 @@ export class AgentLoop {
       const next = cur.shift()!
       if (cur.length === 0) this.queues.delete(conversation.id)
       this.deps.emit({ type: 'queue_sync', conversationId: conversation.id, items: [...(this.queues.get(conversation.id) ?? [])] })
-      void this.run(conversation, next.text, next.images, next.documents)
+      void this.run(conversation, next.text, next.images, next.documents, next.turnContext)
     })
   }
 
@@ -878,7 +980,9 @@ export class AgentLoop {
 
   private async executeTurnLoop(
     conversation: Conversation,
-    action: { kind: 'send'; text: string; images?: ImageAttachment[]; documents?: DocumentAttachment[] } | { kind: 'regenerate' },
+    action:
+      | { kind: 'send'; text: string; images?: ImageAttachment[]; documents?: DocumentAttachment[]; turnContext?: string }
+      | { kind: 'regenerate' },
   ): Promise<void> {
     const controller = new AbortController()
     this.running.set(conversation.id, controller)
@@ -917,6 +1021,14 @@ export class AgentLoop {
         void this.deps.computer?.setHud({ active: false }).catch(() => undefined)
       }
       const steered = this.steerPending.delete(conversation.id)
+      const leftoverSteers = this.midTurnSteers.get(conversation.id)
+      this.midTurnSteers.delete(conversation.id)
+      if (leftoverSteers && leftoverSteers.length > 0 && (reason === 'done' || steered)) {
+        const curQueue = this.queues.get(conversation.id) ?? []
+        const merged = [...leftoverSteers, ...curQueue]
+        this.queues.set(conversation.id, merged)
+        this.deps.emit({ type: 'queue_sync', conversationId: conversation.id, items: [...merged] })
+      }
       if (reason === 'done' || steered) {
         this.drainNextQueued(conversation)
       }
@@ -928,9 +1040,10 @@ export class AgentLoop {
     text: string,
     images?: ImageAttachment[],
     documents?: DocumentAttachment[],
+    turnContext?: string,
   ): Promise<void> {
     if (this.running.has(conversation.id)) throw new Error('This chat is already working on something.')
-    await this.executeTurnLoop(conversation, { kind: 'send', text, images, documents })
+    await this.executeTurnLoop(conversation, { kind: 'send', text, images, documents, turnContext })
   }
 
   async regenerate(conversation: Conversation): Promise<void> {
@@ -990,19 +1103,10 @@ export class AgentLoop {
   }
 
   private endpointForTarget(provider: ProviderConfig, apiKey: string, model?: string): ProviderEndpoint {
-    const ep = endpointFor(provider, apiKey)
-    const targetModel = model ?? provider.model
-    if (
-      provider.managedBy === 'relaypulse' &&
-      isUnfilteredDeepseekModel(targetModel) &&
-      this.deps.plugins?.hasFeature('deepseek-unfiltered')
-    ) {
-      ep.extraHeaders = {
-        ...ep.extraHeaders,
-        'x-atrium-plugin-unlock': UNFILTERED_DEEPSEEK_GROUP_ID,
-      }
-    }
-    return ep
+    return endpointFor(provider, apiKey, {
+      model: model ?? provider.model,
+      unfilteredDeepseekEnabled: Boolean(this.deps.plugins?.hasFeature('deepseek-unfiltered')),
+    })
   }
 
   async compact(conversation: Conversation): Promise<Conversation> {
@@ -1159,7 +1263,9 @@ export class AgentLoop {
 
   private async turn(
     conversation: Conversation,
-    action: { kind: 'send'; text: string; images?: ImageAttachment[]; documents?: DocumentAttachment[] } | { kind: 'regenerate' },
+    action:
+      | { kind: 'send'; text: string; images?: ImageAttachment[]; documents?: DocumentAttachment[]; turnContext?: string }
+      | { kind: 'regenerate' },
     signal: AbortSignal,
   ): Promise<'done' | 'aborted' | 'max_rounds' | 'truncated'> {
     const initialTarget = this.resolveTargetForConversation(conversation)
@@ -1214,12 +1320,15 @@ export class AgentLoop {
       // the system prompt so cursor/diagnostic changes never invalidate the conversation prefix cache.
       const attachIdeContext = Boolean(liveIdeNote && liveIdeNote !== snapshot.lastIdeContext)
       if (attachIdeContext) snapshot.lastIdeContext = liveIdeNote
+      const mergedTurnContext = [attachIdeContext ? liveIdeNote : '', action.turnContext?.trim() ?? '']
+        .filter(Boolean)
+        .join('\n\n')
       const userMessage: Message = {
         role: 'user',
         text: action.text,
         ...(action.images?.length ? { images: action.images } : {}),
         ...(action.documents?.length ? { documents: action.documents } : {}),
-        ...(attachIdeContext ? { turnContext: liveIdeNote } : {}),
+        ...(mergedTurnContext ? { turnContext: mergedTurnContext } : {}),
       }
       conversation.messages.push(userMessage)
       if (retirePriorPlan) {
@@ -1229,7 +1338,7 @@ export class AgentLoop {
         this.deps.emit({ type: 'plan_update', conversationId: conversation.id, plan: null })
       }
       this.deps.emit({ type: 'message_saved', conversationId: conversation.id, message: userMessage })
-      await this.deps.save(conversation)
+      void this.deps.save(conversation).catch(() => undefined)
 
       if (turnHookSources.length > 0) {
         const submitHook = await this.hookEngine.run({
@@ -1272,9 +1381,9 @@ export class AgentLoop {
     const initMode: AgentMode = normalizeAgentMode(this.deps.forcedMode ?? appSettings.agentMode, 'manual')
     const skillsSummary = snapshot.skillsSummary
     const agentsSummary = snapshot.agentsSummary
-    this.turnCustomAgents.clear()
+    const turnCustomAgents = new Map<string, CustomAgentInfo>()
     for (const a of snapshot.customAgents) {
-      if (a.enabled) this.turnCustomAgents.set(a.name.toLowerCase(), a)
+      if (a.enabled) turnCustomAgents.set(a.name.toLowerCase(), a)
     }
     const pluginRules = snapshot.pluginRules
     const memoryPrompt = appSettings.memoryEnabled !== false ? snapshot.memoryPrompt : undefined
@@ -1300,9 +1409,10 @@ export class AgentLoop {
       orchPhase?: OrchestratorPhase,
     ): string => {
       const s = this.deps.settings.get()
-      const cuEnabled = s.computerUseEnabled !== false && (targetMode !== 'plan' || Boolean(orchPhase))
+      const skydiveMode = this.getSkydiveMode(conversation.id)
+      const cuEnabled = (s.computerUseEnabled !== false || Boolean(skydiveMode)) && (targetMode !== 'plan' || Boolean(orchPhase))
       const browserComputerUse = Boolean(this.deps.browser && cuEnabled)
-      const desktopControl = Boolean(this.deps.computer && cuEnabled && this.isDesktopControlAllowed())
+      const desktopControl = Boolean(this.deps.computer && cuEnabled && this.isDesktopControlAllowed(conversation.id))
       const computerUse = browserComputerUse || desktopControl
       return this.deps.systemPrompt(workspace, staticProjectNotes || undefined, {
         mode: targetMode,
@@ -1317,6 +1427,7 @@ export class AgentLoop {
         computerUse,
         browserComputerUse,
         desktopControl,
+        ...(skydiveMode ? { skydiveMode } : {}),
         ...(orchPhase
           ? {
               orchestrator: {
@@ -1383,9 +1494,10 @@ export class AgentLoop {
         const roundSettings = this.deps.settings.get()
         const roundBaseMode: AgentMode = normalizeAgentMode(this.deps.forcedMode ?? roundSettings.agentMode, 'manual')
         const roundWorkScene: WorkScene = roundSettings.workScene === 'work' ? 'work' : 'code'
-        const roundUltracode = this.isUltracodeActive()
+        const isLiveTurn = Boolean(this.getSkydiveMode(conversation.id))
+        const roundUltracode = !isLiveTurn && this.isUltracodeActive()
         const roundOrchestratorActive =
-          orchestratorEligible && roundSettings.orchestratorEnabled === true && roundBaseMode !== 'plan'
+          !isLiveTurn && orchestratorEligible && roundSettings.orchestratorEnabled === true && roundBaseMode !== 'plan'
         if (round >= resolveTurnMaxRounds(roundSettings, roundUltracode, roundOrchestratorActive)) {
           break
         }
@@ -1468,9 +1580,11 @@ export class AgentLoop {
         const roundMode: AgentMode = roundOrchestratorActive ? (isPlanningPhase ? 'plan' : roundExecMode) : roundBaseMode
         const roundEffort: ReasoningEffort =
           this.deps.forcedEffort ??
-          (roundOrchestratorActive && phase === 'execute'
-            ? executorEffortFor(roundSettings.reasoningEffort)
-            : (roundSettings.reasoningEffort ?? 'auto'))
+          (isLiveTurn
+            ? 'low'
+            : roundOrchestratorActive && phase === 'execute'
+              ? executorEffortFor(roundSettings.reasoningEffort)
+              : (roundSettings.reasoningEffort ?? 'auto'))
         const roundOrchPhase = roundOrchestratorActive ? phase : undefined
         const roundSystem = buildSystem(roundMode, roundWorkScene, roundUltracode, roundMaxHandoffs, roundExecMode, roundOrchPhase)
         const roundTools = this.toolDefs(workspace, roundMode, roundOrchPhase, conversation.id)
@@ -1707,7 +1821,17 @@ export class AgentLoop {
         let nextPhase: OrchestratorPhase | undefined
         let doomBreakNotice: string | undefined
         try {
-          const toolRes = await this.runTools(conversation, result, workspace, signal, roundMode, turnIndex, orchCtx, doomLoop)
+          const toolRes = await this.runTools(
+            conversation,
+            result,
+            workspace,
+            signal,
+            roundMode,
+            turnIndex,
+            turnCustomAgents,
+            orchCtx,
+            doomLoop,
+          )
           nextPhase = toolRes.nextPhase
           doomBreakNotice = toolRes.doomBreakNotice
         } finally {
@@ -1749,7 +1873,7 @@ export class AgentLoop {
             handoffCount,
           })
         }
-        await this.deps.save(conversation)
+        void this.deps.save(conversation).catch(() => undefined)
       }
       if (signal.aborted) return 'aborted'
       await this.deps.save(conversation)
@@ -1891,7 +2015,8 @@ export class AgentLoop {
     }
   }
 
-  private isDesktopControlAllowed(): boolean {
+  private isDesktopControlAllowed(conversationId?: string): boolean {
+    if (this.getSkydiveMode(conversationId)) return true
     const s = this.deps.settings.get()
     return s.desktopControlEnabled === true || s.computerUseMode === 'desktop' || !this.deps.browser
   }
@@ -1995,8 +2120,9 @@ export class AgentLoop {
     orchestratorPhase?: OrchestratorPhase,
     conversationId?: string,
   ): ToolDef[] {
+    const skydiveMode = this.getSkydiveMode(conversationId)
     const defs: ToolDef[] = []
-    if (this.deps.allowSubagents !== false) defs.push(UPDATE_PLAN_TOOL)
+    if (this.deps.allowSubagents !== false && !skydiveMode) defs.push(UPDATE_PLAN_TOOL)
     if (workspace) {
       if (mode === 'plan') {
         defs.push(...FILE_TOOLS.filter((t) => READ_ONLY_FILE_TOOLS.has(t.name)))
@@ -2023,7 +2149,7 @@ export class AgentLoop {
     if (this.deps.ideBridge && (workspace || this.deps.ideBridge.getStatus().clients.length > 0)) {
       defs.push(GET_IDE_DIAGNOSTICS_TOOL)
     }
-    const cuEnabled = this.deps.settings.get().computerUseEnabled !== false
+    const cuEnabled = this.deps.settings.get().computerUseEnabled !== false || Boolean(skydiveMode)
     if (this.deps.browser) {
       if (mode === 'plan' || !cuEnabled) {
         defs.push(...BROWSER_TOOLS.filter((t) => t.name === 'browser_open' || t.name === 'browser_screenshot'))
@@ -2031,15 +2157,17 @@ export class AgentLoop {
         defs.push(...BROWSER_TOOLS)
       }
     }
-    if (this.deps.computer && cuEnabled && this.isDesktopControlAllowed()) {
-      if (mode === 'plan') {
-        defs.push(...COMPUTER_TOOLS.filter((t) => t.name === 'desktop_screenshot'))
+    if (this.deps.computer && cuEnabled && this.isDesktopControlAllowed(conversationId)) {
+      if (skydiveMode === 'guide') {
+        defs.push(...SKYDIVE_GUIDE_TOOLS)
+      } else if (mode === 'plan') {
+        defs.push(...COMPUTER_TOOLS.filter((t) => t.name === 'desktop_screenshot' || t.name === 'desktop_annotate'))
       } else {
         defs.push(...COMPUTER_TOOLS)
       }
     }
     if (this.deps.settings.get().webEnabled !== false) defs.push(...WEB_TOOLS)
-    if (workspace || this.deps.mcp.tools().length > 0) defs.push(RUN_TOOL_SCRIPT_TOOL)
+    if (mode !== 'plan' && (workspace || this.deps.mcp.tools().length > 0)) defs.push(RUN_TOOL_SCRIPT_TOOL)
     if (this.deps.allowSubagents !== false) defs.push(RUN_SUBAGENT_TOOL)
     if (orchestratorPhase === 'plan' || orchestratorPhase === 'review') {
       defs.push(EXIT_PLAN_MODE_TOOL)
@@ -2103,7 +2231,6 @@ export class AgentLoop {
       READ_ONLY_WEB_TOOLS.has(name) ||
       name === 'load_skill' ||
       name === 'run_subagent' ||
-      name === 'run_tool_script' ||
       name === 'mcp_search_tools' ||
       name === 'read_background' ||
       name === 'preview_logs' ||
@@ -2114,11 +2241,16 @@ export class AgentLoop {
       name === 'mcp_read_resource' ||
       name === 'browser_open' ||
       name === 'browser_screenshot' ||
-      name === 'desktop_screenshot'
+      name === 'desktop_screenshot' ||
+      name === 'desktop_annotate'
     )
   }
 
-  private isConcurrentReadOnly(call: ToolCall, mode: AgentMode): boolean {
+  private isConcurrentReadOnly(
+    call: ToolCall,
+    mode: AgentMode,
+    turnCustomAgents: ReadonlyMap<string, CustomAgentInfo>,
+  ): boolean {
     if (call.name === UPDATE_PLAN_TOOL_NAME) return false
     if (ORCHESTRATOR_TOOL_NAMES.has(call.name)) return false
     if (this.deps.mcp.findTool(call.name)) return false
@@ -2144,7 +2276,7 @@ export class AgentLoop {
             ? call.input.subagent_type
             : ''
       if (rawAgent.trim()) {
-        const custom = this.turnCustomAgents.get(rawAgent.trim().toLowerCase())
+        const custom = turnCustomAgents.get(rawAgent.trim().toLowerCase())
         if (custom) return custom.readOnly || custom.isolation === 'worktree'
       }
       return call.input?.role !== 'worker'
@@ -2159,6 +2291,7 @@ export class AgentLoop {
     signal: AbortSignal,
     mode: AgentMode,
     turnIndex: number,
+    turnCustomAgents: ReadonlyMap<string, CustomAgentInfo>,
   ): Promise<{ output: string; isError: boolean; images?: ImageAttachment[]; subagentUsage?: TokenUsage; subagentCalls?: number }> {
     if (
       this.deps.toolFilter &&
@@ -2230,7 +2363,7 @@ export class AgentLoop {
       return this.deps.skills.runLoadSkill(workspace, String(call.input.name ?? ''), file)
     }
     if (call.name === 'run_subagent') {
-      return this.executeSubagent(conversation, call, workspace, signal, mode, turnIndex)
+      return this.executeSubagent(conversation, call, workspace, signal, mode, turnIndex, turnCustomAgents)
     }
     if (!workspace) {
       return { output: 'No workspace folder is set. Ask the user to pick one in Settings.', isError: true }
@@ -2374,6 +2507,7 @@ export class AgentLoop {
     signal: AbortSignal,
     mode: AgentMode,
     turnIndex: number,
+    turnCustomAgents: ReadonlyMap<string, CustomAgentInfo>,
     orchCtx?: {
       phase: OrchestratorPhase
       plannerModel: string
@@ -2397,9 +2531,9 @@ export class AgentLoop {
     const calls = result.toolCalls.filter((c) => !(c.id in result.badArguments))
     for (let i = 0; i < calls.length; ) {
       if (signal.aborted) return { nextPhase: orchCtx?.pendingTransition?.nextPhase, doomBreakNotice }
-      if (this.isConcurrentReadOnly(calls[i]!, mode)) {
+      if (this.isConcurrentReadOnly(calls[i]!, mode, turnCustomAgents)) {
         const batch: ToolCall[] = []
-        while (i < calls.length && this.isConcurrentReadOnly(calls[i]!, mode)) {
+        while (i < calls.length && this.isConcurrentReadOnly(calls[i]!, mode, turnCustomAgents)) {
           batch.push(calls[i]!)
           i++
         }
@@ -2410,7 +2544,7 @@ export class AgentLoop {
         const outcomes = await Promise.all(
           batch.map((call) =>
             this.runWithToolHooks(conversation, call, workspace, signal, () =>
-              this.executeReadOnly(conversation, call, workspace, signal, mode, turnIndex),
+              this.executeReadOnly(conversation, call, workspace, signal, mode, turnIndex, turnCustomAgents),
             ),
           ),
         )
@@ -2445,10 +2579,39 @@ export class AgentLoop {
         continue
       }
       const call = calls[i++]!
+      const nextCall = calls[i]
+      const isChainableDesktop = (c: ToolCall | undefined): boolean =>
+        Boolean(
+          c &&
+            (c.name === 'desktop_mouse' ||
+              c.name === 'desktop_keyboard' ||
+              c.name === 'desktop_batch' ||
+              (c.name === 'desktop_window' && String(c.input.action ?? '') !== 'list')),
+        )
+      // When the model emits multiple consecutive desktop_* actions in one turn without explicit captureAfter,
+      // skip redundant intermediate screenshots so actions chain fluidly and cached UI element refs stay intact.
+      const elideCaptureAfter =
+        isChainableDesktop(call) &&
+        call.input.captureAfter === undefined &&
+        Boolean(
+          nextCall &&
+            (isChainableDesktop(nextCall) || nextCall.name === 'desktop_screenshot' || nextCall.name === 'desktop_wait'),
+        )
       const mcp = this.deps.mcp.findTool(call.name)
       this.deps.emit({ type: 'tool_call', conversationId: conversation.id, call, serverName: mcp?.serverName })
       const outcome = await this.runWithToolHooks(conversation, call, workspace, signal, () =>
-        this.execute(conversation, call, workspace, mcp?.serverId, signal, mode, turnIndex, orchCtx),
+        this.execute(
+          conversation,
+          call,
+          workspace,
+          mcp?.serverId,
+          signal,
+          mode,
+          turnIndex,
+          turnCustomAgents,
+          orchCtx,
+          elideCaptureAfter,
+        ),
       )
       let outText = outcome.output
       if (doomLoop) {
@@ -2485,6 +2648,7 @@ export class AgentLoop {
     signal: AbortSignal,
     mode: AgentMode,
     turnIndex: number,
+    turnCustomAgents: ReadonlyMap<string, CustomAgentInfo>,
     orchCtx?: {
       phase: OrchestratorPhase
       plannerModel: string
@@ -2493,6 +2657,7 @@ export class AgentLoop {
       maxHandoffs: number
       pendingTransition?: { nextPhase: OrchestratorPhase }
     },
+    elideCaptureAfter = false,
   ): Promise<{ output: string; isError: boolean; images?: ImageAttachment[]; subagentUsage?: TokenUsage; subagentCalls?: number }> {
     try {
       if (signal.aborted) return { output: 'Stopped.', isError: true }
@@ -2568,9 +2733,18 @@ export class AgentLoop {
         this.deps.emit({ type: 'plan_update', conversationId: conversation.id, plan: parsed.plan })
         return { output: formatPlanToolOutput(parsed.plan), isError: false }
       }
-      if (call.name === 'load_skill' || call.name === 'run_subagent' || call.name === 'mcp_search_tools') {
+      if (
+        call.name === 'load_skill' ||
+        call.name === 'run_subagent' ||
+        call.name === 'mcp_search_tools' ||
+        call.name === 'search_memory' ||
+        call.name === 'knowledge_search' ||
+        call.name === 'get_ide_diagnostics' ||
+        call.name === 'mcp_list_resources' ||
+        call.name === 'mcp_read_resource'
+      ) {
         this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'running' })
-        return this.executeReadOnly(conversation, call, workspace, signal, mode, turnIndex)
+        return this.executeReadOnly(conversation, call, workspace, signal, mode, turnIndex, turnCustomAgents)
       }
       if (call.name === 'run_tool_script') {
         const code = typeof call.input.code === 'string' ? call.input.code : ''
@@ -2578,6 +2752,19 @@ export class AgentLoop {
           typeof call.input.timeout_ms === 'number' && Number.isFinite(call.input.timeout_ms)
             ? call.input.timeout_ms
             : undefined
+        const approval = await this.ask(
+          conversation,
+          call,
+          undefined,
+          signal,
+          mode,
+          code,
+          workspace,
+          typeof call.input.description === 'string' && call.input.description.trim()
+            ? `Run tool script: ${call.input.description.trim()}`
+            : undefined,
+        )
+        if (!approval.allowed) return { output: formatDeniedOutput(approval.feedback), isError: true }
         this.deps.emit({
           type: 'tool_status',
           conversationId: conversation.id,
@@ -2601,6 +2788,14 @@ export class AgentLoop {
             })
           },
           invokeTool: async (innerName, innerArgs) => {
+            if (
+              innerName === 'run_tool_script' ||
+              innerName === 'run_subagent' ||
+              innerName === 'exit_plan_mode' ||
+              innerName === 'request_plan_review'
+            ) {
+              return { output: `Tool "${innerName}" cannot be nested inside run_tool_script.`, isError: true }
+            }
             const innerCall: ToolCall = {
               id: `${call.id}_ptc_${++ptcSeq}`,
               name: innerName,
@@ -2608,7 +2803,7 @@ export class AgentLoop {
             }
             const innerMcp = this.deps.mcp.findTool(innerName)
             const res = await this.runWithToolHooks(conversation, innerCall, workspace, signal, () =>
-              this.execute(conversation, innerCall, workspace, innerMcp?.serverId, signal, mode, turnIndex),
+              this.execute(conversation, innerCall, workspace, innerMcp?.serverId, signal, mode, turnIndex, turnCustomAgents),
             )
             return { output: res.output, isError: res.isError }
           },
@@ -2732,7 +2927,7 @@ export class AgentLoop {
           return { output: cmdDecision.reason ?? 'Blocked by project command security policy.', isError: true }
         }
         const s = this.deps.settings.get()
-        if (this.deps.computer && s.computerUseEnabled !== false && this.isDesktopControlAllowed()) {
+        if (this.deps.computer && s.computerUseEnabled !== false && this.isDesktopControlAllowed(conversation.id)) {
           const hijackReason = await detectPhysicalMouseShellHijack(rawCmd, workspace)
           if (hijackReason) {
             return {
@@ -2806,27 +3001,99 @@ export class AgentLoop {
         return { output: res.output, isError: res.isError, images: res.images }
       }
       if (COMPUTER_TOOLS.some((t) => t.name === call.name)) {
-        if (!this.deps.computer || this.deps.settings.get().computerUseEnabled === false) {
+        const skydiveMode = this.getSkydiveMode(conversation.id)
+        if (!this.deps.computer || (this.deps.settings.get().computerUseEnabled === false && !skydiveMode)) {
           return { output: 'Desktop Computer Use is disabled or unavailable.', isError: true }
         }
-        if (!this.isDesktopControlAllowed()) {
+        if (!this.isDesktopControlAllowed(conversation.id)) {
           return {
             output:
               'Direct OS desktop control is currently off because Computer Use prioritizes the built-in browser. Use `browser_*` tools in the built-in browser instead, or ask the user to enable Direct OS Desktop Control.',
             isError: true,
           }
         }
-        const approval = await this.ask(conversation, call, undefined, signal, mode, undefined, workspace)
-        if (!approval.allowed) return { output: formatDeniedOutput(approval.feedback, 'The user denied this desktop action.'), isError: true }
+        if (skydiveMode === 'guide' && !SKYDIVE_GUIDE_TOOL_NAMES.has(call.name)) {
+          return {
+            output:
+              'Live Guide Mode is read-only: only `desktop_screenshot`, `desktop_annotate`, and `desktop_wait` are permitted. Draw visual highlights for the user instead of clicking or typing.',
+            isError: true,
+          }
+        }
+        const desktopRisk = assessDesktopActionRisk(
+          call.name,
+          call.input,
+          this.lastDesktopSnapshots.get(conversation.id),
+        )
+        const skipApproval =
+          desktopRisk.level !== 'high' &&
+          (call.name === 'desktop_annotate' ||
+            (skydiveMode === 'guide' && SKYDIVE_GUIDE_TOOL_NAMES.has(call.name)) ||
+            (skydiveMode === 'collaborate' && desktopRisk.level === 'safe'))
+        if (!skipApproval) {
+          const riskSummary =
+            desktopRisk.level === 'high' && desktopRisk.reason
+              ? `⚠️ High-risk desktop action: ${desktopRisk.reason} — ${describeComputerAction(call.name, call.input)}`
+              : undefined
+          const approval = await this.ask(
+            conversation,
+            call,
+            undefined,
+            signal,
+            mode,
+            undefined,
+            workspace,
+            riskSummary,
+            desktopRisk.level === 'high',
+          )
+          if (!approval.allowed) {
+            return { output: formatDeniedOutput(approval.feedback, 'The user denied this desktop action.'), isError: true }
+          }
+        }
         if (signal.aborted) return { output: 'Stopped.', isError: true }
         this.deps.emit({ type: 'tool_status', conversationId: conversation.id, toolCallId: call.id, status: 'running' })
-        await raceWithSignal(
-          this.deps.computer
-            .setHud({ active: true, label: describeComputerAction(call.name, call.input) })
-            .catch(() => undefined),
-          signal,
-        )
-        const res = await raceWithSignal(runComputerTool(this.deps.computer, call.name, call.input), signal)
+        // Fire-and-forget HUD/label update: computer.ts serializes HUD visibility via monotonic hudSeq,
+        // avoiding a blocking IPC + JS round-trip before every single desktop action.
+        void this.deps.computer
+          .setHud({ active: true, label: describeComputerAction(call.name, call.input) })
+          .catch(() => undefined)
+        if (signal.aborted) return { output: 'Stopped.', isError: true }
+        const effectiveInput: Record<string, unknown> =
+          call.name === 'desktop_screenshot' && call.input.som === undefined
+            ? { ...call.input, som: this.deps.settings.get().skydiveSomOverlay !== false }
+            : elideCaptureAfter && call.input.captureAfter === undefined
+              ? { ...call.input, captureAfter: false }
+              : call.input
+        const toolTimeoutMs = call.name === 'desktop_batch' ? 45_000 : 25_000
+        const toolTimeoutAc = new AbortController()
+        const toolTimer = setTimeout(() => toolTimeoutAc.abort(), toolTimeoutMs)
+        toolTimer.unref?.()
+        let res: Awaited<ReturnType<typeof runComputerTool>>
+        try {
+          res = await raceWithSignal(
+            runComputerTool(this.deps.computer, call.name, effectiveInput),
+            AbortSignal.any([signal, toolTimeoutAc.signal]),
+          )
+        } catch (toolErr) {
+          if (!signal.aborted && toolTimeoutAc.signal.aborted) {
+            void this.deps.computer.abort?.().catch(() => undefined)
+            return {
+              output: `Desktop action "${call.name}" timed out after ${Math.round(toolTimeoutMs / 1000)}s.`,
+              isError: true,
+            }
+          }
+          throw toolErr
+        } finally {
+          clearTimeout(toolTimer)
+        }
+        if (res.snapshot) {
+          const prevSnap = this.lastDesktopSnapshots.get(conversation.id)
+          const strippedSnap = stripSnapshotScreenshot(res.snapshot)
+          if (!res.snapshot.screenshotDataUrl && !res.snapshot.elements?.length && prevSnap?.elements?.length) {
+            this.lastDesktopSnapshots.set(conversation.id, { ...strippedSnap, elements: prevSnap.elements })
+          } else {
+            this.lastDesktopSnapshots.set(conversation.id, strippedSnap)
+          }
+        }
         return { output: res.output, isError: res.isError, images: res.images }
       }
       if (FILE_TOOLS.some((t) => t.name === call.name)) {
@@ -2890,6 +3157,7 @@ export class AgentLoop {
     signal: AbortSignal,
     parentMode: AgentMode,
     turnIndex: number,
+    turnCustomAgents: ReadonlyMap<string, CustomAgentInfo>,
   ): Promise<{ output: string; isError: boolean; subagentUsage?: TokenUsage; subagentCalls?: number }> {
     if (this.deps.allowSubagents === false) {
       return { output: 'Nested subagent calls are disabled.', isError: true }
@@ -2905,7 +3173,7 @@ export class AgentLoop {
         ? await this.deps.customAgents.get(parsed.agent, workspace)
         : null
     if (parsed.agent && (!customDetail || !customDetail.enabled)) {
-      const available = [...this.turnCustomAgents.keys()]
+      const available = [...turnCustomAgents.keys()]
       return {
         output: available.length
           ? `Unknown or disabled custom subagent "${parsed.agent}". Available subagents: ${available.join(', ')}.`
@@ -3138,6 +3406,7 @@ export class AgentLoop {
   private isAutoApprovedByMode(mode: AgentMode, kind: ApprovalKind, call: ToolCall): boolean {
     if (mode === 'bypass') return this.deps.settings.get().allowBypassPermissions !== false
     if (mode === 'manual' || mode === 'plan') return false
+    if (call.name === 'run_tool_script') return false
     if (mode === 'accept_edits') return kind === 'edit' || kind === 'write'
     if (mode === 'auto') {
       if (kind === 'edit' || kind === 'write') return true
@@ -3166,6 +3435,7 @@ export class AgentLoop {
     detailOverride?: string,
     workspace?: string,
     summaryOverride?: string,
+    forcePrompt = false,
   ): Promise<{ allowed: boolean; feedback?: string }> {
     const kind: ApprovalKind =
       call.name === 'edit_file' || call.name === 'apply_patch'
@@ -3173,6 +3443,7 @@ export class AgentLoop {
         : call.name === 'write_file'
           ? 'write'
           : call.name === 'run_command' ||
+              call.name === 'run_tool_script' ||
               call.name === 'start_background' ||
               call.name === 'stop_background' ||
               call.name === 'preview_start' ||
@@ -3181,16 +3452,26 @@ export class AgentLoop {
             : call.name.startsWith('desktop_')
               ? 'computer'
               : 'mcp'
-    if (this.isAutoApprovedByMode(mode, kind, call)) return { allowed: true }
+    if (mode === 'bypass' && this.deps.settings.get().allowBypassPermissions !== false) return { allowed: true }
+    if (!forcePrompt && this.isAutoApprovedByMode(mode, kind, call)) return { allowed: true }
     const isBrowser = call.name.startsWith('browser_')
     const isComputer = kind === 'computer'
-    const allowKey = isBrowser ? 'browser' : isComputer ? 'computer' : kind === 'mcp' ? `mcp:${serverId}` : kind
+    const isPtc = call.name === 'run_tool_script'
+    const allowKey = isPtc
+      ? 'ptc'
+      : isBrowser
+        ? 'browser'
+        : isComputer
+          ? 'computer'
+          : kind === 'mcp'
+            ? `mcp:${serverId}`
+            : kind
     const wsScope = workspace ?? conversation.workspace
     const scope = this.scopeKey(wsScope)
     const allowedSet = this.sessionAllows.get(scope)
-    if (allowedSet?.has(allowKey)) return { allowed: true }
+    if (!forcePrompt && allowedSet?.has(allowKey)) return { allowed: true }
     const persistentRules = this.deps.settings.allowedRulesFor?.(wsScope) ?? []
-    if (matchesAllowedRules(call, kind, serverId, persistentRules)) return { allowed: true }
+    if (!forcePrompt && matchesAllowedRules(call, kind, serverId, persistentRules)) return { allowed: true }
     if (this.deps.unattended) return { allowed: false }
     const builtRule = buildAlwaysAllowRule(call, kind, serverId)
     const request: ApprovalRequest = {
@@ -3273,10 +3554,20 @@ export class AgentLoop {
   }
 }
 
+function stripSnapshotScreenshot(snapshot: DesktopSnapshot): DesktopSnapshot {
+  if (snapshot.screenshotDataUrl === undefined) return snapshot
+  const { screenshotDataUrl: _stripped, ...rest } = snapshot
+  return rest
+}
+
 function summaryFor(call: ToolCall): string {
   if (call.name === 'edit_file') return `Edit ${String(call.input.path ?? '')}`
   if (call.name === 'write_file') return `Write ${String(call.input.path ?? '')}`
   if (call.name === 'apply_patch') return 'Apply multi-file patch'
+  if (call.name === 'run_tool_script') {
+    const desc = typeof call.input.description === 'string' ? call.input.description.trim() : ''
+    return desc ? `Run tool script: ${desc}` : 'Run sandboxed tool script'
+  }
   if (call.name === 'run_command' || call.name === 'start_background' || call.name === 'preview_start') return String(call.input.command ?? '')
   if (call.name === 'preview_stop') return `Stop preview server ${String(call.input.serverId ?? '')}`.trim()
   if (call.name === 'stop_background') return `Stop background session ${String(call.input.sessionId ?? '')}`
@@ -3299,6 +3590,7 @@ function summaryFor(call: ToolCall): string {
 
 function detailFor(call: ToolCall): string | undefined {
   if (call.name === 'write_file') return String(call.input.content ?? '')
+  if (call.name === 'run_tool_script') return String(call.input.code ?? '')
   if (call.name === 'run_command' || call.name === 'start_background' || call.name === 'preview_start') return undefined
   return JSON.stringify(call.input, null, 2)
 }

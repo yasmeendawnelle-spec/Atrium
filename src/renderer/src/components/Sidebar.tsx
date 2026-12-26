@@ -1,7 +1,7 @@
 import { useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import { AppWindow, Archive, ArchiveRestore, ArrowDown, ArrowDownAZ, ArrowUp, BrainCircuit, ChevronRight, ChevronsDownUp, ChevronsUpDown, Clock, Command, Copy, Download, FolderInput, FolderOpen, FolderPlus, GitBranch, GitFork, MessageSquare, MoreHorizontal, Network, PanelLeftClose, Pencil, Pin, PinOff, Plug, Plus, RotateCw, Search, Settings, ShieldCheck, Sparkles, Store, Trash2, UserCircle2, X } from 'lucide-react'
+import { AppWindow, Archive, ArchiveRestore, ArrowDown, ArrowDownAZ, ArrowUp, BrainCircuit, ChevronRight, ChevronsDownUp, ChevronsUpDown, Clock, Command, Copy, Download, FolderInput, FolderOpen, FolderPlus, GitBranch, GitFork, MessageSquare, MoreHorizontal, Network, PanelLeftClose, Pencil, Pin, PinOff, Plug, Plus, Radio, RotateCw, Search, Settings, ShieldCheck, Sparkles, Store, Trash2, UserCircle2, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { isEmptyChatStub, type ConversationMeta } from '@shared/types.ts'
+import { hasEnabledPluginFeature, isEmptyChatStub, type ConversationMeta } from '@shared/types.ts'
 import { deleteChat, forkChat, newChat, openChat, stopChat } from '../lib/chats.ts'
 import { installAppUpdate, liveFor, navigate, openAccountModal, openFleetModal, openPolicyModal, openSessionImportModal, openSettings, openUpdatePrompt, setState, toast, toggleSidebar, useStore, type View } from '../lib/store.ts'
 import { useFeatureText } from '../locales/features.ts'
@@ -128,6 +128,9 @@ export function Sidebar({
   const enabledAutos = useStore((s) => s.automations.filter((a) => a.enabled).length)
   const memoryAndKbCount = useStore((s) => s.memories.length + (s.knowledge?.sourceCount ?? 0))
   const pinnedAppsCount = useStore((s) => s.pinnedApps.length)
+  const plugins = useStore((s) => s.plugins)
+  const skydive = useStore((s) => s.skydive)
+  const skydiveEnabled = hasEnabledPluginFeature(plugins, 'live')
   const platformSessions = useStore((s) => s.platformSessions)
   const platformRunningCount = platformSessions.reduce((sum, x) => sum + (x.runningCount ?? 0), 0)
   const providers = useStore((s) => s.providers)
@@ -1080,6 +1083,20 @@ export function Sidebar({
               <span>{t('updates.availableShort', { version: update.version ?? '' })}</span>
             </button>
           )}
+        {skydiveEnabled && (
+          <button
+            type="button"
+            className={`side-item side-skydive-btn${skydive.open ? ' live' : ''}`}
+            onClick={() => void shell.skydiveToggle().catch((err) => toast(errorMessage(err), 'error'))}
+            title={ft('skydive.sidebarHint', {
+              shortcut: skydive.shortcut.replace('CommandOrControl', 'Ctrl'),
+            })}
+          >
+            <Radio size={16} strokeWidth={1.85} />
+            <span>{ft('skydive.sidebarBtn')}</span>
+            <span className={`side-skydive-dot${skydive.open ? ' active' : ''}`} />
+          </button>
+        )}
         <button
           type="button"
           className={`side-item rp-side-account${account.connected ? ' connected' : ''}`}

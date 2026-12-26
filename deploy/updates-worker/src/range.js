@@ -244,11 +244,19 @@ function baseHeadersFor(name, meta, source) {
   return headers
 }
 
+function resolveKvPlatform(channel, filename) {
+  if (channel === 'win' || channel === 'linux' || channel === 'mac') return channel
+  const lower = String(filename || '').toLowerCase()
+  if (lower.includes('linux') || lower.endsWith('.appimage') || lower.endsWith('.deb')) return 'linux'
+  if (lower.includes('mac') || lower.endsWith('.dmg') || lower.endsWith('.zip')) return 'mac'
+  return 'win'
+}
+
 /**
  * Create a ReadableStream yielding `[start..end]` (inclusive) from either an inline blob stream
  * or sequential fixed-size chunk streams.
  */
-export function createByteRangeStream(meta, filename, start, end, store) {
+export function createByteRangeStream(meta, filename, start, end, store, platform = 'win') {
   const chunkSize = meta.kind === 'chunked' ? meta.chunkSize : meta.size
   const firstChunk = Math.floor(start / chunkSize)
   const lastChunk = Math.floor(end / chunkSize)
@@ -267,7 +275,7 @@ export function createByteRangeStream(meta, filename, start, end, store) {
       reader = null
     }
     if (currentChunk > lastChunk) return false
-    const key = meta.kind === 'chunked' ? `chunk:win:${filename}:${currentChunk}` : `blob:win:${filename}`
+    const key = meta.kind === 'chunked' ? `chunk:${platform}:${filename}:${currentChunk}` : `blob:${platform}:${filename}`
     const stream = await store.getStream(key)
     if (!stream) {
       throw new Error(`Missing release object key: ${key}`)
@@ -339,7 +347,7 @@ export function createByteRangeStream(meta, filename, start, end, store) {
  * Stream RFC-compliant `multipart/byteranges` response body for multiple byte ranges,
  * reusing the most recently loaded chunk buffer so differential updates only fetch touched chunks once.
  */
-function createMultipartRangeResponse(meta, filename, ranges, store, headers) {
+function createMultipartRangeResponse(meta, filename, ranges, store, headers, platform = 'win') {
   const boundary = MULTIPART_BOUNDARY
   const partHeaders = ranges.map((r, idx) => {
     const prefix = idx === 0 ? `--${boundary}\r\n` : `\r\n--${boundary}\r\n`
@@ -366,7 +374,7 @@ function createMultipartRangeResponse(meta, filename, ranges, store, headers) {
 
   async function getChunkBytes(chunkIdx) {
     if (chunkIdx === cachedChunkIdx && cachedChunkBytes) return cachedChunkBytes
-    const key = meta.kind === 'chunked' ? `chunk:win:${filename}:${chunkIdx}` : `blob:win:${filename}`
+    const key = meta.kind === 'chunked' ? `chunk:${platform}:${filename}:${chunkIdx}` : `blob:${platform}:${filename}`
     const ab = await store.getArrayBuffer(key)
     if (!ab) throw new Error(`Missing release object key: ${key}`)
     cachedChunkIdx = chunkIdx
@@ -421,7 +429,7 @@ function createMultipartRangeResponse(meta, filename, ranges, store, headers) {
   return new Response(body, { status: 206, headers })
 }
 
-async function serveFromKv(request, method, filename, meta, store) {
+async function serveFromKv(request, method, filename, meta, store, platform = 'win') {
   const headers = baseHeadersFor(filename, meta, 'kv')
   if (method === 'HEAD') {
     headers.set('Content-Length', String(meta.size))
@@ -440,19 +448,19 @@ async function serveFromKv(request, method, filename, meta, store) {
     const len = end - start + 1
     headers.set('Content-Range', `bytes ${start}-${end}/${meta.size}`)
     headers.set('Content-Length', String(len))
-    const stream = createByteRangeStream(meta, filename, start, end, store)
+    const stream = createByteRangeStream(meta, filename, start, end, store, platform)
     return new Response(stream, { status: 206, headers })
   }
 
   if (parsedRange.kind === 'ranges' && parsedRange.ranges.length > 1) {
-    return createMultipartRangeResponse(meta, filename, parsedRange.ranges, store, headers)
+    return createMultipartRangeResponse(meta, filename, parsedRange.ranges, store, headers, platform)
   }
 
   headers.set('Content-Length', String(meta.size))
   if (meta.size === 0) {
     return new Response(new Uint8Array(0), { status: 200, headers })
   }
-  const stream = createByteRangeStream(meta, filename, 0, meta.size - 1, store)
+  const stream = createByteRangeStream(meta, filename, 0, meta.size - 1, store, platform)
   return new Response(stream, { status: 200, headers })
 }
 
@@ -713,11 +721,13 @@ export async function handleUpdateRequest(request, store, options = {}) {
     return new Response('Not Found', { status: 404 })
   }
 
+  const channel = pathMatch[1]
   const rawName = pathMatch[2]
   const filename = sanitizeAssetName(rawName)
   if (!filename) {
     return new Response('Not Found', { status: 404 })
   }
+  const platform = resolveKvPlatform(channel, filename)
 
   let upstreamErrored = false
   let knownHighestVersion = null
@@ -726,9 +736,9 @@ export async function handleUpdateRequest(request, store, options = {}) {
     const cleanRepo = String(githubRepo).trim().replace(/^\/+|\/+$/g, '')
     const rangeHeader = method === 'GET' ? request.headers.get('Range') : null
     if (rangeHeader && rangeHeader.includes(',')) {
-      const kvMeta = store ? await store.getJson(`meta:win:${filename}`) : null
+      const kvMeta = store ? await store.getJson(`meta:${platform}:${filename}`) : null
       if (kvMeta) {
-        return serveFromKv(request, method, filename, kvMeta, store)
+        return serveFromKv(request, method, filename, kvMeta, store, platform)
       }
       return new Response('Multi-range requests are not supported on GitHub-backed assets', {
         status: 501,
@@ -822,16 +832,16 @@ export async function handleUpdateRequest(request, store, options = {}) {
     }
   }
 
-  const kvMeta = store ? await store.getJson(`meta:win:${filename}`) : null
+  const kvMeta = store ? await store.getJson(`meta:${platform}:${filename}`) : null
   if (kvMeta) {
     if (isLatestManifestFilename(filename) && knownHighestVersion) {
-      const index = store ? await store.getJson('index:win').catch(() => null) : null
+      const index = store ? await store.getJson(`index:${platform}`).catch(() => null) : null
       const kvVersion = typeof kvMeta.version === 'string' ? kvMeta.version : typeof index?.latest === 'string' ? index.latest : null
       if (!kvVersion || compareSemver(kvVersion, knownHighestVersion) < 0) {
         return new Response('Bad Gateway', { status: 502 })
       }
     }
-    return serveFromKv(request, method, filename, kvMeta, store)
+    return serveFromKv(request, method, filename, kvMeta, store, platform)
   }
 
   if (upstreamErrored) {

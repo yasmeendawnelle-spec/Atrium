@@ -21,10 +21,14 @@ import {
   isValidAvatarValue,
 } from '../src/shared/relaypulse.ts'
 import { RelayPulseAccountManager } from '../src/core/account.ts'
+import { bindMessageLocale } from '../src/core/locale.ts'
 import { describeNetworkError } from '../src/core/net.ts'
 import { renderAtriumOAuthPage } from '../src/core/oauth_page.ts'
 import { SettingsStore } from '../src/core/settings.ts'
 import { bindSecrets } from '../src/core/secrets.ts'
+
+// These tests assert the Chinese copy of core messages; English is covered in core_locale.test.ts.
+bindMessageLocale({ preference: () => 'zh' })
 
 test('whitelist email validation allows only the 5 approved domains', () => {
   for (const domain of ALLOWED_EMAIL_DOMAINS) {
@@ -280,8 +284,29 @@ test('classifyModelSubscriptionCategory and eligibility cover all 6 zones and ex
   assert.equal(isModelEligibleForCategorySubscription('Gemini4argon', 'gemini-official'), false)
 })
 
-test('RelayPulseAccountManager supports concurrent 4-category subscriptions, metering, upgrade, rotation, and legacy compat', async () => {
+test('RelayPulseAccountManager supports 6x3 real-billing category subscriptions without exposing dollar quota figures', async () => {
   const { writeFile } = await import('node:fs/promises')
+  const { createServer } = await import('node:http')
+  const { SUBSCRIPTION_CATEGORY_PLANS, USER_SUBSCRIPTIONS_PAUSED } = await import('../src/shared/relaypulse.ts')
+  assert.equal(USER_SUBSCRIPTIONS_PAUSED, false)
+  assert.equal(SUBSCRIPTION_CATEGORY_PLANS.length, 18)
+
+  // Verify exact approved 6-zone x 3-tier prices (Kimi aligned with Gemini, GLM raised to former Kimi)
+  const priceById: Record<string, number> = Object.fromEntries(SUBSCRIPTION_CATEGORY_PLANS.map((p) => [p.id, p.priceCny]))
+  assert.deepEqual(priceById, {
+    claude_standard: 99, claude_pro: 199, claude_max: 399,
+    gpt_standard: 69, gpt_pro: 139, gpt_max: 269,
+    gemini_standard: 59, gemini_pro: 119, gemini_max: 229,
+    kimi_standard: 59, kimi_pro: 119, kimi_max: 229,
+    zhipu_standard: 39, zhipu_pro: 79, zhipu_max: 149,
+    deepseek_standard: 29, deepseek_pro: 59, deepseek_max: 119,
+  })
+  // Ensure client plan catalog does NOT expose dollar quota limits
+  for (const plan of SUBSCRIPTION_CATEGORY_PLANS) {
+    assert.equal('weeklyLimitUsd' in plan, false)
+    assert.equal('monthlyLimitUsd' in plan, false)
+  }
+
   const dir = await mkdtemp(join(tmpdir(), 'atrium-cat-subs-'))
   const secretStore = new Map<string, string>()
   bindSecrets((async (method: string, ...args: unknown[]) => {
@@ -295,6 +320,118 @@ test('RelayPulseAccountManager supports concurrent 4-category subscriptions, met
     return undefined
   }) as never)
 
+  let serverBalance = 120
+  const serverSubs: Record<string, unknown> = {}
+  const srv = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+      if (req.url === '/api/user/subscribe' && req.method === 'POST') {
+        const planId = String(body.plan_id || body.tier || '')
+        const cost = (priceById as Record<string, number | undefined>)[planId]
+        if (!cost) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ success: false, error: '无效订阅计划' }))
+          return
+        }
+        if (serverBalance < cost) {
+          res.writeHead(402, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ success: false, code: 'insufficient_balance', error: '账户可用余额不足' }))
+          return
+        }
+        serverBalance = Number((serverBalance - cost).toFixed(2))
+        const [cat = 'claude', lvl = 'standard'] = planId.split('_')
+        const expMs = Date.now() + 30 * 86_400_000
+        serverSubs[cat] = {
+          plan_id: planId,
+          category: cat,
+          level: lvl,
+          name: planId,
+          status: 'active',
+          active: true,
+          price_cny: cost,
+          remaining_percent: 100,
+          used_percent: 0,
+          days_remaining: 30,
+          starts_at: Date.now(),
+          expires_at: expMs,
+          expires_at_formatted: new Date(expMs).toISOString().slice(0, 10),
+          source: 'remote',
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          success: true,
+          message: `已开通 ${planId}`,
+          subscription: serverSubs[cat],
+          subscriptions: serverSubs,
+          user: { email: 'master@gmail.com', balance_cny: serverBalance, subscriptions: serverSubs },
+        }))
+        return
+      }
+      if (req.url === '/api/pay/create-order' && req.method === 'POST') {
+        const planId = String(body.plan_id || body.sub_tier || '')
+        const cost = (priceById as Record<string, number | undefined>)[planId]
+        if (body.pay_type === 'subscription' && cost) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            success: true,
+            out_trade_no: `RP_SUB_QR_${planId}`,
+            order_type: 'subscription',
+            sub_tier: planId,
+            amount_cny: cost,
+            pay_cny: cost,
+            qr_code: `weixin://wxpay/bizpayurl?pr=${planId}`,
+            pay_url: `https://pay.example.test/checkout/${planId}`,
+            pay_mode: 'epay',
+            pay_channel: 'epay',
+            pay_method: body.pay_channel || 'wxpay',
+          }))
+          return
+        }
+      }
+      if (req.url?.startsWith('/api/pay/check-order') && req.method === 'GET') {
+        const expMs = Date.now() + 30 * 86_400_000
+        serverSubs.kimi = {
+          plan_id: 'kimi_pro',
+          category: 'kimi',
+          level: 'pro',
+          name: 'Kimi 进阶版',
+          status: 'active',
+          active: true,
+          price_cny: 119,
+          remaining_percent: 100,
+          used_percent: 0,
+          days_remaining: 30,
+          starts_at: Date.now(),
+          expires_at: expMs,
+          expires_at_formatted: new Date(expMs).toISOString().slice(0, 10),
+          source: 'remote',
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ paid: true, status: 'paid', amount_cny: 119 }))
+        return
+      }
+      if (req.url === '/api/user/profile' && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          success: true,
+          user: { email: 'master@gmail.com', balance_cny: serverBalance, subscriptions: serverSubs },
+        }))
+        return
+      }
+      if (req.url === '/api/user/keys/default' && req.method === 'PATCH') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ success: true, item: { group: body.group } }))
+        return
+      }
+      res.writeHead(404)
+      res.end('{}')
+    })
+  })
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  const port = (srv.address() as { port: number }).port
+
   try {
     const settings = new SettingsStore(dir)
     await settings.load()
@@ -302,22 +439,14 @@ test('RelayPulseAccountManager supports concurrent 4-category subscriptions, met
     await writeFile(
       join(dir, 'relaypulse-account.json'),
       JSON.stringify({
-        origin: 'https://api1991.rpulse.top',
+        origin: `http://127.0.0.1:${port}`,
         connected: true,
         email: 'master@gmail.com',
-        keyGroup: 'claude',
-        subscription: {
-          tier: 'pro',
-          name: '全能 Pro (兼容)',
-          status: 'active',
-          active: true,
-          remainingPercent: 88,
-          usedPercent: 12,
-          daysRemaining: 21,
-          expiresAtFormatted: '2026-12-10',
-        },
+        balanceCny: 120,
+        keyGroup: 'claude-kiro',
       }),
     )
+    secretStore.set('account:relaypulse:sessionToken', 'sess-test-001')
 
     const acct = new RelayPulseAccountManager({
       dir,
@@ -325,54 +454,44 @@ test('RelayPulseAccountManager supports concurrent 4-category subscriptions, met
       openExternal: async () => undefined,
       onChange: () => undefined,
     })
-    const loaded = await acct.load()
-    assert.equal(loaded.subscription?.active, true)
+    await acct.load()
 
-    // Subscribe simultaneously to GPT standard and Claude pro
-    const subGpt = await acct.subscribeCategory({ category: 'gpt', level: 'standard' })
-    assert.equal(subGpt.ok, true)
-    assert.equal(subGpt.source, 'atrium')
+    // Insufficient balance (claude_pro ¥199 > ¥120) must reject with 402 and NEVER fake local activation
+    await assert.rejects(
+      () => acct.subscribeCategory({ category: 'claude', level: 'pro' }),
+      /余额不足/,
+    )
+    assert.equal(acct.getState().subscriptions?.claude, undefined)
+    assert.equal(acct.getState().balanceCny, 120)
 
-    const subClaude = await acct.subscribeCategory({ category: 'claude', level: 'pro' })
-    assert.equal(subClaude.state.subscriptions?.gpt?.active, true)
-    assert.equal(subClaude.state.subscriptions?.claude?.active, true)
-    // Legacy subscription remains untouched alongside category subscriptions
-    assert.equal(subClaude.state.subscription?.tier, 'pro')
+    // Sufficient balance (claude_standard ¥99 <= ¥120) deducts balance on server & activates remote plan
+    const subRes = await acct.subscribeCategory({ category: 'claude', level: 'standard' })
+    assert.equal(subRes.ok, true)
+    assert.equal(subRes.source, 'remote')
+    assert.equal(subRes.state.balanceCny, 21)
+    assert.equal(subRes.state.subscriptions?.claude?.planId, 'claude_standard')
+    assert.equal(subRes.state.subscriptions?.claude?.active, true)
+    assert.equal(subRes.state.subscriptions?.claude?.remainingPercent, 100)
 
-    // Token usage deducts only the matching category
-    await acct.recordSubscriptionUsage('claude-opus-5-5', {
-      inputTokens: 100_000,
-      outputTokens: 50_000,
+    // Subscription QR code checkout flow (kimi_pro ¥119 -> in-app QR without leaking upstream host + auto-activate on paid poll)
+    const qrOrder = await acct.createRechargeOrder({
+      orderType: 'subscription',
+      planId: 'kimi_pro',
+      payChannel: 'wxpay',
     })
-    const afterClaudeSpend = acct.getState()
-    assert.ok((afterClaudeSpend.subscriptions?.claude?.weeklyUsedUsd ?? 0) > 0)
-    assert.equal(afterClaudeSpend.subscriptions?.gpt?.weeklyUsedUsd, 0)
+    assert.equal(qrOrder.orderType, 'subscription')
+    assert.equal(qrOrder.planId, 'kimi_pro')
+    assert.equal(qrOrder.payCny, 119)
+    assert.ok(qrOrder.qrImageDataUrl.startsWith('data:image/svg+xml;base64,'))
+    assert.ok(!JSON.stringify(qrOrder).includes('rpulse.top'))
 
-    // GPT spend deducts GPT only
-    await acct.recordSubscriptionUsage('gpt-6.2', {
-      inputTokens: 200_000,
-      outputTokens: 100_000,
-    })
-    const afterGptSpend = acct.getState()
-    const gptSpentBeforeUpgrade = afterGptSpend.subscriptions?.gpt?.weeklyUsedUsd ?? 0
-    assert.ok(gptSpentBeforeUpgrade > 0)
+    const pollPaid = await acct.checkRechargeOrder(qrOrder.outTradeNo)
+    assert.equal(pollPaid.paid, true)
+    assert.equal(pollPaid.state?.subscriptions?.kimi?.planId, 'kimi_pro')
+    assert.equal(pollPaid.state?.subscriptions?.kimi?.active, true)
 
-    // Upgrade GPT standard -> pro preserves spend and raises limit
-    const upgraded = await acct.subscribeCategory({ category: 'gpt', level: 'pro' })
-    assert.equal(upgraded.state.subscriptions?.gpt?.level, 'pro')
-    assert.equal(upgraded.state.subscriptions?.gpt?.weeklyLimitUsd, 19)
-    assert.equal(upgraded.state.subscriptions?.gpt?.monthlyLimitUsd, 76)
-    assert.equal(upgraded.state.subscriptions?.gpt?.weeklyUsedUsd, gptSpentBeforeUpgrade)
-
-    // Renew Claude pro (+30 days)
-    const beforeRenewExp = Date.parse(upgraded.state.subscriptions!.claude!.expiresAt)
-    const renewed = await acct.subscribeCategory({ category: 'claude', level: 'pro' })
-    const afterRenewExp = Date.parse(renewed.state.subscriptions!.claude!.expiresAt)
-    assert.ok(afterRenewExp - beforeRenewExp >= 29 * 86_400_000)
-
-    // Verify persistence across reload and automatic weekly reset when cycleResetAt is in the past
+    // Verify persistence & expiry detection on reload
     const persistedJson = JSON.parse(await (await import('node:fs/promises')).readFile(join(dir, 'relaypulse-account.json'), 'utf8'))
-    persistedJson.subscriptions.gpt.cycleResetAt = new Date(Date.now() - 60_000).toISOString()
     persistedJson.subscriptions.claude.expiresAt = new Date(Date.now() - 60_000).toISOString()
     await writeFile(join(dir, 'relaypulse-account.json'), JSON.stringify(persistedJson))
 
@@ -383,15 +502,10 @@ test('RelayPulseAccountManager supports concurrent 4-category subscriptions, met
       onChange: () => undefined,
     })
     const reloadedState = await reloaded.load()
-    assert.equal(reloadedState.subscriptions?.gpt?.weeklyUsedUsd, 0)
-    assert.ok((reloadedState.subscriptions?.gpt?.monthlyUsedUsd ?? 0) > 0)
     assert.equal(reloadedState.subscriptions?.claude?.active, false)
     assert.equal(reloadedState.subscriptions?.claude?.status, 'expired')
-
-    // Cancel GPT leaves remaining map state clean
-    const afterCancel = await reloaded.cancelCategorySubscription('gpt')
-    assert.equal(afterCancel.subscriptions?.gpt, undefined)
   } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()))
     await rm(dir, { recursive: true, force: true })
   }
 })

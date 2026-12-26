@@ -1,4 +1,5 @@
 // Shared Atrium Studio-styled HTML page returned on local OAuth loopback callbacks.
+import { messageLang, tr } from './locale.ts'
 
 function escapeHtml(text: string): string {
   return String(text || '')
@@ -17,14 +18,33 @@ export function renderAtriumOAuthPage(opts: {
   message: string
   providerLabel?: string
 }): string {
-  const pillText = opts.ok ? '授权验证完成' : '授权未完成'
+  const htmlLang = messageLang() === 'zh' ? 'zh-CN' : 'en'
+  const pillText = opts.ok ? tr('授权验证完成', 'Authorization complete') : tr('授权未完成', 'Authorization not completed')
+  const tipText = opts.ok
+    ? tr(
+        '登录状态已安全同步至 Atrium 桌面客户端，现在可以切回 Atrium 开始对话与工作啦。',
+        'Your sign-in has reached the Atrium desktop app. Switch back to Atrium to start working.',
+      )
+    : tr(
+        '未能完成本次授权，请关闭此页面后回到 Atrium 重新点击登录。',
+        'Authorization did not finish. Close this page, go back to Atrium and sign in again.',
+      )
+  const closeLabel = tr('关闭此页面', 'Close this page')
+  const closeHint = tr(
+    '若浏览器拦截脚本关闭窗口，可按 <kbd>Ctrl</kbd> + <kbd>W</kbd> 或直接关闭标签页',
+    'If the browser blocks this, press <kbd>Ctrl</kbd> + <kbd>W</kbd> or close the tab.',
+  )
+  const closedTip = tr(
+    'Atrium 桌面窗口已自动回到前台；若浏览器安全策略阻止脚本自动关闭本标签页，直接手动关闭此页即可。',
+    'The Atrium window is back in front. If your browser keeps this tab open, close it by hand.',
+  )
   const pillIcon = opts.ok
     ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>'
     : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>'
   const eyebrow = opts.providerLabel ? `Atrium Studio · ${escapeHtml(opts.providerLabel)}` : 'Atrium Studio'
 
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${htmlLang}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -227,15 +247,11 @@ export function renderAtriumOAuthPage(opts: {
     <h1>${escapeHtml(opts.heading)}</h1>
     <p class="desc">${escapeHtml(opts.message)}</p>
     <div class="detail-box" id="tip">
-      ${
-        opts.ok
-          ? '登录状态已安全同步至 Atrium 桌面客户端，现在可以切回 Atrium 开始对话与工作啦。'
-          : '未能完成本次授权，请关闭此页面后回到 Atrium 重新点击登录。'
-      }
+      ${tipText}
     </div>
     <div class="actions">
-      <button type="button" class="btn" id="close-btn">关闭此页面</button>
-      <span class="kbd-hint">若浏览器拦截脚本关闭窗口，可按 <kbd>Ctrl</kbd> + <kbd>W</kbd> 或直接关闭标签页</span>
+      <button type="button" class="btn" id="close-btn">${closeLabel}</button>
+      <span class="kbd-hint">${closeHint}</span>
     </div>
   </main>
   <script>
@@ -253,7 +269,7 @@ export function renderAtriumOAuthPage(opts: {
       btn.addEventListener('click', function () {
         tryClose();
         setTimeout(function () {
-          tip.textContent = 'Atrium 桌面窗口已自动回到前台；若浏览器安全策略阻止脚本自动关闭本标签页，直接手动关闭此页即可。';
+          tip.textContent = ${JSON.stringify(closedTip)};
         }, 180);
       });
     })();

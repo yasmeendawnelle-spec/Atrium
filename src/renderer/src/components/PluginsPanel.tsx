@@ -3,6 +3,7 @@ import type { TFunction } from 'i18next'
 import {
   Activity,
   AlertTriangle,
+  ArrowUpCircle,
   ChevronRight,
   FolderOpen,
   GitBranch,
@@ -12,15 +13,24 @@ import {
   Palette,
   Play,
   Plug,
+  Radio,
   RefreshCw,
   Sparkles,
   Trash2,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import type { InstalledPlugin, McpServerConfig, PluginDetail, PluginOrigin } from '@shared/types.ts'
-import { call, errorMessage } from '../lib/api.ts'
+import {
+  checkPluginAppVersion,
+  formatPluginAppVersionRequirement,
+  type InstalledPlugin,
+  type McpServerConfig,
+  type PluginDetail,
+  type PluginOrigin,
+} from '@shared/types.ts'
+import { call, errorMessage, shell } from '../lib/api.ts'
 import { unlockRhineAudio } from '../lib/rhineAudio.ts'
 import {
+  openSettings,
   refreshPlugins,
   replayPluginBoot,
   scanLocalPlugins,
@@ -274,10 +284,14 @@ function PluginRow({
 }) {
   const { t } = useTranslation()
   const ft = useFeatureText()
+  const appVersion = useStore((s) => s.appVersion || s.update?.currentVersion || '')
   const [open, setOpen] = useState(false)
   const [detail, setDetail] = useState<PluginDetail | null>(null)
   const [confirmRemove, setConfirmRemove] = useState(false)
   const [unlockOpen, setUnlockOpen] = useState(false)
+  const compat = checkPluginAppVersion(plugin, appVersion)
+  const reqLabel = formatPluginAppVersionRequirement(plugin)
+  const isVersionIncompatible = Boolean(plugin.appVersionIncompatible || !compat.compatible)
   const isLocked = Boolean(plugin.requiresUnlock && !plugin.unlocked)
 
   const warnings = plugin.warnings ?? []
@@ -300,6 +314,17 @@ function PluginRow({
   const hasDisabledMcp = linkedServers.some((s) => !s.enabled)
 
   const toggle = async () => {
+    if (!plugin.enabled && isVersionIncompatible) {
+      toast(
+        compat.reason === 'too_old' && compat.minAppVersion
+          ? ft('plugins.appVersionTooOldBanner', { min: compat.minAppVersion, current: compat.currentVersion || appVersion })
+          : compat.maxAppVersion
+            ? ft('plugins.appVersionTooNewBanner', { max: compat.maxAppVersion, current: compat.currentVersion || appVersion })
+            : ft('plugins.appVersionIncompatibleChip', { req: reqLabel }),
+        'error',
+      )
+      return
+    }
     if (!plugin.enabled && isLocked) {
       setUnlockOpen(true)
       return
@@ -368,10 +393,24 @@ function PluginRow({
               {ft('plugins.telemetryChip')}
             </span>
           )}
+          {plugin.features?.includes('live') && (
+            <span className="skill-asset-chip plugin-theme-chip">
+              <Radio size={10} />
+              {ft('plugins.skydiveChip')}
+            </span>
+          )}
           {plugin.requiresUnlock && (
             <span className={`skill-asset-chip ${plugin.unlocked ? 'plugin-theme-chip' : 'plugin-warn-chip'}`}>
               {plugin.unlocked ? <LockOpen size={10} /> : <Lock size={10} />}
               {plugin.unlocked ? ft('plugins.unlockedChip') : ft('plugins.lockedChip')}
+            </span>
+          )}
+          {reqLabel && (
+            <span className={`skill-asset-chip${isVersionIncompatible ? ' plugin-warn-chip' : ''}`}>
+              {isVersionIncompatible && <AlertTriangle size={10} />}
+              {isVersionIncompatible
+                ? ft('plugins.appVersionIncompatibleChip', { req: reqLabel })
+                : ft('plugins.appVersionChip', { req: reqLabel })}
             </span>
           )}
           {plugin.author && <span className="row-meta">{ft('plugins.authorBy', { author: plugin.author })}</span>}
@@ -383,10 +422,29 @@ function PluginRow({
           )}
         </button>
         {plugin.description && <div className="row-desc">{plugin.description}</div>}
+        {isVersionIncompatible && (
+          <div className="row-desc warn">
+            {compat.reason === 'too_old' && compat.minAppVersion
+              ? ft('plugins.appVersionTooOldBanner', { min: compat.minAppVersion, current: compat.currentVersion || appVersion })
+              : compat.maxAppVersion
+                ? ft('plugins.appVersionTooNewBanner', { max: compat.maxAppVersion, current: compat.currentVersion || appVersion })
+                : ft('plugins.appVersionIncompatibleChip', { req: reqLabel })}
+          </div>
+        )}
       </div>
 
       <div className="row-actions">
-        {isLocked && (
+        {isVersionIncompatible && (
+          <button
+            type="button"
+            className="btn btn-small"
+            onClick={() => openSettings('system')}
+          >
+            <ArrowUpCircle size={12} />
+            <span>{ft('marketHub.updateAtriumBtn')}</span>
+          </button>
+        )}
+        {isLocked && !isVersionIncompatible && (
           <button
             type="button"
             className="btn btn-primary btn-small"
@@ -396,7 +454,18 @@ function PluginRow({
             <span>{ft('plugins.unlockBtn')}</span>
           </button>
         )}
-        {plugin.enabled && plugin.hasBootAnimation && (
+        {plugin.enabled && !isVersionIncompatible && plugin.features?.includes('live') && (
+          <button
+            type="button"
+            className="btn btn-primary btn-small"
+            onClick={() => void shell.skydiveOpen().catch((err) => toast(errorMessage(err), 'error'))}
+            title={ft('plugins.launchSkydive')}
+          >
+            <Radio size={12} />
+            <span>{ft('plugins.launchSkydive')}</span>
+          </button>
+        )}
+        {plugin.enabled && !isVersionIncompatible && plugin.hasBootAnimation && (
           <button
             type="button"
             className="btn btn-ghost btn-small plugin-boot-preview-btn"
@@ -413,7 +482,8 @@ function PluginRow({
         <label className="switch">
           <input
             type="checkbox"
-            checked={plugin.enabled}
+            checked={plugin.enabled && !isVersionIncompatible}
+            disabled={isVersionIncompatible}
             onChange={() => void toggle()}
             aria-label={plugin.displayName || plugin.name}
           />

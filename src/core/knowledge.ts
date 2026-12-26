@@ -26,6 +26,7 @@ interface WorkspaceKnowledgeIndex {
 const MAX_TEXT_SOURCE_BYTES = 512 * 1024
 const CHUNK_TARGET_CHARS = 850
 const CHUNK_OVERLAP_CHARS = 120
+const FILE_INDEX_BATCH_SIZE = 8
 const GLOBAL_KB_KEY = '__global__'
 
 function wsScopeKey(workspace?: string): string {
@@ -226,59 +227,88 @@ export class KnowledgeBaseManager {
     return this.persist(idx, workspace)
   }
 
+  private async indexSingleFile(
+    rawPath: string,
+    wsRoot: string | undefined,
+    existingId?: string,
+  ): Promise<{ missing: true } | { missing: false; relOrAbs: string; source: KnowledgeSource; chunks: KnowledgeChunk[] }> {
+    const absPath = wsRoot && !/^(?:[a-z]:[\\/]|\/)/i.test(rawPath) ? resolve(wsRoot, rawPath) : resolve(rawPath)
+    const st = await stat(absPath).catch(() => null)
+    if (!st || !st.isFile()) return { missing: true }
+
+    let text = ''
+    let docKind: DocumentKind = 'text'
+    const classified = classifyDocumentExt(absPath)
+    if (classified === 'legacy_office') {
+      throw new Error(`Legacy Office format (${basename(absPath)}) is not supported; save as .docx/.xlsx/.pptx or PDF.`)
+    }
+    if (classified) {
+      if (st.size > MAX_DOCUMENT_BYTES) {
+        throw new Error(`File "${basename(absPath)}" exceeds maximum document size (24 MB).`)
+      }
+      const buf = await readFile(absPath)
+      const extracted = await extractDocument(absPath, buf)
+      text = extracted.content
+      docKind = extracted.docKind
+    } else {
+      const buf = await readFile(absPath)
+      if (buf.subarray(0, 8192).includes(0)) {
+        throw new Error(`File "${basename(absPath)}" appears to be binary and cannot be text-indexed.`)
+      }
+      text = (buf.byteLength > MAX_TEXT_SOURCE_BYTES ? buf.subarray(0, MAX_TEXT_SOURCE_BYTES) : buf).toString('utf8')
+    }
+
+    const relOrAbs = (() => {
+      if (!wsRoot) return absPath
+      const rel = relative(wsRoot, absPath).replace(/\\/g, '/')
+      return rel && !rel.startsWith('..') ? rel : absPath
+    })()
+
+    const sourceId = existingId ?? newId('kb')
+    const title = basename(absPath)
+    const chunks = chunkText(sourceId, title, relOrAbs, text)
+    const source: KnowledgeSource = {
+      id: sourceId,
+      title,
+      kind: 'file',
+      path: relOrAbs,
+      docKind,
+      chunkCount: chunks.length,
+      charCount: text.length,
+      updatedAt: Date.now(),
+    }
+    return { missing: false, relOrAbs, source, chunks }
+  }
+
   async addFiles(rawPaths: string[], workspace?: string): Promise<KnowledgeStats> {
     const idx = await this.ensureLoaded(workspace)
     const wsRoot = workspace?.trim() ? resolve(workspace.trim()) : undefined
 
-    for (const rawPath of rawPaths.slice(0, 20)) {
-      const absPath = wsRoot && !/^(?:[a-z]:[\\/]|\/)/i.test(rawPath) ? resolve(wsRoot, rawPath) : resolve(rawPath)
-      const st = await stat(absPath).catch(() => null)
-      if (!st || !st.isFile()) continue
+    const existingByPath = new Map<string, string>()
+    for (const s of idx.sources) {
+      if (s.path) existingByPath.set(s.path.toLowerCase(), s.id)
+    }
 
-      let text = ''
-      let docKind: DocumentKind = 'text'
-      const classified = classifyDocumentExt(absPath)
-      if (classified === 'legacy_office') {
-        throw new Error(`Legacy Office format (${basename(absPath)}) is not supported; save as .docx/.xlsx/.pptx or PDF.`)
+    for (let i = 0; i < rawPaths.length; i += FILE_INDEX_BATCH_SIZE) {
+      const batch = rawPaths.slice(i, i + FILE_INDEX_BATCH_SIZE)
+      const results = await Promise.all(
+        batch.map(async (rawPath) => {
+          const absPath = wsRoot && !/^(?:[a-z]:[\\/]|\/)/i.test(rawPath) ? resolve(wsRoot, rawPath) : resolve(rawPath)
+          const relOrAbs = (() => {
+            if (!wsRoot) return absPath
+            const rel = relative(wsRoot, absPath).replace(/\\/g, '/')
+            return rel && !rel.startsWith('..') ? rel : absPath
+          })()
+          const existingId = existingByPath.get(relOrAbs.toLowerCase())
+          return this.indexSingleFile(rawPath, wsRoot, existingId)
+        }),
+      )
+      for (const res of results) {
+        if (res.missing) continue
+        existingByPath.set(res.relOrAbs.toLowerCase(), res.source.id)
+        idx.sources = [...idx.sources.filter((s) => s.id !== res.source.id), res.source]
+        idx.chunks = [...idx.chunks.filter((c) => c.sourceId !== res.source.id), ...res.chunks]
       }
-      if (classified) {
-        if (st.size > MAX_DOCUMENT_BYTES) {
-          throw new Error(`File "${basename(absPath)}" exceeds maximum document size (24 MB).`)
-        }
-        const buf = await readFile(absPath)
-        const extracted = await extractDocument(absPath, buf)
-        text = extracted.content
-        docKind = extracted.docKind
-      } else {
-        const buf = await readFile(absPath)
-        if (buf.subarray(0, 8192).includes(0)) {
-          throw new Error(`File "${basename(absPath)}" appears to be binary and cannot be text-indexed.`)
-        }
-        text = (buf.byteLength > MAX_TEXT_SOURCE_BYTES ? buf.subarray(0, MAX_TEXT_SOURCE_BYTES) : buf).toString('utf8')
-      }
-
-      const relOrAbs = (() => {
-        if (!wsRoot) return absPath
-        const rel = relative(wsRoot, absPath).replace(/\\/g, '/')
-        return rel && !rel.startsWith('..') ? rel : absPath
-      })()
-
-      const existing = idx.sources.find((s) => s.path?.toLowerCase() === relOrAbs.toLowerCase())
-      const sourceId = existing?.id ?? newId('kb')
-      const title = basename(absPath)
-      const chunks = chunkText(sourceId, title, relOrAbs, text)
-      const source: KnowledgeSource = {
-        id: sourceId,
-        title,
-        kind: 'file',
-        path: relOrAbs,
-        docKind,
-        chunkCount: chunks.length,
-        charCount: text.length,
-        updatedAt: Date.now(),
-      }
-      idx.sources = [...idx.sources.filter((s) => s.id !== sourceId), source]
-      idx.chunks = [...idx.chunks.filter((c) => c.sourceId !== sourceId), ...chunks]
     }
 
     return this.persist(idx, workspace)
@@ -293,11 +323,46 @@ export class KnowledgeBaseManager {
 
   async reindex(workspace?: string): Promise<KnowledgeStats> {
     const idx = await this.ensureLoaded(workspace)
-    const filePaths = idx.sources.filter((s) => s.kind === 'file' && s.path).map((s) => s.path!)
-    if (filePaths.length > 0) {
-      await this.addFiles(filePaths, workspace)
+    const wsRoot = workspace?.trim() ? resolve(workspace.trim()) : undefined
+    const fileSources = idx.sources.filter((s) => s.kind === 'file' && s.path)
+    if (fileSources.length === 0) return this.toStats(idx, workspace)
+
+    const removedIds = new Set<string>()
+    const updatedSources = new Map<string, KnowledgeSource>()
+    const updatedChunks = new Map<string, KnowledgeChunk[]>()
+
+    for (let i = 0; i < fileSources.length; i += FILE_INDEX_BATCH_SIZE) {
+      const batch = fileSources.slice(i, i + FILE_INDEX_BATCH_SIZE)
+      const results = await Promise.all(
+        batch.map(async (src) => {
+          try {
+            const indexed = await this.indexSingleFile(src.path!, wsRoot, src.id)
+            return { src, indexed, failed: false }
+          } catch {
+            return { src, indexed: null, failed: true }
+          }
+        }),
+      )
+      for (const { src, indexed, failed } of results) {
+        if (failed || !indexed) continue
+        if (indexed.missing) {
+          removedIds.add(src.id)
+        } else {
+          updatedSources.set(src.id, indexed.source)
+          updatedChunks.set(src.id, indexed.chunks)
+        }
+      }
     }
-    return this.status(workspace)
+
+    idx.sources = idx.sources
+      .filter((s) => !removedIds.has(s.id))
+      .map((s) => updatedSources.get(s.id) ?? s)
+    idx.chunks = idx.chunks.filter((c) => !removedIds.has(c.sourceId) && !updatedChunks.has(c.sourceId))
+    for (const chunks of updatedChunks.values()) {
+      idx.chunks.push(...chunks)
+    }
+
+    return this.persist(idx, workspace)
   }
 
   async search(query: string, workspace?: string, topK = 6): Promise<KnowledgeHit[]> {

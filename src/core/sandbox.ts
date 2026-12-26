@@ -3,10 +3,10 @@
 // - macOS: native Seatbelt `/usr/bin/sandbox-exec` SBPL profile.
 // - Linux: Bubblewrap (`bwrap`) root-read-only namespace when installed.
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, parse, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { SandboxCapabilities, SandboxMode } from '../shared/types.ts'
 import { buildSandboxProxyEnv, startSandboxNetworkProxy, type RunningSandboxProxy } from './sandboxProxy.ts'
@@ -23,7 +23,7 @@ export interface SandboxedCommandResult {
   exitCode: number | null
 }
 
-const lowLabeledDirs = new Set<string>()
+const dirIntegrityLevel = new Map<string, 'low' | 'medium'>()
 let cachedWinExe: string | null = null
 let winCompilePromise: Promise<string | null> | null = null
 let cachedBwrapPath: string | null | undefined
@@ -60,8 +60,8 @@ export function detectSandboxCapabilities(): SandboxCapabilities {
       supported: true,
       backend: 'Windows Restricted Token + Low Integrity (MIC) + Job Object',
       details: csc
-        ? 'Kernel-enforced Low Mandatory Integrity Control blocks writes outside allowed paths; network policy enforced via local allowlist/deny proxy.'
-        : 'Uses PowerShell Win32 P/Invoke Restricted Token & Low Integrity isolation with local network policy proxy.',
+        ? 'Kernel-enforced Low Mandatory Integrity Control blocks writes outside allowed paths. Network rules go through a local proxy, so only programs that honor HTTP(S)_PROXY are filtered; raw connections are not blocked on Windows.'
+        : 'Uses PowerShell Win32 P/Invoke Restricted Token & Low Integrity isolation. Network rules go through a local proxy and only cover programs that honor HTTP(S)_PROXY.',
     }
   }
   if (process.platform === 'darwin') {
@@ -82,7 +82,7 @@ export function detectSandboxCapabilities(): SandboxCapabilities {
       supported: Boolean(bwrap),
       backend: 'Linux Bubblewrap (bwrap)',
       details: bwrap
-        ? `Using ${bwrap} with read-only root bind and optional unshared network.`
+        ? `Using ${bwrap} with read-only root bind. Blocking the network unshares it completely; a domain allowlist only covers programs that honor HTTP(S)_PROXY.`
         : 'Install bubblewrap (`bwrap`) to enable OS namespace filesystem and network sandboxing.',
     }
   }
@@ -341,17 +341,37 @@ async function ensureWinSandboxExe(dataDir?: string): Promise<string | null> {
         ? join(dataDir, 'sandbox')
         : join(tmpdir(), 'atrium-sandbox-bin')
     mkdirSync(baseDir, { recursive: true })
-    const csPath = join(baseDir, `atrium-win-sandbox-${WIN_SANDBOX_VERSION}.cs`)
     const exePath = join(baseDir, `atrium-win-sandbox-${WIN_SANDBOX_VERSION}.exe`)
     if (!existsSync(exePath)) {
-      writeFileSync(csPath, WIN_SANDBOX_CS, 'utf8')
+      const unique = `${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`
+      const tmpCsPath = join(baseDir, `atrium-win-sandbox-${WIN_SANDBOX_VERSION}.${unique}.cs`)
+      const tmpExePath = join(baseDir, `atrium-win-sandbox-${WIN_SANDBOX_VERSION}.${unique}.exe`)
       try {
+        writeFileSync(tmpCsPath, WIN_SANDBOX_CS, 'utf8')
         const platFlag = process.arch === 'x64' ? '/platform:x64' : '/platform:anycpu'
-        await execFileAsync(csc, ['/nologo', '/optimize+', platFlag, '/target:exe', `/out:${exePath}`, csPath], {
+        await execFileAsync(csc, ['/nologo', '/optimize+', platFlag, '/target:exe', `/out:${tmpExePath}`, tmpCsPath], {
           windowsHide: true,
         })
+        if (existsSync(tmpExePath)) {
+          try {
+            renameSync(tmpExePath, exePath)
+          } catch (renameErr) {
+            if (!existsSync(exePath)) throw renameErr
+          }
+        }
       } catch {
-        return null
+        if (!existsSync(exePath)) return null
+      } finally {
+        try {
+          rmSync(tmpCsPath, { force: true })
+        } catch {
+          /* ignore */
+        }
+        try {
+          if (existsSync(tmpExePath)) rmSync(tmpExePath, { force: true })
+        } catch {
+          /* ignore */
+        }
       }
     }
     cachedWinExe = existsSync(exePath) ? exePath : null
@@ -364,19 +384,98 @@ async function ensureWinSandboxExe(dataDir?: string): Promise<string | null> {
 
 async function ensureLowIntegrityLabel(dirPath: string): Promise<void> {
   const normalized = resolve(dirPath).toLowerCase()
-  if (lowLabeledDirs.has(normalized)) return
+  if (dirIntegrityLevel.get(normalized) === 'low') return
   mkdirSync(dirPath, { recursive: true })
   try {
     await execFileAsync('icacls', [resolve(dirPath), '/setintegritylevel', '(OI)(CI)L'], { windowsHide: true })
-    lowLabeledDirs.add(normalized)
+    dirIntegrityLevel.set(normalized, 'low')
   } catch {
     /* keep uncached if icacls cannot tag */
   }
 }
 
+async function ensureMediumIntegrityLabel(dirPath: string): Promise<void> {
+  const normalized = resolve(dirPath).toLowerCase()
+  if (dirIntegrityLevel.get(normalized) === 'medium') return
+  mkdirSync(dirPath, { recursive: true })
+  await execFileAsync('icacls', [resolve(dirPath), '/setintegritylevel', '(OI)(CI)M'], { windowsHide: true })
+  dirIntegrityLevel.set(normalized, 'medium')
+}
+
 function sandboxTempDir(workspace: string): string {
   const hash = createHash('sha1').update(resolve(workspace).toLowerCase()).digest('hex').slice(0, 12)
   return join(tmpdir(), `atrium-sb-${hash}`)
+}
+
+// Some Windows releases (seen on 11 26H2) deny Low Integrity processes any access to drive roots
+// such as C:\ and C:\Users. Node's JavaScript realpath lstat()s the drive root of every module path,
+// so node, npm and npx fail with "EPERM: operation not permitted, lstat 'C:\'" inside the sandbox.
+const winRootReadProbes = new Map<string, Promise<boolean>>()
+
+/** Adds the flags that make Node skip its JavaScript realpath (and so the drive-root lstat). */
+export function withNodeRealpathCompat(existing: string | undefined): string {
+  const parts = (existing ?? '').split(/\s+/).filter(Boolean)
+  for (const flag of ['--preserve-symlinks', '--preserve-symlinks-main']) {
+    if (!parts.includes(flag)) parts.push(flag)
+  }
+  return parts.join(' ')
+}
+
+/** pnpm links packages through symlinks and does not work with --preserve-symlinks. */
+export function usesPnpmLayout(workspace: string): boolean {
+  return ['pnpm-lock.yaml', 'pnpm-workspace.yaml', join('node_modules', '.pnpm')].some((rel) =>
+    existsSync(join(workspace, rel)),
+  )
+}
+
+/** Drive roots a sandboxed command touches: the system drive and the workspace drive. */
+export function sandboxDriveRoots(workspace: string, systemDrive = process.env.SystemDrive || 'C:'): string[] {
+  const roots = [systemDrive, parse(resolve(workspace)).root]
+    .map((r) => r.replace(/[\\/]+$/, '').toUpperCase())
+    .filter((r) => /^[A-Z]:$/.test(r))
+  return [...new Set(roots)]
+}
+
+function winSandboxCanReadDriveRoots(exe: string, roots: string[], cwd: string): Promise<boolean> {
+  const key = roots.join(',')
+  const cached = winRootReadProbes.get(key)
+  if (cached) return cached
+  const command = roots.map((r) => `dir /b ${r}\\ >nul 2>&1`).join(' && ')
+  const probe = new Promise<boolean>((resolveProbe) => {
+    let child: ChildProcess
+    try {
+      child = spawn(exe, [], {
+        cwd,
+        windowsHide: true,
+        stdio: 'ignore',
+        env: {
+          ...process.env,
+          ATRIUM_SB_CMD_B64: Buffer.from(command, 'utf8').toString('base64'),
+          ATRIUM_SB_CWD: cwd,
+          TEMP: cwd,
+          TMP: cwd,
+        },
+      })
+    } catch {
+      resolveProbe(true)
+      return
+    }
+    // A probe that cannot run says nothing about the roots; keep the normal behaviour then.
+    const timer = setTimeout(() => {
+      killProcessTree(child)
+      resolveProbe(true)
+    }, 10_000)
+    child.once('error', () => {
+      clearTimeout(timer)
+      resolveProbe(true)
+    })
+    child.once('exit', (code) => {
+      clearTimeout(timer)
+      resolveProbe(code === 0)
+    })
+  })
+  winRootReadProbes.set(key, probe)
+  return probe
 }
 
 function escapeSeatbeltString(val: string): string {
@@ -448,7 +547,10 @@ export async function runSandboxedCommand(opts: {
   timeoutSeconds?: number
   signal: AbortSignal
   onOutput?: (outputSoFar: string) => void
+  /** Internal testing override for verifying cross-platform fail-closed behavior. */
+  platformOverride?: string
 }): Promise<SandboxedCommandResult> {
+  const platform = opts.platformOverride ?? process.platform
   const timeout = Math.min(600, Math.max(5, opts.timeoutSeconds ?? 120)) * 1000
   const allowNetwork = opts.allowNetwork !== false
   const allowedDomains = (opts.allowedDomains ?? []).filter(Boolean)
@@ -458,13 +560,20 @@ export async function runSandboxedCommand(opts: {
   let spawnCmd: string
   let spawnArgs: string[]
   let spawnEnv: NodeJS.ProcessEnv = { ...process.env, ATRIUM_SANDBOX: '1', ATRIUM_SANDBOX_MODE: opts.mode }
-  let spawnShell = false
   let spawnCwd = ws
   let netProxy: RunningSandboxProxy | null = null
 
+  if (platform !== 'win32' && platform !== 'darwin' && platform !== 'linux') {
+    return {
+      output: `OS sandboxing (${opts.mode}) is not supported on platform "${platform}". Refusing to execute unsandboxed.`,
+      isError: true,
+      exitCode: null,
+    }
+  }
+
   const needsProxy =
     (allowNetwork && allowedDomains.length > 0) ||
-    (!allowNetwork && process.platform === 'win32')
+    (!allowNetwork && platform === 'win32')
   if (needsProxy) {
     netProxy = await startSandboxNetworkProxy({
       denyAll: !allowNetwork,
@@ -477,7 +586,7 @@ export async function runSandboxedCommand(opts: {
   }
 
   try {
-    if (process.platform === 'win32') {
+    if (platform === 'win32') {
       const exe = await ensureWinSandboxExe(opts.dataDir)
       if (!exe) {
         await netProxy?.close()
@@ -491,6 +600,10 @@ export async function runSandboxedCommand(opts: {
       await ensureLowIntegrityLabel(sbTemp)
       if (opts.mode === 'workspace_write') {
         await ensureLowIntegrityLabel(ws)
+      } else {
+        // Restore Medium integrity so a workspace previously run in workspace_write
+        // cannot remain writable by Low Integrity processes when switched back to read_only.
+        await ensureMediumIntegrityLabel(ws)
       }
       spawnCmd = exe
       spawnArgs = []
@@ -501,7 +614,11 @@ export async function runSandboxedCommand(opts: {
         ATRIUM_SB_CMD_B64: Buffer.from(opts.command, 'utf8').toString('base64'),
         ATRIUM_SB_CWD: ws,
       }
-    } else if (process.platform === 'darwin') {
+      // Keep node / npm / npx usable when this Windows version hides drive roots from Low Integrity.
+      if (!(await winSandboxCanReadDriveRoots(exe, sandboxDriveRoots(ws), sbTemp)) && !usesPnpmLayout(ws)) {
+        spawnEnv.NODE_OPTIONS = withNodeRealpathCompat(spawnEnv.NODE_OPTIONS)
+      }
+    } else if (platform === 'darwin') {
       if (!existsSync('/usr/bin/sandbox-exec')) {
         await netProxy?.close()
         return { output: 'macOS sandbox-exec is unavailable on this machine.', isError: true, exitCode: null }
@@ -514,7 +631,7 @@ export async function runSandboxedCommand(opts: {
       spawnArgs = ['-p', profile, '/bin/sh', '-c', opts.command]
       spawnEnv = { ...spawnEnv, TMPDIR: realSbTemp }
       spawnCwd = realWs
-    } else if (process.platform === 'linux') {
+    } else if (platform === 'linux') {
       const bwrap = findBwrapSync()
       if (!bwrap) {
         await netProxy?.close()
@@ -537,9 +654,12 @@ export async function runSandboxedCommand(opts: {
       spawnArgs.push('/bin/sh', '-c', opts.command)
       spawnCwd = realWs
     } else {
-      spawnCmd = opts.command
-      spawnArgs = []
-      spawnShell = true
+      await netProxy?.close()
+      return {
+        output: `OS sandboxing (${opts.mode}) is not supported on platform "${platform}". Refusing to execute unsandboxed.`,
+        isError: true,
+        exitCode: null,
+      }
     }
   } catch (err) {
     await netProxy?.close()
@@ -550,19 +670,22 @@ export async function runSandboxedCommand(opts: {
     }
   }
 
+  // Only macOS (Seatbelt) and Linux "offline" (unshared netns) block raw connections; the rest is
+  // the HTTP(S)_PROXY proxy alone, which programs that ignore those variables bypass.
+  const proxyOnly = platform === 'win32' || (platform === 'linux' && allowNetwork)
   const netLabel = !allowNetwork
-    ? process.platform === 'win32'
-      ? 'net: proxy-deny'
+    ? platform === 'win32'
+      ? 'net: proxy-deny, best-effort'
       : 'net: offline'
     : allowedDomains.length > 0
-      ? `net: allowlist(${allowedDomains.length})`
+      ? `net: allowlist(${allowedDomains.length})${proxyOnly ? ', best-effort' : ''}`
       : ''
   const sandboxTag = netLabel ? `[sandbox: ${opts.mode}] [${netLabel}]` : `[sandbox: ${opts.mode}]`
 
   return new Promise((resolvePromise) => {
     const child = spawn(spawnCmd, spawnArgs, {
       cwd: spawnCwd,
-      shell: spawnShell,
+      shell: false,
       windowsHide: true,
       env: spawnEnv,
       stdio: ['ignore', 'pipe', 'pipe'],

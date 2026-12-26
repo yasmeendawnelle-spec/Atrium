@@ -30,16 +30,17 @@ import {
 import { PROVIDER_PRESETS, presetById } from '../shared/presets.ts'
 import { computeCacheHitRate, formatCostUsd } from '../shared/usage.ts'
 import { displayProviderName, normalizeOrchestratorMaxHandoffs, resolveOrchestratorExecutor } from '../shared/orchestrator.ts'
-import type {
-  AgentMode,
-  Conversation,
-  McpServerConfig,
-  McpTransport,
-  Protocol,
-  ProxyMode,
-  ReasoningEffort,
-  ReviewScope,
-  WorkScene,
+import {
+  formatPluginAppVersionRequirement,
+  type AgentMode,
+  type Conversation,
+  type McpServerConfig,
+  type McpTransport,
+  type Protocol,
+  type ProxyMode,
+  type ReasoningEffort,
+  type ReviewScope,
+  type WorkScene,
 } from '../shared/types.ts'
 import type { FleetWorkerSnapshot, ProjectPolicyConfig } from '../shared/studio_features.ts'
 
@@ -1703,13 +1704,23 @@ export async function handlePluginCommand(
     installed.find((p) => p.id === q || p.name.toLowerCase() === q.toLowerCase() || (p.displayName ?? '').toLowerCase() === q.toLowerCase())
 
   const unlockTarget = async (target: (typeof installed)[number], rawPwd?: string) => {
+    try {
+      runtime.plugins.assertAppVersionCompatible(target, target.displayName || target.name)
+    } catch (err) {
+      stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
+      return
+    }
+    if (!target.requiresUnlock) {
+      stderr.write(`Plugin "${target.displayName || target.name}" does not use an unlock password.\n`)
+      return
+    }
     let pwd = (rawPwd ?? '').trim()
     if (!pwd) {
       if (!isTty) {
         stderr.write('Usage: /plugin unlock <name|id> <password>\n')
         return
       }
-      pwd = (await ask(`Official unlock password for "${target.displayName || target.name}": `)).trim()
+      pwd = (await ask(`Official unlock password for "${target.displayName || target.name}": `, { secret: true })).trim()
       if (!pwd) return
     }
     const spinner = createSpinner({ stream: stderr, palette, enabled: isTty })
@@ -1772,8 +1783,10 @@ export async function handlePluginCommand(
     }
     for (const p of installed) {
       const lockState = p.requiresUnlock ? (p.unlocked ? ', unlocked' : ', locked') : ''
+      const compatReq = formatPluginAppVersionRequirement(p)
+      const compatTag = p.appVersionIncompatible && compatReq ? `, requires Atrium ${compatReq}` : ''
       stdout.write(
-        `  - ${p.displayName || p.name} [${p.enabled ? 'on' : 'off'}${lockState}, ${p.originLabel}] ${p.skillNames.length} skills · id=${p.id}\n`,
+        `  - ${p.displayName || p.name} [${p.enabled ? 'on' : 'off'}${lockState}${compatTag}, ${p.originLabel}] ${p.skillNames.length} skills · id=${p.id}\n`,
       )
     }
     return
@@ -1783,11 +1796,15 @@ export async function handlePluginCommand(
     title: 'Plugins',
     searchable: true,
     options: [
-      ...installed.map((p) => ({
-        value: p.id,
-        label: `${p.enabled ? '●' : '○'} ${p.displayName || p.name}${p.requiresUnlock && !p.unlocked ? ' [locked]' : ''}`,
-        hint: `${p.originLabel} · ${p.skillNames.length} skills · ${p.mcpServerIds.length} MCP`,
-      })),
+      ...installed.map((p) => {
+        const compatReq = formatPluginAppVersionRequirement(p)
+        const incompatBadge = p.appVersionIncompatible && compatReq ? ` [needs Atrium ${compatReq}]` : ''
+        return {
+          value: p.id,
+          label: `${p.enabled ? '●' : '○'} ${p.displayName || p.name}${p.requiresUnlock && !p.unlocked ? ' [locked]' : ''}${incompatBadge}`,
+          hint: `${p.originLabel} · ${p.skillNames.length} skills · ${p.mcpServerIds.length} MCP`,
+        }
+      }),
       { value: '__discover__', label: '+ Discover Claude Code / Codex / Workspace plugins', hint: 'Scan local configs' },
       { value: '__import__', label: '+ Import plugin from local folder or GitHub URL', hint: 'Folder path or owner/repo URL' },
     ],
@@ -2055,6 +2072,7 @@ export async function runPluginSubcommand(
   json: boolean,
   stdout: NodeJS.WritableStream,
   stderr: NodeJS.WritableStream,
+  opts?: { askSecret?: (question: string) => Promise<string> },
 ): Promise<number> {
   const sub = subArgs[0]?.toLowerCase() ?? 'list'
 
@@ -2067,7 +2085,7 @@ Commands:
   import <path-or-github-url> Import a plugin from a local directory or GitHub URL
   enable <name|id>            Enable an installed plugin
   disable <name|id>           Disable an installed plugin
-  unlock <name|id> <password> Unlock & enable a password-gated official plugin
+  unlock <name|id> [password] Unlock & enable a password-gated official plugin (asks, hidden, when omitted)
   remove <name|id>            Uninstall a plugin
 `)
     return 0
@@ -2085,7 +2103,9 @@ Commands:
     }
     for (const p of list) {
       const lockState = p.requiresUnlock ? (p.unlocked ? ', unlocked' : ', locked') : ''
-      stdout.write(`- ${p.displayName || p.name} [${p.enabled ? 'enabled' : 'disabled'}${lockState}, ${p.originLabel}] id=${p.id}\n`)
+      const compatReq = formatPluginAppVersionRequirement(p)
+      const compatTag = p.appVersionIncompatible && compatReq ? `, requires Atrium ${compatReq}` : ''
+      stdout.write(`- ${p.displayName || p.name} [${p.enabled ? 'enabled' : 'disabled'}${lockState}${compatTag}, ${p.originLabel}] id=${p.id}\n`)
     }
     return 0
   }
@@ -2144,9 +2164,18 @@ Commands:
   }
 
   if (sub === 'unlock') {
-    const password = subArgs.slice(2).join(' ').trim()
+    runtime.plugins.assertAppVersionCompatible(found, found.displayName || found.name)
+    if (!found.requiresUnlock) {
+      stderr.write(`Plugin "${found.displayName || found.name}" does not use an unlock password.\n`)
+      return 2
+    }
+    let password = subArgs.slice(2).join(' ').trim()
+    // Asking (masked) keeps the password out of the shell's own history file.
+    if (!password && opts?.askSecret) {
+      password = (await opts.askSecret(`Official unlock password for "${found.displayName || found.name}": `)).trim()
+    }
     if (!password) {
-      stderr.write('Usage: atrium plugin unlock <name|id> <password>\n')
+      stderr.write('Usage: atrium plugin unlock <name|id> [password]\n')
       return 2
     }
     const res = await runtime.account.unlockPlugin(found.id, password)

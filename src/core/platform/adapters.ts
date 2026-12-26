@@ -1,8 +1,9 @@
 // Local coding-agent discovery, CLI command builders, unified stream parsers, and process runner.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { normalizeReasoningEffort, type ReasoningEffort } from '../../shared/types.ts'
 import { netFetch } from '../net.ts'
@@ -204,19 +205,99 @@ export interface CustomAgentRecord {
   permissionMode: PlatformPermissionMode
 }
 
+const UNSAFE_CMD_METACHAR_RE = /[\r\n\0&|<>^%!`"]/
+
+export interface ParsedNodeCmdShim {
+  nodePath: string
+  nodeArgs: string[]
+  scriptPath: string
+  env?: Record<string, string>
+}
+
+/**
+ * Parses a Windows npm/pnpm/yarn `.cmd` shim to extract the underlying Node script
+ * (`.js`/`.mjs`/`.cjs`) so Atrium can invoke Node directly with `shell: false` instead
+ * of routing model-controlled argv through `cmd.exe /d /s /c`.
+ */
+export function parseNodeCmdShim(cmdPath: string): ParsedNodeCmdShim | null {
+  let content: string
+  try {
+    if (!existsSync(cmdPath)) return null
+    content = readFileSync(cmdPath, 'utf8')
+  } catch {
+    return null
+  }
+  if (!content || !/(?:_prog|node(?:\.exe)?)/i.test(content)) return null
+
+  const cmdDir = dirname(cmdPath)
+  const lines = content.split(/\r?\n/)
+  const invokeRe =
+    /(?:"%_prog%"|"(?:%dp0%|%~dp0)[\\/]?node\.exe"|\bnode(?:\.exe)?)\s+([^&\r\n]*?"([^"\r\n]+\.(?:c|m)?js)")\s+%\*/i
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = invokeRe.exec(lines[i]!)
+    if (!m) continue
+    const rawSegment = m[1]!
+    const rawScript = m[2]!.trim()
+    const rawFlags = rawSegment.slice(0, rawSegment.lastIndexOf(`"${rawScript}"`)).trim()
+
+    let resolvedScript: string
+    const dp0Match = /^(?:%dp0%|%~dp0)[\\/]?(.*)$/i.exec(rawScript)
+    if (dp0Match) {
+      resolvedScript = resolve(cmdDir, dp0Match[1]!.replace(/\\/g, '/'))
+    } else {
+      resolvedScript = resolve(cmdDir, rawScript.replace(/\\/g, '/'))
+    }
+    if (!existsSync(resolvedScript)) continue
+
+    const nodeArgs: string[] = []
+    if (rawFlags) {
+      for (const tok of rawFlags.split(/\s+/).filter(Boolean)) {
+        const cleanTok = tok.replace(/^"|"$/g, '')
+        if (!cleanTok || UNSAFE_CMD_METACHAR_RE.test(cleanTok)) return null
+        nodeArgs.push(cleanTok)
+      }
+    }
+
+    const localNode = join(cmdDir, 'node.exe')
+    if (existsSync(localNode)) {
+      return { nodePath: localNode, nodeArgs, scriptPath: resolvedScript }
+    }
+    const env = process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : undefined
+    return {
+      nodePath: process.execPath,
+      nodeArgs,
+      scriptPath: resolvedScript,
+      ...(env ? { env } : {}),
+    }
+  }
+  return null
+}
+
+function assertSafeCmdFallbackArgs(binaryPath: string, args: readonly string[]): void {
+  if (UNSAFE_CMD_METACHAR_RE.test(binaryPath)) {
+    throw new Error(`Refusing to execute Windows batch file with unsafe path characters: "${binaryPath}"`)
+  }
+  for (const arg of args) {
+    if (UNSAFE_CMD_METACHAR_RE.test(arg)) {
+      throw new Error(
+        `Refusing to pass shell metacharacters or control characters to non-Node Windows batch file "${binaryPath}".`,
+      )
+    }
+  }
+}
+
 export function resolveSpawnSpec(
   binaryPath: string,
   args: string[],
-): { command: string; args: string[] } {
-  if (process.platform === 'win32') {
+  platform: NodeJS.Platform = process.platform,
+): { command: string; args: string[]; env?: Record<string, string> } {
+  if (platform === 'win32') {
     const ext = extname(binaryPath).toLowerCase()
     if (ext === '.ps1') {
       const siblingCmd = binaryPath.slice(0, -4) + '.cmd'
       if (existsSync(siblingCmd)) {
-        return {
-          command: process.env.ComSpec || 'cmd.exe',
-          args: ['/d', '/s', '/c', siblingCmd, ...args],
-        }
+        return resolveSpawnSpec(siblingCmd, args, platform)
       }
       return {
         command: 'powershell.exe',
@@ -224,6 +305,15 @@ export function resolveSpawnSpec(
       }
     }
     if (ext === '.cmd' || ext === '.bat') {
+      const nodeShim = parseNodeCmdShim(binaryPath)
+      if (nodeShim) {
+        return {
+          command: nodeShim.nodePath,
+          args: [...nodeShim.nodeArgs, nodeShim.scriptPath, ...args],
+          ...(nodeShim.env ? { env: nodeShim.env } : {}),
+        }
+      }
+      assertSafeCmdFallbackArgs(binaryPath, args)
       return {
         command: process.env.ComSpec || 'cmd.exe',
         args: ['/d', '/s', '/c', binaryPath, ...args],
@@ -277,7 +367,13 @@ export function resolveBinaryPath(
 export function probeBinaryVersion(binaryPath: string, versionArgs: readonly string[] = ['--version']): Promise<string | undefined> {
   if (!versionArgs.length) return Promise.resolve(undefined)
   return new Promise((done) => {
-    const spec = resolveSpawnSpec(binaryPath, [...versionArgs])
+    let spec: { command: string; args: string[]; env?: Record<string, string> }
+    try {
+      spec = resolveSpawnSpec(binaryPath, [...versionArgs])
+    } catch {
+      done(undefined)
+      return
+    }
     let settled = false
     const finish = (val: string | undefined) => {
       if (settled) return
@@ -286,6 +382,8 @@ export function probeBinaryVersion(binaryPath: string, versionArgs: readonly str
       done(val)
     }
     const child = spawn(spec.command, spec.args, {
+      env: spec.env ? { ...process.env, ...spec.env } : process.env,
+      shell: false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -345,7 +443,13 @@ export function parseAgyModelsOutput(raw: string): PlatformModelOption[] {
 
 export function probeAgyModels(binaryPath: string): Promise<PlatformModelOption[]> {
   return new Promise((done) => {
-    const spec = resolveSpawnSpec(binaryPath, ['models'])
+    let spec: { command: string; args: string[]; env?: Record<string, string> }
+    try {
+      spec = resolveSpawnSpec(binaryPath, ['models'])
+    } catch {
+      done([])
+      return
+    }
     let settled = false
     const finish = (models: PlatformModelOption[]) => {
       if (settled) return
@@ -354,6 +458,8 @@ export function probeAgyModels(binaryPath: string): Promise<PlatformModelOption[
       done(models)
     }
     const child = spawn(spec.command, spec.args, {
+      env: spec.env ? { ...process.env, ...spec.env } : process.env,
+      shell: false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -1390,18 +1496,24 @@ export function buildAgentCommandSpec(input: BuildCommandSpecInput): AgentComman
     ? `${input.systemPrompt.trim()}\n\n---\n\n${input.prompt}`
     : input.prompt
 
+  const isNonNodeWinBatch =
+    process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(binaryPath) && !parseNodeCmdShim(binaryPath)
+
   switch (input.profile.kind) {
     case 'claude-code': {
       const args: string[] = ['-p', '--output-format', 'stream-json', '--verbose']
       if (input.resumeSessionId) args.push('--resume', input.resumeSessionId)
       if (input.mcpConfigPath) args.push('--mcp-config', input.mcpConfigPath)
-      if (input.systemPrompt?.trim()) args.push('--append-system-prompt', input.systemPrompt.trim())
+      const foldSystemToStdin = Boolean(input.systemPrompt?.trim() && isNonNodeWinBatch)
+      if (input.systemPrompt?.trim() && !foldSystemToStdin) {
+        args.push('--append-system-prompt', input.systemPrompt.trim())
+      }
       if (model) args.push('--model', model)
       if (effort && effort !== 'auto') args.push('--effort', effort)
       if (input.permissionMode === 'plan') args.push('--permission-mode', 'plan')
       else if (input.permissionMode === 'accept_edits') args.push('--permission-mode', 'acceptEdits')
       else args.push('--dangerously-skip-permissions')
-      return { binaryPath, args, stdinText: input.prompt }
+      return { binaryPath, args, stdinText: foldSystemToStdin ? combinedPrompt : input.prompt }
     }
 
     case 'agy': {
@@ -1484,7 +1596,7 @@ export function buildAgentCommandSpec(input: BuildCommandSpecInput): AgentComman
         else if (input.permissionMode === 'full_auto') args.push('--yes')
       }
       const sendPromptOnly = Boolean(input.resumeSessionId && input.profile.supportsResume)
-      if (!sendPromptOnly && input.systemPrompt?.trim() && input.profile.supportsStreamJson) {
+      if (!sendPromptOnly && input.systemPrompt?.trim() && input.profile.supportsStreamJson && !isNonNodeWinBatch) {
         args.push('--append-system-prompt', input.systemPrompt.trim())
         return { binaryPath, args, stdinText: input.prompt }
       }
@@ -1915,7 +2027,48 @@ export function runExternalCliAgent(opts: RunExternalAgentOptions): Promise<RunE
     mcpStdioScriptPath: opts.mcpStdioScriptPath,
     taskId: opts.taskId,
   })
-  const spawnSpec = resolveSpawnSpec(cmdSpec.binaryPath, cmdSpec.args)
+
+  // For CLIs like aider that take prompts on argv, spill large or untrusted multi-line/metachar
+  // prompts into a temporary `--message-file` instead of passing them on the command line.
+  const tempFiles: string[] = []
+  const effectiveArgs = [...cmdSpec.args]
+  if (opts.profile.kind === 'aider') {
+    const msgIdx = effectiveArgs.indexOf('--message')
+    if (msgIdx >= 0 && typeof effectiveArgs[msgIdx + 1] === 'string') {
+      const msgVal = effectiveArgs[msgIdx + 1]!
+      if (msgVal.length > 512 || UNSAFE_CMD_METACHAR_RE.test(msgVal)) {
+        const tmpPromptPath = join(tmpdir(), `atrium-aider-msg-${process.pid}-${randomBytes(6).toString('hex')}.txt`)
+        writeFileSync(tmpPromptPath, msgVal, 'utf8')
+        tempFiles.push(tmpPromptPath)
+        effectiveArgs[msgIdx] = '--message-file'
+        effectiveArgs[msgIdx + 1] = tmpPromptPath
+      }
+    }
+  }
+
+  const cleanupTempFiles = () => {
+    for (const p of tempFiles.splice(0)) {
+      try {
+        rmSync(p, { force: true })
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  let spawnSpec: { command: string; args: string[]; env?: Record<string, string> }
+  try {
+    spawnSpec = resolveSpawnSpec(cmdSpec.binaryPath, effectiveArgs)
+  } catch (err) {
+    cleanupTempFiles()
+    return Promise.resolve({
+      output: '',
+      thinking: '',
+      nativeSessionId: opts.resumeSessionId,
+      exitCode: null,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
 
   return new Promise((done) => {
     let settled = false
@@ -1933,6 +2086,7 @@ export function runExternalCliAgent(opts: RunExternalAgentOptions): Promise<RunE
       settled = true
       clearTimeout(timer)
       opts.signal.removeEventListener('abort', onAbort)
+      cleanupTempFiles()
       done(res)
     }
 
@@ -1958,7 +2112,8 @@ export function runExternalCliAgent(opts: RunExternalAgentOptions): Promise<RunE
 
     const child = spawn(spawnSpec.command, spawnSpec.args, {
       cwd: opts.cwd,
-      env: { ...process.env, ...(opts.env ?? {}) },
+      env: { ...process.env, ...(spawnSpec.env ?? {}), ...(opts.env ?? {}) },
+      shell: false,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     })

@@ -12,9 +12,14 @@ import {
   type ProviderDraft,
 } from '../shared/types.ts'
 import { normalizeOrchestratorMaxHandoffs, ORCHESTRATOR_DEFAULT_MAX_HANDOFFS } from '../shared/orchestrator.ts'
+import { tr } from './locale.ts'
 import { configureNetwork } from './net.ts'
 import { getSecret, secretKey, setSecret } from './secrets.ts'
 import { newId, readJson, removeFile, writeJson } from './store.ts'
+
+export function providerNotFoundMessage(): string {
+  return tr('未找到指定的模型供应商。', 'That model provider was not found.')
+}
 
 export const DEFAULT_SETTINGS: AppSettings = {
   locale: 'system',
@@ -282,7 +287,10 @@ export class SettingsStore {
       next.quickEntryShortcut = patch.quickEntryShortcut.trim()
     }
     if (patch.voiceMode !== undefined) {
-      next.voiceMode = patch.voiceMode === 'whisper' || patch.voiceMode === 'system' ? patch.voiceMode : 'auto'
+      next.voiceMode =
+        patch.voiceMode === 'whisper' || patch.voiceMode === 'multimodal' || patch.voiceMode === 'system'
+          ? patch.voiceMode
+          : 'auto'
     }
     if (patch.voiceEndpoint !== undefined) {
       next.voiceEndpoint = patch.voiceEndpoint.trim().replace(/\/+$/, '') || undefined
@@ -477,9 +485,9 @@ export class SettingsStore {
     model: string,
   ): Promise<{ providers: ProviderConfig[]; settings: AppSettings }> {
     const existing = this.providers.find((p) => p.id === providerId)
-    if (!existing) throw new Error('未找到指定的模型供应商。')
+    if (!existing) throw new Error(providerNotFoundMessage())
     const cleanModel = model.trim()
-    if (!cleanModel) throw new Error('模型名称不能为空。')
+    if (!cleanModel) throw new Error(tr('模型名称不能为空。', 'The model name is required.'))
     const prevModels = normalizeProviderModels(existing.model, existing.models)
     const models = prevModels.includes(cleanModel) ? prevModels : [...prevModels, cleanModel]
     const updated: ProviderRecord = { ...existing, model: cleanModel, models }
@@ -491,7 +499,7 @@ export class SettingsStore {
 
   async mergeProviderModels(providerId: string, discovered: readonly string[]): Promise<ProviderConfig> {
     const existing = this.providers.find((p) => p.id === providerId)
-    if (!existing) throw new Error('未找到指定的模型供应商。')
+    if (!existing) throw new Error(providerNotFoundMessage())
     const models = normalizeProviderModels(existing.model, [...(existing.models ?? []), ...discovered])
     const updated: ProviderRecord = { ...existing, models }
     this.providers = this.providers.map((p) => (p.id === providerId ? updated : p))
@@ -505,10 +513,10 @@ export class SettingsStore {
     activeModel?: string,
   ): Promise<ProviderConfig> {
     const existing = this.providers.find((p) => p.id === providerId)
-    if (!existing) throw new Error('未找到指定的模型供应商。')
+    if (!existing) throw new Error(providerNotFoundMessage())
     const preferred = (activeModel ?? existing.model ?? '').trim()
     const cleanList = normalizeProviderModels('', selectedModels)
-    if (cleanList.length === 0) throw new Error('请至少选择一个模型。')
+    if (cleanList.length === 0) throw new Error(tr('请至少选择一个模型。', 'Select at least one model.'))
     const nextActive = preferred && cleanList.includes(preferred) ? preferred : cleanList[0]!
     const updated: ProviderRecord = { ...existing, model: nextActive, models: cleanList }
     this.providers = this.providers.map((p) => (p.id === providerId ? updated : p))

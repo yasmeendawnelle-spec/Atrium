@@ -1,8 +1,139 @@
 const CORS_HEADERS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
-  'access-control-allow-headers': 'authorization, content-type',
+  'access-control-allow-headers': 'authorization, content-type, x-atrium-version',
   'access-control-max-age': '86400',
+}
+
+/** First Atrium version that sends `X-Atrium-Version` and enforces client-side `minAppVersion` gates. */
+const VERSION_HEADER_INTRODUCED_IN = '1.3.2'
+const SEMVER_RE = /^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
+
+export function normalizeAppVersion(raw) {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim().replace(/^(?:>=|<=|==|[>^~=])\s*/, '').trim()
+  if (!trimmed || trimmed.length > 40) return undefined
+  const m = SEMVER_RE.exec(trimmed)
+  if (!m) return undefined
+  const major = Number(m[1])
+  const minor = Number(m[2])
+  const patch = m[3] !== undefined ? Number(m[3]) : 0
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return undefined
+  return `${major}.${minor}.${patch}${m[4] ? `-${m[4]}` : ''}`
+}
+
+function extractManifestAppVersionBounds(manifest) {
+  if (!manifest || typeof manifest !== 'object') return {}
+  let minAppVersion = normalizeAppVersion(manifest.minAppVersion ?? manifest.minAtriumVersion)
+  let maxAppVersion = normalizeAppVersion(manifest.maxAppVersion ?? manifest.maxAtriumVersion)
+  if (manifest.engines && typeof manifest.engines === 'object' && !Array.isArray(manifest.engines)) {
+    const spec = manifest.engines.atrium
+    if (typeof spec === 'string' && spec.trim()) {
+      for (const tok of spec.trim().split(/[\s,]+/).filter(Boolean)) {
+        if (tok.startsWith('<=') || tok.startsWith('<')) {
+          if (!maxAppVersion) maxAppVersion = normalizeAppVersion(tok)
+        } else if (!minAppVersion) {
+          minAppVersion = normalizeAppVersion(tok)
+        }
+      }
+    }
+  }
+  return {
+    ...(minAppVersion ? { minAppVersion } : {}),
+    ...(maxAppVersion ? { maxAppVersion } : {}),
+  }
+}
+
+export function compareSemver(a, b) {
+  const normA = normalizeAppVersion(a)
+  const normB = normalizeAppVersion(b)
+  if (!normA || !normB) return String(a).localeCompare(String(b))
+  const ma = SEMVER_RE.exec(normA)
+  const mb = SEMVER_RE.exec(normB)
+  for (const idx of [1, 2, 3]) {
+    const da = Number(ma[idx] ?? 0)
+    const db = Number(mb[idx] ?? 0)
+    if (da !== db) return da < db ? -1 : 1
+  }
+  const preA = ma[4]
+  const preB = mb[4]
+  if (!preA && !preB) return 0
+  if (!preA) return 1
+  if (!preB) return -1
+  const idsA = preA.split('.')
+  const idsB = preB.split('.')
+  const len = Math.max(idsA.length, idsB.length)
+  for (let i = 0; i < len; i++) {
+    const ia = idsA[i]
+    const ib = idsB[i]
+    if (ia === undefined) return -1
+    if (ib === undefined) return 1
+    const numA = /^\d+$/.test(ia)
+    const numB = /^\d+$/.test(ib)
+    if (numA && numB) {
+      const na = Number(ia)
+      const nb = Number(ib)
+      if (na !== nb) return na < nb ? -1 : 1
+    } else if (numA !== numB) {
+      return numA ? -1 : 1
+    } else if (ia !== ib) {
+      return ia < ib ? -1 : 1
+    }
+  }
+  return 0
+}
+
+function checkDownloadAppVersion(plugin, request, url) {
+  const minVer = normalizeAppVersion(plugin?.minAppVersion)
+  const maxVer = normalizeAppVersion(plugin?.maxAppVersion)
+  if (!minVer && !maxVer) return null
+
+  const rawClientVer = request.headers.get('x-atrium-version') || url.searchParams.get('appVersion') || ''
+  const clientVer = normalizeAppVersion(rawClientVer)
+  const label = plugin.displayName || plugin.name || plugin.id
+
+  if (clientVer) {
+    if (minVer && compareSemver(clientVer, minVer) < 0) {
+      return jsonResponse(
+        {
+          error: `插件「${label}」需要 Atrium v${minVer} 及以上版本（当前为 v${clientVer}），请先更新 Atrium 客户端后再下载安装。`,
+          code: 'APP_VERSION_INCOMPATIBLE',
+          minAppVersion: minVer,
+          ...(maxVer ? { maxAppVersion: maxVer } : {}),
+          currentAppVersion: clientVer,
+        },
+        426,
+      )
+    }
+    if (maxVer && compareSemver(clientVer, maxVer) > 0) {
+      return jsonResponse(
+        {
+          error: `插件「${label}」最高仅兼容 Atrium v${maxVer}（当前为 v${clientVer}）。`,
+          code: 'APP_VERSION_INCOMPATIBLE',
+          ...(minVer ? { minAppVersion: minVer } : {}),
+          maxAppVersion: maxVer,
+          currentAppVersion: clientVer,
+        },
+        426,
+      )
+    }
+    return null
+  }
+
+  // Legacy clients (<= 1.3.1) omit X-Atrium-Version and call GET /api/market/plugins/:id directly to install.
+  // Block downloads for plugins requiring >= 1.3.2 when the client omits its version header.
+  if (minVer && compareSemver(minVer, VERSION_HEADER_INTRODUCED_IN) >= 0) {
+    return jsonResponse(
+      {
+        error: `插件「${label}」需要 Atrium v${minVer} 及以上版本，请先更新 Atrium 客户端后再下载安装。`,
+        code: 'APP_VERSION_REQUIRED',
+        minAppVersion: minVer,
+        ...(maxVer ? { maxAppVersion: maxVer } : {}),
+      },
+      426,
+    )
+  }
+  return null
 }
 
 const CATALOG_KEY = 'catalog:index'
@@ -10,7 +141,11 @@ const GITHUB_CONTRIBUTORS_CACHE_KEY = 'cache:github-contributors'
 const CONTRIBUTORS_CACHE_TTL_MS = 10 * 60 * 1000
 const REPO_PLUGINS_CACHE_KEY = 'cache:repo-official-plugins'
 const REPO_PLUGINS_CACHE_TTL_MS = 30 * 60 * 1000
+const INSTALL_COUNT_PREFIX = 'installs:'
 const REPO_INSTALL_COUNT_PREFIX = 'repo-installs:'
+const INSTALL_PING_RATE_PREFIX = 'ratelimit:install-ping:'
+const DEFAULT_INSTALL_PING_WINDOW_MS = 60 * 1000
+const DEFAULT_INSTALL_PING_MAX = 10
 const MAX_BUNDLE_FILES = 100
 const MAX_SINGLE_FILE_BYTES = 512 * 1024
 const MAX_TOTAL_BUNDLE_BYTES = 2 * 1024 * 1024
@@ -22,15 +157,78 @@ const PLUGIN_MANIFEST_SET = new Set([
 ])
 const MCP_FILE_SET = new Set(['.mcp.json', 'mcp.json', 'mcp_config.json'])
 
-function jsonResponse(payload, status = 200) {
+function jsonResponse(payload, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(payload), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
       ...CORS_HEADERS,
+      ...extraHeaders,
     },
   })
+}
+
+function safeDecodePathSegment(raw) {
+  if (typeof raw !== 'string' || !raw) return null
+  try {
+    const decoded = decodeURIComponent(raw)
+    return decoded || null
+  } catch {
+    return null
+  }
+}
+
+export function serializePublicPlugin(plugin) {
+  if (!plugin || typeof plugin !== 'object') return plugin
+  const { reviewedBy: _reviewedBy, ...rest } = plugin
+  if (rest.author && typeof rest.author === 'object') {
+    const { email: _email, ...publicAuthor } = rest.author
+    return { ...rest, author: publicAuthor }
+  }
+  return rest
+}
+
+function stripReviewerPii(plugin) {
+  if (!plugin || typeof plugin !== 'object') return plugin
+  const { reviewedBy: _reviewedBy, ...rest } = plugin
+  return rest
+}
+
+function getClientIp(request) {
+  const cfIp = request.headers.get('cf-connecting-ip')?.trim()
+  const raw = cfIp || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown'
+  const clean = raw.replace(/[^a-zA-Z0-9.:_-]/g, '').slice(0, 64)
+  return clean || 'unknown'
+}
+
+async function checkInstallPingRateLimit(store, ip, now, opts = {}) {
+  const windowMs =
+    typeof opts.installPingWindowMs === 'number' && opts.installPingWindowMs > 0
+      ? opts.installPingWindowMs
+      : DEFAULT_INSTALL_PING_WINDOW_MS
+  const maxPerWindow =
+    typeof opts.installPingLimit === 'number' && opts.installPingLimit > 0
+      ? Math.floor(opts.installPingLimit)
+      : DEFAULT_INSTALL_PING_MAX
+  const key = `${INSTALL_PING_RATE_PREFIX}${ip}`
+  const existing = await store.getJson(key).catch(() => null)
+  if (
+    existing &&
+    typeof existing === 'object' &&
+    typeof existing.windowStart === 'number' &&
+    typeof existing.count === 'number' &&
+    now - existing.windowStart < windowMs
+  ) {
+    if (existing.count >= maxPerWindow) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((windowMs - (now - existing.windowStart)) / 1000))
+      return { allowed: false, retryAfterSeconds }
+    }
+    await store.putJson(key, { windowStart: existing.windowStart, count: existing.count + 1 }).catch(() => undefined)
+    return { allowed: true }
+  }
+  await store.putJson(key, { windowStart: now, count: 1 }).catch(() => undefined)
+  return { allowed: true }
 }
 
 export function parseEmailSet(raw) {
@@ -63,8 +261,17 @@ export function validateAvatar(raw) {
   if (typeof raw !== 'string') return null
   const clean = raw.trim()
   if (!clean || clean.length > MAX_AVATAR_CHARS) return null
-  if (/^https?:\/\/[^\s"'<>]+$/i.test(clean)) return clean
-  if (/^data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=]+$/i.test(clean)) {
+  if (/^https?:\/\/[^\s"'<>]+$/i.test(clean)) {
+    try {
+      const parsed = new URL(clean)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return clean
+    } catch {
+      return null
+    }
+    return null
+  }
+  // Allow only raster base64 image data URLs; reject SVG (image/svg+xml) to prevent stored XSS.
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(clean)) {
     return clean
   }
   return null
@@ -80,7 +287,9 @@ function slugify(raw) {
   return clean || 'plugin'
 }
 
-const KNOWN_PLUGIN_FEATURES = new Set(['usage-telemetry', 'deepseek-unfiltered'])
+const KNOWN_PLUGIN_FEATURES = new Set(['usage-telemetry', 'deepseek-unfiltered', 'live', 'skydive-live'])
+// Features that unlock password-gated, billed Atrium Cloud models: only official listings may declare them.
+const OFFICIAL_ONLY_FEATURES = new Set(['deepseek-unfiltered'])
 
 function sanitizePluginFeatures(raw) {
   if (!Array.isArray(raw)) return []
@@ -119,6 +328,8 @@ export function summarizeBundleFiles(files) {
   let hasTheme = false
   let hasBootAnimation = false
   let requiresUnlock = false
+  let minAppVersion
+  let maxAppVersion
   let totalBytes = 0
 
   for (const file of files) {
@@ -181,6 +392,13 @@ export function summarizeBundleFiles(files) {
         for (const modelId of sanitizeUnlockModels(manifest?.unlockModels)) {
           unlockModelSet.add(modelId)
         }
+        const bounds = extractManifestAppVersionBounds(manifest)
+        if (bounds.minAppVersion && (!minAppVersion || compareSemver(bounds.minAppVersion, minAppVersion) > 0)) {
+          minAppVersion = bounds.minAppVersion
+        }
+        if (bounds.maxAppVersion && (!maxAppVersion || compareSemver(bounds.maxAppVersion, maxAppVersion) < 0)) {
+          maxAppVersion = bounds.maxAppVersion
+        }
         if (manifest?.mcpServers && typeof manifest.mcpServers === 'object') {
           mcpCount += Object.keys(manifest.mcpServers).length
         }
@@ -202,6 +420,8 @@ export function summarizeBundleFiles(files) {
     features: Array.from(featureSet),
     requiresUnlock,
     unlockModels: Array.from(unlockModelSet),
+    ...(minAppVersion ? { minAppVersion } : {}),
+    ...(maxAppVersion ? { maxAppVersion } : {}),
     fileCount: files.length,
     totalBytes,
   }
@@ -525,6 +745,9 @@ async function loadRepoOfficialPlugins(store, opts = {}, ghContributors = null) 
           : undefined
       const version =
         typeof manifest.version === 'string' && manifest.version.trim() ? manifest.version.trim().slice(0, 32) : '1.0.0'
+      const manifestBounds = extractManifestAppVersionBounds(manifest)
+      const minAppVersion = manifestBounds.minAppVersion || summary.minAppVersion
+      const maxAppVersion = manifestBounds.maxAppVersion || summary.maxAppVersion
       const description =
         typeof manifest.description === 'string' && manifest.description.trim()
           ? manifest.description.trim().slice(0, 1200)
@@ -578,6 +801,8 @@ async function loadRepoOfficialPlugins(store, opts = {}, ghContributors = null) 
           name,
           ...(displayName ? { displayName } : {}),
           version,
+          ...(minAppVersion ? { minAppVersion } : {}),
+          ...(maxAppVersion ? { maxAppVersion } : {}),
           description,
           ...(typeof manifest.category === 'string' && manifest.category.trim()
             ? { category: manifest.category.trim().slice(0, 32) }
@@ -631,12 +856,27 @@ async function loadRepoOfficialPlugins(store, opts = {}, ghContributors = null) 
   }
 }
 
-async function hydrateRepoInstallCount(store, plugin) {
-  const count = await store.getJson(`${REPO_INSTALL_COUNT_PREFIX}${plugin.id}`).catch(() => null)
-  if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
-    return { ...plugin, installCount: count }
+async function readShardedInstallCount(store, id) {
+  const sharded = await store.getJson(`${INSTALL_COUNT_PREFIX}${id}`).catch(() => null)
+  if (typeof sharded === 'number' && Number.isFinite(sharded) && sharded >= 0) {
+    return Math.floor(sharded)
   }
-  return plugin
+  const legacyRepo = await store.getJson(`${REPO_INSTALL_COUNT_PREFIX}${id}`).catch(() => null)
+  if (typeof legacyRepo === 'number' && Number.isFinite(legacyRepo) && legacyRepo >= 0) {
+    return Math.floor(legacyRepo)
+  }
+  return null
+}
+
+async function hydrateInstallCount(store, plugin) {
+  const base =
+    typeof plugin?.installCount === 'number' && Number.isFinite(plugin.installCount) && plugin.installCount > 0
+      ? Math.floor(plugin.installCount)
+      : 0
+  const sharded = await readShardedInstallCount(store, plugin.id)
+  const merged = sharded !== null ? Math.max(base, sharded) : base
+  if (merged === plugin.installCount) return plugin
+  return { ...plugin, installCount: merged }
 }
 
 async function loadMergedCatalog(store, opts = {}, ghContributors = null) {
@@ -644,10 +884,11 @@ async function loadMergedCatalog(store, opts = {}, ghContributors = null) {
     loadCatalog(store),
     loadRepoOfficialPlugins(store, opts, ghContributors),
   ])
-  const manualIds = new Set(manualItems.map((i) => i.id))
-  const missingRepo = repoEntries.filter((e) => e?.plugin?.id && !manualIds.has(e.plugin.id))
-  const hydratedRepo = await Promise.all(missingRepo.map((e) => hydrateRepoInstallCount(store, e.plugin)))
-  return [...manualItems, ...hydratedRepo]
+  // Official plugins from the repository always take precedence over KV catalog entries with the same id.
+  const repoPlugins = repoEntries.map((e) => e?.plugin).filter((p) => Boolean(p?.id))
+  const repoIds = new Set(repoPlugins.map((p) => p.id))
+  const nonShadowedManual = manualItems.filter((i) => i?.id && !repoIds.has(i.id))
+  return Promise.all([...repoPlugins, ...nonShadowedManual].map((p) => hydrateInstallCount(store, p)))
 }
 
 export async function handleMarketRequest(request, store, opts = {}) {
@@ -708,11 +949,11 @@ export async function handleMarketRequest(request, store, opts = {}) {
     const approved = sortNewestFirst((await loadMergedCatalog(store, opts)).filter((i) => i.status === 'approved'))
     const official =
       !section || section === 'official'
-        ? approved.filter((i) => i.section === 'official' && matchesQuery(i, q))
+        ? approved.filter((i) => i.section === 'official' && matchesQuery(i, q)).map(serializePublicPlugin)
         : []
     const community =
       !section || section === 'community'
-        ? approved.filter((i) => i.section !== 'official' && matchesQuery(i, q))
+        ? approved.filter((i) => i.section !== 'official' && matchesQuery(i, q)).map(serializePublicPlugin)
         : []
     return jsonResponse({ official, community })
   }
@@ -720,9 +961,10 @@ export async function handleMarketRequest(request, store, opts = {}) {
   if (request.method === 'GET' && path === '/api/market/my-submissions') {
     const user = await verifyUser(request, store, opts)
     if (!user) return jsonResponse({ error: 'Authentication required.' }, 401)
-    const items = sortNewestFirst(
+    const mine = sortNewestFirst(
       (await loadCatalog(store)).filter((i) => i.author?.email?.toLowerCase() === user.email),
     )
+    const items = await Promise.all(mine.map((item) => hydrateInstallCount(store, item).then(stripReviewerPii)))
     return jsonResponse({ items })
   }
 
@@ -730,7 +972,7 @@ export async function handleMarketRequest(request, store, opts = {}) {
     const user = await verifyUser(request, store, opts)
     if (!user) return jsonResponse({ error: 'Authentication required.' }, 401)
     if (!user.isReviewer) return jsonResponse({ error: 'Reviewer permission required.' }, 403)
-    const all = sortNewestFirst(await loadCatalog(store))
+    const all = await Promise.all(sortNewestFirst(await loadCatalog(store)).map((item) => hydrateInstallCount(store, item)))
     return jsonResponse({
       pending: all.filter((i) => i.status === 'pending'),
       approved: all.filter((i) => i.status === 'approved'),
@@ -740,52 +982,88 @@ export async function handleMarketRequest(request, store, opts = {}) {
 
   const pingMatch = /^\/api\/market\/plugins\/([^/]+)\/install-ping$/.exec(path)
   if (request.method === 'POST' && pingMatch) {
-    const id = decodeURIComponent(pingMatch[1])
-    const items = await loadCatalog(store)
-    const idx = items.findIndex((i) => i.id === id)
-    if (idx !== -1) {
-      if (items[idx].status !== 'approved') return jsonResponse({ error: 'Plugin is not published.' }, 403)
-      const updated = { ...items[idx], installCount: Number(items[idx].installCount || 0) + 1 }
-      items[idx] = updated
-      await saveCatalog(store, items)
-      return jsonResponse({ ok: true, installCount: updated.installCount })
+    const id = safeDecodePathSegment(pingMatch[1])
+    if (!id || id.length > 96) {
+      return jsonResponse({ error: 'Invalid URL-encoded plugin identifier.' }, 400)
     }
+
     const repoEntries = await loadRepoOfficialPlugins(store, opts)
     const repoMatch = repoEntries.find((e) => e?.plugin?.id === id)
-    if (!repoMatch) return jsonResponse({ error: 'Plugin not found.' }, 404)
-    const prevCount = Number(await store.getJson(`${REPO_INSTALL_COUNT_PREFIX}${id}`).catch(() => 0)) || 0
+    let targetPlugin = repoMatch?.plugin ?? null
+
+    if (!targetPlugin) {
+      const items = await loadCatalog(store)
+      const catalogMatch = items.find((i) => i.id === id)
+      if (!catalogMatch) return jsonResponse({ error: 'Plugin not found.' }, 404)
+      if (catalogMatch.status !== 'approved') return jsonResponse({ error: 'Plugin is not published.' }, 403)
+      targetPlugin = catalogMatch
+    }
+
+    const rate = await checkInstallPingRateLimit(store, getClientIp(request), nowFn(), opts)
+    if (!rate.allowed) {
+      return jsonResponse(
+        { error: 'Too many install pings. Please try again later.' },
+        429,
+        { 'retry-after': String(rate.retryAfterSeconds) },
+      )
+    }
+
+    const baseCount =
+      typeof targetPlugin.installCount === 'number' && Number.isFinite(targetPlugin.installCount) && targetPlugin.installCount > 0
+        ? Math.floor(targetPlugin.installCount)
+        : 0
+    const existingSharded = await readShardedInstallCount(store, id)
+    const prevCount = existingSharded !== null ? Math.max(baseCount, existingSharded) : baseCount
     const nextCount = prevCount + 1
-    await store.putJson(`${REPO_INSTALL_COUNT_PREFIX}${id}`, nextCount)
+    // Store install counts in per-plugin sharded KV keys so unauthenticated pings never clobber catalog:index.
+    await store.putJson(`${INSTALL_COUNT_PREFIX}${id}`, nextCount)
     return jsonResponse({ ok: true, installCount: nextCount })
   }
 
   const pluginMatch = /^\/api\/market\/plugins\/([^/]+)$/.exec(path)
   if (request.method === 'GET' && pluginMatch) {
-    const id = decodeURIComponent(pluginMatch[1])
+    const id = safeDecodePathSegment(pluginMatch[1])
+    if (!id) return jsonResponse({ error: 'Invalid URL-encoded plugin identifier.' }, 400)
+    // An official plugin from the repository always wins over a catalog entry with the same id.
+    const officialEntry = (await loadRepoOfficialPlugins(store, opts)).find((e) => e?.plugin?.id === id)
+    if (officialEntry) {
+      const versionBlock = checkDownloadAppVersion(officialEntry.plugin, request, url)
+      if (versionBlock) return versionBlock
+      return jsonResponse({
+        plugin: serializePublicPlugin(await hydrateInstallCount(store, officialEntry.plugin)),
+        files: officialEntry.files,
+      })
+    }
     const items = await loadCatalog(store)
     const plugin = items.find((i) => i.id === id)
     if (plugin) {
+      let verifiedUser = null
       if (plugin.status !== 'approved') {
-        const user = await verifyUser(request, store, opts)
-        if (!user) return jsonResponse({ error: 'Authentication required.' }, 401)
-        const isAuthor = plugin.author?.email?.toLowerCase() === user.email
-        if (!isAuthor && !user.isReviewer) {
+        verifiedUser = await verifyUser(request, store, opts)
+        if (!verifiedUser) return jsonResponse({ error: 'Authentication required.' }, 401)
+        const isAuthor = plugin.author?.email?.toLowerCase() === verifiedUser.email
+        if (!isAuthor && !verifiedUser.isReviewer) {
           return jsonResponse({ error: 'Not authorized to inspect unapproved plugin.' }, 403)
         }
       }
+      if (plugin.status === 'approved' || url.searchParams.get('intent') === 'install') {
+        const versionBlock = checkDownloadAppVersion(plugin, request, url)
+        if (versionBlock) return versionBlock
+      }
+      const hydrated = await hydrateInstallCount(store, plugin)
+      const serialized =
+        plugin.status === 'approved'
+          ? serializePublicPlugin(hydrated)
+          : verifiedUser?.isReviewer
+            ? hydrated
+            : stripReviewerPii(hydrated)
       const bundle = plugin.submissionKind === 'bundle' ? await store.getJson(`bundle:${plugin.id}`) : null
       return jsonResponse({
-        plugin,
+        plugin: serialized,
         ...(Array.isArray(bundle?.files) ? { files: bundle.files } : {}),
       })
     }
-    const repoEntries = await loadRepoOfficialPlugins(store, opts)
-    const repoEntry = repoEntries.find((e) => e?.plugin?.id === id)
-    if (!repoEntry) return jsonResponse({ error: 'Plugin not found.' }, 404)
-    return jsonResponse({
-      plugin: await hydrateRepoInstallCount(store, repoEntry.plugin),
-      files: repoEntry.files,
-    })
+    return jsonResponse({ error: 'Plugin not found.' }, 404)
   }
 
   if (request.method === 'POST' && path === '/api/market/plugins') {
@@ -802,6 +1080,16 @@ export async function handleMarketRequest(request, store, opts = {}) {
     const name = typeof body.name === 'string' ? body.name.trim() : ''
     const displayName = typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : undefined
     const version = typeof body.version === 'string' && body.version.trim() ? body.version.trim().slice(0, 32) : '1.0.0'
+    const rawMinAppVersion = typeof body.minAppVersion === 'string' ? body.minAppVersion.trim() : ''
+    const rawMaxAppVersion = typeof body.maxAppVersion === 'string' ? body.maxAppVersion.trim() : ''
+    const bodyMinAppVersion = rawMinAppVersion ? normalizeAppVersion(rawMinAppVersion) : undefined
+    const bodyMaxAppVersion = rawMaxAppVersion ? normalizeAppVersion(rawMaxAppVersion) : undefined
+    if (rawMinAppVersion && !bodyMinAppVersion) {
+      return jsonResponse({ error: 'Invalid minAppVersion format (expected semver like 1.3.1).' }, 400)
+    }
+    if (rawMaxAppVersion && !bodyMaxAppVersion) {
+      return jsonResponse({ error: 'Invalid maxAppVersion format (expected semver like 2.0.0).' }, 400)
+    }
     const description = typeof body.description === 'string' ? body.description.trim() : ''
     const submissionKind = body.submissionKind === 'github' ? 'github' : body.submissionKind === 'bundle' ? 'bundle' : null
 
@@ -878,12 +1166,36 @@ export async function handleMarketRequest(request, store, opts = {}) {
       summary = summarizeBundleFiles(sanitizedFiles)
     }
 
+    if (targetSection !== 'official') {
+      summary = {
+        ...summary,
+        features: summary.features.filter((f) => !OFFICIAL_ONLY_FEATURES.has(f)),
+        requiresUnlock: false,
+        unlockModels: [],
+      }
+    }
+
+    let minAppVersion = bodyMinAppVersion
+    if (summary.minAppVersion && (!minAppVersion || compareSemver(summary.minAppVersion, minAppVersion) > 0)) {
+      minAppVersion = summary.minAppVersion
+    }
+    let maxAppVersion = bodyMaxAppVersion
+    if (summary.maxAppVersion && (!maxAppVersion || compareSemver(summary.maxAppVersion, maxAppVersion) < 0)) {
+      maxAppVersion = summary.maxAppVersion
+    }
+    if (minAppVersion && maxAppVersion && compareSemver(minAppVersion, maxAppVersion) > 0) {
+      return jsonResponse({ error: 'minAppVersion cannot be greater than maxAppVersion.' }, 400)
+    }
+
     const now = nowFn()
     const items = await loadCatalog(store)
+    // Ids of official plugins published from the repository are reserved, so a submission can never
+    // take (and shadow) one of them.
+    const repoIds = new Set((await loadRepoOfficialPlugins(store, opts)).map((e) => e?.plugin?.id).filter(Boolean))
     const baseId = slugify(name)
     let id = baseId
     let suffix = 2
-    while (items.some((i) => i.id === id)) {
+    while (items.some((i) => i.id === id) || repoIds.has(id)) {
       id = `${baseId}-${suffix++}`
     }
 
@@ -896,6 +1208,8 @@ export async function handleMarketRequest(request, store, opts = {}) {
       name,
       ...(displayName ? { displayName } : {}),
       version,
+      ...(minAppVersion ? { minAppVersion } : {}),
+      ...(maxAppVersion ? { maxAppVersion } : {}),
       description,
       ...(typeof body.category === 'string' && body.category.trim() ? { category: body.category.trim().slice(0, 32) } : {}),
       tags: sanitizeTags(body.tags),
@@ -942,7 +1256,8 @@ export async function handleMarketRequest(request, store, opts = {}) {
     if (!user) return jsonResponse({ error: 'Authentication required.' }, 401)
     if (!user.isReviewer) return jsonResponse({ error: 'Reviewer permission required.' }, 403)
 
-    const id = decodeURIComponent(reviewMatch[1])
+    const id = safeDecodePathSegment(reviewMatch[1])
+    if (!id) return jsonResponse({ error: 'Invalid URL-encoded plugin identifier.' }, 400)
     let body
     try {
       body = await request.json()
@@ -987,7 +1302,8 @@ export async function handleMarketRequest(request, store, opts = {}) {
     const user = await verifyUser(request, store, opts)
     if (!user) return jsonResponse({ error: 'Authentication required.' }, 401)
 
-    const id = decodeURIComponent(pluginMatch[1])
+    const id = safeDecodePathSegment(pluginMatch[1])
+    if (!id) return jsonResponse({ error: 'Invalid URL-encoded plugin identifier.' }, 400)
     const items = await loadCatalog(store)
     const target = items.find((i) => i.id === id)
     if (!target) return jsonResponse({ error: 'Plugin not found.' }, 404)
@@ -1000,6 +1316,7 @@ export async function handleMarketRequest(request, store, opts = {}) {
     if (target.submissionKind === 'bundle') {
       await store.delete(`bundle:${id}`)
     }
+    await store.delete(`${INSTALL_COUNT_PREFIX}${id}`).catch(() => undefined)
     await saveCatalog(store, items.filter((i) => i.id !== id))
     return jsonResponse({ ok: true })
   }

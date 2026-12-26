@@ -1,11 +1,12 @@
 // Cross-platform Atrium CLI entrypoint (Windows / macOS / Linux).
+import { stat } from 'node:fs/promises'
 import { basename, resolve } from 'node:path'
 import { stdin as defaultStdin, stdout as defaultStdout, stderr as defaultStderr } from 'node:process'
 import type { TokenUsage } from '../shared/types.ts'
 import { resolveEffectiveContextLimit } from '../shared/types.ts'
-import { connectRemoteWorkspace } from '../core/remoteClient.ts'
+import { connectRemoteWorkspace, isRemoteWorkspaceUri } from '../core/remoteClient.ts'
 import { startRemoteWorkspaceDaemon } from '../core/remoteDaemon.ts'
-import { formatHelpText, parseCliArgs } from './args.ts'
+import { formatHelpText, formatSubcommandHelp, parseCliArgs } from './args.ts'
 import {
   expandFileMentions,
   runDoctorCheck,
@@ -16,13 +17,13 @@ import {
   runPolicySubcommand,
 } from './commands.ts'
 import { createPalette, createRenderer } from './render.ts'
-import { runInteractiveRepl, runLoginFlow } from './repl.ts'
+import { askSecretLine, runInteractiveRepl, runLoginFlow } from './repl.ts'
 import { createCliRuntime } from './runtime.ts'
 import { selectOption } from './select.ts'
 import { formatCompactTokens, renderFramedCard } from './ui.ts'
 import { createTerminalViewport } from './viewport.ts'
 
-export const CLI_VERSION = process.env.ATRIUM_CLI_VERSION || '1.3.1'
+export const CLI_VERSION = process.env.ATRIUM_CLI_VERSION || '1.3.2'
 
 export interface CliIo {
   stdin?: NodeJS.ReadableStream
@@ -58,6 +59,25 @@ function isLoopbackBindHost(rawHost: string): boolean {
   return h === '127.0.0.1' || h === 'localhost' || h === '::1'
 }
 
+async function validateWorkspaceDirectory(rawDir: string): Promise<string> {
+  if (isRemoteWorkspaceUri(rawDir)) return rawDir.trim()
+  const resolved = resolve(rawDir)
+  let info
+  try {
+    info = await stat(resolved)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new Error(`Workspace directory does not exist: ${resolved}`)
+    }
+    throw new Error(`Cannot access workspace directory "${resolved}": ${err instanceof Error ? err.message : String(err)}`)
+  }
+  if (!info.isDirectory()) {
+    throw new Error(`Workspace path is not a directory: ${resolved}`)
+  }
+  return resolved
+}
+
 export async function runCli(
   argv: readonly string[] = process.argv.slice(2),
   io: CliIo = {},
@@ -80,16 +100,18 @@ export async function runCli(
   }
 
   if (args.help) {
-    if (args.command === 'serve') {
-      stdout.write(`Usage: atrium serve [--port <port>] [--host <host>] [--token <token>] [-C <workspace>] [--json]
-
-Starts an authenticated Atrium Remote Workspace daemon so Atrium Desktop or CLI (--remote)
-can drive files, diffs, Git, and commands on this machine (e.g. over SSH port forwarding).
-`)
-      return 0
-    }
-    stdout.write(formatHelpText(CLI_VERSION))
+    const subHelp = formatSubcommandHelp(args.command, args.subArgs)
+    stdout.write(subHelp ?? formatHelpText(CLI_VERSION))
     return 0
+  }
+
+  if (args.workspace !== undefined) {
+    try {
+      args.workspace = await validateWorkspaceDirectory(args.workspace)
+    } catch (err) {
+      stderr.write(`Error: ${sanitizeCliError(err)}\n`)
+      return 2
+    }
   }
 
   if (args.command === 'serve') {
@@ -99,19 +121,37 @@ can drive files, diffs, Git, and commands on this machine (e.g. over SSH port fo
     let ws = args.workspace || process.cwd()
     for (let i = 0; i < args.subArgs.length; i++) {
       const tok = args.subArgs[i]!
-      if ((tok === '--port' || tok === '-p') && args.subArgs[i + 1]) {
-        port = Number(args.subArgs[++i])
+      if (tok === '--port' || tok === '-p') {
+        const next = args.subArgs[++i]
+        if (!next || next.startsWith('-')) {
+          stderr.write(`Error: Option ${tok} requires a value.\n`)
+          return 2
+        }
+        port = Number(next)
       } else if (tok.startsWith('--port=')) {
         port = Number(tok.slice('--port='.length))
-      } else if (tok === '--host' && args.subArgs[i + 1]) {
-        host = args.subArgs[++i]!
+      } else if (tok === '--host') {
+        const next = args.subArgs[++i]
+        if (!next || next.startsWith('-')) {
+          stderr.write('Error: Option --host requires a value.\n')
+          return 2
+        }
+        host = next
       } else if (tok.startsWith('--host=')) {
         host = tok.slice('--host='.length)
-      } else if (tok === '--token' && args.subArgs[i + 1]) {
-        token = args.subArgs[++i]!
+      } else if (tok === '--token') {
+        const next = args.subArgs[++i]
+        if (!next || next.startsWith('-')) {
+          stderr.write('Error: Option --token requires a value.\n')
+          return 2
+        }
+        token = next
       } else if (tok.startsWith('--token=')) {
         token = tok.slice('--token='.length)
-      } else if (!tok.startsWith('-')) {
+      } else if (tok.startsWith('-')) {
+        stderr.write(`Error: Unknown serve option "${tok}". Run "atrium serve --help" for usage.\n`)
+        return 2
+      } else {
         ws = tok
       }
     }
@@ -119,55 +159,70 @@ can drive files, diffs, Git, and commands on this machine (e.g. over SSH port fo
       stderr.write(`Error: Invalid --port "${port}". Expected 0-65535.\n`)
       return 2
     }
-    const daemon = await startRemoteWorkspaceDaemon({
-      workspace: ws,
-      host,
-      port,
-      token,
-      version: CLI_VERSION,
-    })
-    const insecureNetworkWarning = isLoopbackBindHost(daemon.host)
-      ? undefined
-      : `WARNING: Listening on non-loopback address (${daemon.host}) over plaintext HTTP. Bearer tokens and workspace traffic can be observed on the network. Prefer binding 127.0.0.1 with an SSH tunnel or placing a TLS reverse proxy in front of atrium serve.`
-    if (insecureNetworkWarning) {
-      stderr.write(`${insecureNetworkWarning}\n`)
+    try {
+      ws = await validateWorkspaceDirectory(ws)
+    } catch (err) {
+      stderr.write(`Error: ${sanitizeCliError(err)}\n`)
+      return 2
     }
-    if (args.json) {
-      stdout.write(
-        `${JSON.stringify({
-          ok: true,
-          url: daemon.url,
-          canonicalUri: daemon.canonicalUri,
-          host: daemon.host,
-          port: daemon.port,
-          token: daemon.token,
-          workspace: daemon.workspace,
-          ...(insecureNetworkWarning ? { warning: insecureNetworkWarning } : {}),
-        })}\n`,
-      )
-    } else {
-      stdout.write(`Atrium Remote Workspace Daemon listening on ${daemon.url}\n`)
-      stdout.write(`  Workspace:   ${daemon.workspace}\n`)
-      stdout.write(`  Token:       ${daemon.token}\n`)
-      stdout.write(`  CLI connect: atrium --remote ${daemon.url} --remote-token ${daemon.token}\n`)
-      stdout.write(`  Desktop URL: ${daemon.url}?token=${daemon.token}\n`)
+    let daemon: Awaited<ReturnType<typeof startRemoteWorkspaceDaemon>> | null = null
+    try {
+      daemon = await startRemoteWorkspaceDaemon({
+        workspace: ws,
+        host,
+        port,
+        token,
+        version: CLI_VERSION,
+      })
+      const insecureNetworkWarning = isLoopbackBindHost(daemon.host)
+        ? undefined
+        : `WARNING: Listening on non-loopback address (${daemon.host}) over plaintext HTTP. Bearer tokens and workspace traffic can be observed on the network. Prefer binding 127.0.0.1 with an SSH tunnel or placing a TLS reverse proxy in front of atrium serve.`
+      if (insecureNetworkWarning) {
+        stderr.write(`${insecureNetworkWarning}\n`)
+      }
+      if (args.json) {
+        stdout.write(
+          `${JSON.stringify({
+            ok: true,
+            url: daemon.url,
+            canonicalUri: daemon.canonicalUri,
+            host: daemon.host,
+            port: daemon.port,
+            token: daemon.token,
+            workspace: daemon.workspace,
+            ...(insecureNetworkWarning ? { warning: insecureNetworkWarning } : {}),
+          })}\n`,
+        )
+      } else {
+        stdout.write(`Atrium Remote Workspace Daemon listening on ${daemon.url}\n`)
+        stdout.write(`  Workspace:   ${daemon.workspace}\n`)
+        stdout.write(`  Token:       ${daemon.token}\n`)
+        stdout.write(`  CLI connect: atrium --remote ${daemon.url} --remote-token ${daemon.token}\n`)
+        stdout.write(`  Desktop URL: ${daemon.url}?token=${daemon.token}\n`)
+      }
+      await new Promise<void>((done) => {
+        const stop = () => {
+          process.off('SIGINT', stop)
+          process.off('SIGTERM', stop)
+          done()
+        }
+        if (io.signal?.aborted) {
+          stop()
+          return
+        }
+        io.signal?.addEventListener('abort', stop, { once: true })
+        process.once('SIGINT', stop)
+        process.once('SIGTERM', stop)
+      })
+      return 0
+    } catch (err) {
+      stderr.write(`Error: ${sanitizeCliError(err)}\n`)
+      return 1
+    } finally {
+      if (daemon) {
+        await daemon.close().catch(() => undefined)
+      }
     }
-    await new Promise<void>((done) => {
-      const stop = () => {
-        process.off('SIGINT', stop)
-        process.off('SIGTERM', stop)
-        done()
-      }
-      if (io.signal?.aborted) {
-        stop()
-        return
-      }
-      io.signal?.addEventListener('abort', stop, { once: true })
-      process.once('SIGINT', stop)
-      process.once('SIGTERM', stop)
-    })
-    await daemon.close()
-    return 0
   }
 
   const stdinIsTty = isStreamTty(stdin)
@@ -181,6 +236,7 @@ can drive files, diffs, Git, and commands on this machine (e.g. over SSH port fo
     args.command === 'chat' && (args.printMode || args.prompt !== undefined || combinedPrompt.length > 0)
 
   const runtime = await createCliRuntime({
+    appVersion: CLI_VERSION,
     ...(io.homeDir ? { homeDir: io.homeDir } : {}),
     ...(args.workspace ? { workspace: args.workspace } : {}),
     ...(io.requireAccount !== undefined ? { requireAccount: io.requireAccount } : {}),
@@ -438,7 +494,9 @@ Commands:
 
       case 'plugin':
       case 'plugins':
-        return runPluginSubcommand(runtime, args.subArgs, args.json, stdout, stderr)
+        return runPluginSubcommand(runtime, args.subArgs, args.json, stdout, stderr, {
+          ...(stdinIsTty ? { askSecret: (question: string) => askSecretLine(question, stdin, stderr) } : {}),
+        })
 
       case 'import':
         return runImportSubcommand(runtime, args.subArgs, args.json, stdout)

@@ -7,21 +7,35 @@ import { applyAppWindowIcon, loadAppWindowIcon } from './appIcon.ts'
 const QUICK_WIDTH = 620
 const QUICK_MIN_HEIGHT = 82
 const QUICK_MAX_HEIGHT = 540
+const SCREEN_CAPTURE_TIMEOUT_MS = 5_000
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms.`)), ms)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
 
 export class QuickEntryController {
   private win: BrowserWindow | null = null
   private currentShortcut = ''
   private readonly isDev: boolean
-  private readonly connectWindow: (contents: Electron.WebContents) => void
   private readonly skipShortcut: boolean
 
   constructor(opts: {
     isDev: boolean
-    connectWindow: (contents: Electron.WebContents) => void
+    connectWindow?: (contents: Electron.WebContents) => void
     skipShortcut?: boolean
   }) {
     this.isDev = opts.isDev
-    this.connectWindow = opts.connectWindow
     this.skipShortcut = Boolean(opts.skipShortcut)
   }
 
@@ -60,9 +74,8 @@ export class QuickEntryController {
     win.on('closed', () => {
       if (this.win === win) this.win = null
     })
-    win.webContents.once('did-finish-load', () => {
-      this.connectWindow(win.webContents)
-    })
+    // Preload initiates `core:connect` immediately; do NOT call `connectWindow` again on
+    // `did-finish-load` (a second MessagePort would dispose in-flight boot RPCs).
     if (this.isDev && process.env.ELECTRON_RENDERER_URL) {
       void win.loadURL(`${process.env.ELECTRON_RENDERER_URL}#quick`)
     } else {
@@ -115,8 +128,8 @@ export class QuickEntryController {
   resize(height: number): void {
     if (!this.win || this.win.isDestroyed()) return
     const next = Math.min(QUICK_MAX_HEIGHT, Math.max(QUICK_MIN_HEIGHT, Math.round(height)))
-    const [w] = this.win.getSize()
-    if (w) this.win.setSize(w, next)
+    const [w, curH] = this.win.getSize()
+    if (w && (curH === undefined || Math.abs(curH - next) > 1)) this.win.setSize(w, next)
   }
 
   updateShortcut(shortcut: string): { ok: boolean; error?: string } {
@@ -145,22 +158,31 @@ export class QuickEntryController {
 
   async captureActiveScreen(): Promise<ImageAttachment | null> {
     const wasVisible = Boolean(this.win && !this.win.isDestroyed() && this.win.isVisible())
+    const point = screen.getCursorScreenPoint()
+    const display = screen.getDisplayNearestPoint(point)
     if (wasVisible) {
       this.win!.hide()
       await new Promise((r) => setTimeout(r, 90))
     }
     try {
-      const sources = await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width: 1600, height: 1000 },
-      })
-      const primary = sources[0]
-      if (!primary) return null
-      const dataUrl = primary.thumbnail.toDataURL()
+      const sources = await withTimeout(
+        desktopCapturer.getSources({
+          types: ['screen'],
+          thumbnailSize: { width: 1600, height: 1000 },
+        }),
+        SCREEN_CAPTURE_TIMEOUT_MS,
+        'Quick Entry screen capture',
+      ).catch(() => null)
+      if (!sources || sources.length === 0) return null
+      const match =
+        sources.find((s) => s.display_id && s.display_id === String(display.id)) ??
+        sources[0]
+      if (!match || match.thumbnail.isEmpty()) return null
+      const dataUrl = `data:image/jpeg;base64,${match.thumbnail.toJPEG(82).toString('base64')}`
       return {
         id: `img_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        name: `screen-${new Date().toISOString().slice(11, 19).replace(/:/g, '-')}.png`,
-        mimeType: 'image/png',
+        name: `screen-${new Date().toISOString().slice(11, 19).replace(/:/g, '-')}.jpg`,
+        mimeType: 'image/jpeg',
         dataUrl,
       }
     } finally {

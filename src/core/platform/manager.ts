@@ -51,6 +51,8 @@ const DEFAULT_MAX_DEPTH = 2
 const MAX_ALLOWED_DEPTH = 4
 const MAX_CONCURRENT_WORKERS = 4
 const MAX_TASK_LOGS = 400
+const DEFAULT_COMPLETED_RUN_TTL_MS = 30 * 60 * 1000
+const DEFAULT_MAX_RETAINED_HISTORIES = 32
 
 interface SavedPlatformConfig {
   prefs: Record<string, SavedAgentPref>
@@ -65,6 +67,8 @@ export interface PlatformManagerDeps {
   settings: SettingsStore
   onBeforeModelCall?: (provider: ProviderConfig, model: string) => Promise<void>
   emit: (event: PlatformEvent) => void
+  completedRunTtlMs?: number
+  maxRetainedHistories?: number
 }
 
 function summarizeSession(s: PlatformSession): PlatformSessionSummary {
@@ -114,6 +118,10 @@ export class PlatformManager {
   private controllers = new Map<string, AbortController>() // key: `${sessionId}:${taskId}`
   private taskPromises = new Map<string, Promise<PlatformTask>>() // key: `${sessionId}:${taskId}`
   private atriumHistories = new Map<string, Message[]>() // key: `${sessionId}:${taskId}`
+  private historyUpdatedAt = new Map<string, number>() // key: `${sessionId}:${taskId}`
+  private worktreeLocks = new Map<string, Promise<void>>() // key: normalized repo workspace
+  private readonly completedRunTtlMs: number
+  private readonly maxRetainedHistories: number
 
   constructor(deps: PlatformManagerDeps) {
     this.dir = deps.dir
@@ -121,6 +129,115 @@ export class PlatformManager {
     this.settings = deps.settings
     this.onBeforeModelCall = deps.onBeforeModelCall
     this.emitEvent = deps.emit
+    this.completedRunTtlMs =
+      typeof deps.completedRunTtlMs === 'number' && Number.isFinite(deps.completedRunTtlMs) && deps.completedRunTtlMs >= 0
+        ? deps.completedRunTtlMs
+        : DEFAULT_COMPLETED_RUN_TTL_MS
+    this.maxRetainedHistories =
+      typeof deps.maxRetainedHistories === 'number' && Number.isFinite(deps.maxRetainedHistories) && deps.maxRetainedHistories >= 0
+        ? Math.floor(deps.maxRetainedHistories)
+        : DEFAULT_MAX_RETAINED_HISTORIES
+  }
+
+  private withRepoWorktreeLock<T>(repoWorkspace: string, fn: () => Promise<T>): Promise<T> {
+    const norm = resolve(repoWorkspace).replace(/[\\/]+$/, '')
+    const key = process.platform === 'win32' ? norm.toLowerCase() : norm
+    const prev = this.worktreeLocks.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const tail = prev.catch(() => undefined).then(() => gate)
+    this.worktreeLocks.set(key, tail)
+    return prev
+      .catch(() => undefined)
+      .then(fn)
+      .finally(() => {
+        release()
+        if (this.worktreeLocks.get(key) === tail) {
+          this.worktreeLocks.delete(key)
+        }
+      })
+  }
+
+  private trackTaskPromise(key: string, promise: Promise<PlatformTask>): void {
+    this.taskPromises.set(key, promise)
+    void promise.finally(() => {
+      if (this.taskPromises.get(key) === promise) {
+        this.taskPromises.delete(key)
+      }
+    })
+  }
+
+  private cleanupSessionRunState(sessionId: string): void {
+    const prefix = `${sessionId}:`
+    for (const k of [...this.controllers.keys()]) {
+      if (k.startsWith(prefix)) this.controllers.delete(k)
+    }
+    for (const k of [...this.taskPromises.keys()]) {
+      if (k.startsWith(prefix)) this.taskPromises.delete(k)
+    }
+    for (const k of [...this.atriumHistories.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.atriumHistories.delete(k)
+        this.historyUpdatedAt.delete(k)
+      }
+    }
+  }
+
+  /** Prunes stale completed/failed in-memory run histories and settled task handles to prevent unbounded growth. */
+  pruneRunStates(now = Date.now()): { prunedHistories: number; prunedPromises: number } {
+    let prunedHistories = 0
+    let prunedPromises = 0
+
+    for (const key of [...this.taskPromises.keys()]) {
+      const sep = key.indexOf(':')
+      const sid = sep >= 0 ? key.slice(0, sep) : ''
+      const tid = sep >= 0 ? key.slice(sep + 1) : ''
+      const session = this.sessions.get(sid)
+      const task = session?.tasks.find((t) => t.id === tid)
+      if (!task || (task.status !== 'running' && task.status !== 'queued')) {
+        this.taskPromises.delete(key)
+        prunedPromises += 1
+      }
+    }
+
+    const finishedHistories: Array<{ key: string; ts: number }> = []
+    for (const key of [...this.atriumHistories.keys()]) {
+      const sep = key.indexOf(':')
+      const sid = sep >= 0 ? key.slice(0, sep) : ''
+      const tid = sep >= 0 ? key.slice(sep + 1) : ''
+      const session = this.sessions.get(sid)
+      const task = session?.tasks.find((t) => t.id === tid)
+      if (!task) {
+        this.atriumHistories.delete(key)
+        this.historyUpdatedAt.delete(key)
+        prunedHistories += 1
+        continue
+      }
+      if (task.status === 'running' || task.status === 'queued') continue
+      const ts = this.historyUpdatedAt.get(key) ?? task.endedAt ?? task.startedAt
+      if (now - ts >= this.completedRunTtlMs) {
+        this.atriumHistories.delete(key)
+        this.historyUpdatedAt.delete(key)
+        prunedHistories += 1
+      } else {
+        finishedHistories.push({ key, ts })
+      }
+    }
+
+    if (this.atriumHistories.size > this.maxRetainedHistories && finishedHistories.length > 0) {
+      finishedHistories.sort((a, b) => a.ts - b.ts)
+      for (const item of finishedHistories) {
+        if (this.atriumHistories.size <= this.maxRetainedHistories) break
+        if (this.atriumHistories.delete(item.key)) {
+          this.historyUpdatedAt.delete(item.key)
+          prunedHistories += 1
+        }
+      }
+    }
+
+    return { prunedHistories, prunedPromises }
   }
 
   private configPath(): string {
@@ -694,17 +811,35 @@ export class PlatformManager {
     }
 
     this.sessions.set(sessionId, session)
-    this.sessionOrder = [sessionId, ...this.sessionOrder.filter((id) => id !== sessionId)].slice(0, MAX_SAVED_SESSIONS)
-    for (const key of [...this.sessions.keys()]) {
-      if (!this.sessionOrder.includes(key)) this.sessions.delete(key)
+    this.sessionOrder = [sessionId, ...this.sessionOrder.filter((id) => id !== sessionId)]
+    if (this.sessionOrder.length > MAX_SAVED_SESSIONS) {
+      const kept: string[] = []
+      const evicted: string[] = []
+      for (const id of this.sessionOrder) {
+        const s = this.sessions.get(id)
+        const isActive = s?.status === 'running' || s?.tasks.some((t) => t.status === 'running' || t.status === 'queued')
+        if (kept.length < MAX_SAVED_SESSIONS || isActive) kept.push(id)
+        else evicted.push(id)
+      }
+      this.sessionOrder = kept
+      for (const id of evicted) {
+        this.sessions.delete(id)
+        this.cleanupSessionRunState(id)
+        const bus = this.buses.get(id)
+        if (bus) {
+          this.buses.delete(id)
+          void bus.close().catch(() => undefined)
+        }
+      }
     }
+    this.pruneRunStates()
 
     await this.ensureBus(session)
     await this.saveSessions()
     this.emitSession(session)
 
     const p = this.launchTaskExecution(session, rootTask, commander, true)
-    this.taskPromises.set(this.taskKey(sessionId, rootTaskId), p)
+    this.trackTaskPromise(this.taskKey(sessionId, rootTaskId), p)
     void p.catch(() => undefined)
     return this.getSession(sessionId)!
   }
@@ -789,12 +924,14 @@ export class PlatformManager {
 
         if (useWorktree) {
           const slug = target.id.replace(/[^a-z0-9-]+/gi, '-')
-          const created = await createGitWorktree(
-            session.workspace,
-            this.dataDir,
-            `plat-${childId}`,
-            `atrium/plat-${slug}-${childId.slice(0, 6)}`,
-            { copyEnv: this.settings.get().copyEnvOnWorktree !== false },
+          const created = await this.withRepoWorktreeLock(session.workspace, () =>
+            createGitWorktree(
+              session.workspace,
+              this.dataDir,
+              `plat-${childId}`,
+              `atrium/plat-${slug}-${childId.slice(0, 6)}`,
+              { copyEnv: this.settings.get().copyEnvOnWorktree !== false },
+            ),
           )
           cwd = created.worktreePath
           worktreePath = created.worktreePath
@@ -841,7 +978,7 @@ export class PlatformManager {
 
         const canDelegateDeeper = childTask.depth < session.maxDepth
         const promise = this.launchTaskExecution(session, childTask, target, canDelegateDeeper, timeoutMs)
-        this.taskPromises.set(this.taskKey(session.id, childId), promise)
+        this.trackTaskPromise(this.taskKey(session.id, childId), promise)
 
         if (!wait) {
           void promise.catch(() => undefined)
@@ -888,10 +1025,14 @@ export class PlatformManager {
         const pending = this.taskPromises.get(this.taskKey(session.id, taskId))
         if (pending && task.status === 'running') {
           const timeoutSec = typeof args.timeout_sec === 'number' && args.timeout_sec > 0 ? args.timeout_sec : 600
-          const timer = new Promise<PlatformTask>((_, reject) =>
-            setTimeout(() => reject(new Error(`Timed out waiting for task "${taskId}".`)), timeoutSec * 1000),
-          )
-          const done = await Promise.race([pending, timer])
+          let waitTimer: ReturnType<typeof setTimeout> | null = null
+          const timer = new Promise<PlatformTask>((_, reject) => {
+            waitTimer = setTimeout(() => reject(new Error(`Timed out waiting for task "${taskId}".`)), timeoutSec * 1000)
+            waitTimer.unref?.()
+          })
+          const done = await Promise.race([pending, timer]).finally(() => {
+            if (waitTimer) clearTimeout(waitTimer)
+          })
           return {
             task_id: done.id,
             agent: done.agentId,
@@ -1039,6 +1180,7 @@ export class PlatformManager {
           onLog: (entry) => this.appendLog(session, task, entry),
         })
         this.atriumHistories.set(key, res.history)
+        this.historyUpdatedAt.set(key, Date.now())
         task.model = res.model
         if (!emittedOutputInTurn && res.output) {
           this.appendDelta(session, task, 'output', res.output)
@@ -1148,6 +1290,7 @@ export class PlatformManager {
         else session.status = 'completed'
       }
       session.updatedAt = Date.now()
+      this.pruneRunStates()
       await this.saveSessions()
       this.emitSession(session)
       await this.maybeCloseIdleBus(session.id)
@@ -1200,7 +1343,7 @@ export class PlatformManager {
       undefined,
       cleanPrompt,
     )
-    this.taskPromises.set(this.taskKey(session.id, task.id), p)
+    this.trackTaskPromise(this.taskKey(session.id, task.id), p)
     if (wait) {
       await p
     } else {
@@ -1277,6 +1420,7 @@ export class PlatformManager {
     await this.stopSession(sessionId)
     this.sessions.delete(sessionId)
     this.sessionOrder = this.sessionOrder.filter((id) => id !== sessionId)
+    this.cleanupSessionRunState(sessionId)
     await this.saveSessions()
     this.emitEvent({ type: 'sessions_list', sessions: this.listSessions() })
     return true
@@ -1313,14 +1457,16 @@ export class PlatformManager {
       throw new Error('This task is not running in an isolated Git worktree.')
     }
     const baseWorkspace = task.worktreeBaseWorkspace ?? session.workspace
-    const res = await mergeWorktreeToBase({
-      baseWorkspace,
-      worktreePath: task.worktreePath,
-      branch: task.worktreeBranch,
-      baseBranch: task.worktreeBaseBranch,
-      commitMessage: opts?.commitMessage,
-      cleanupWorktree: opts?.cleanupWorktree,
-    })
+    const res = await this.withRepoWorktreeLock(baseWorkspace, () =>
+      mergeWorktreeToBase({
+        baseWorkspace,
+        worktreePath: task.worktreePath!,
+        branch: task.worktreeBranch!,
+        baseBranch: task.worktreeBaseBranch,
+        commitMessage: opts?.commitMessage,
+        cleanupWorktree: opts?.cleanupWorktree,
+      }),
+    )
     if (res.cleanedUp) {
       task.worktreePath = undefined
       task.worktreeBranch = undefined
@@ -1341,11 +1487,11 @@ export class PlatformManager {
     if (!task) return null
     if (task.status === 'running') throw new Error('Stop the task before discarding its worktree.')
     if (task.worktreePath) {
-      await removeGitWorktree(
-        task.worktreeBaseWorkspace ?? session.workspace,
-        task.worktreePath,
-        task.worktreeBranch,
-        true,
+      const baseWorkspace = task.worktreeBaseWorkspace ?? session.workspace
+      const targetWorktreePath = task.worktreePath
+      const targetBranch = task.worktreeBranch
+      await this.withRepoWorktreeLock(baseWorkspace, () =>
+        removeGitWorktree(baseWorkspace, targetWorktreePath, targetBranch, true),
       )
       task.worktreePath = undefined
       task.worktreeBranch = undefined
@@ -1359,11 +1505,30 @@ export class PlatformManager {
     return structuredClone(task)
   }
 
-  shutdown(): void {
+  async shutdown(): Promise<void> {
     this.stopAll()
-    for (const [id, bus] of this.buses) {
-      this.buses.delete(id)
-      void bus.close()
+    const inflight = [...this.taskPromises.values()]
+    if (inflight.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null
+      try {
+        await Promise.race([
+          Promise.allSettled(inflight),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 2_500)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
     }
+    const busesToClose = [...this.buses.values()]
+    this.buses.clear()
+    await Promise.allSettled(busesToClose.map((bus) => bus.close()))
+    this.controllers.clear()
+    this.taskPromises.clear()
+    this.atriumHistories.clear()
+    this.historyUpdatedAt.clear()
+    this.worktreeLocks.clear()
   }
 }

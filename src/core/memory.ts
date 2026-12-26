@@ -189,7 +189,7 @@ export class MemoryStore {
       try {
         await onBeforeModelCall?.(provider, targetModel)
         const apiKey = await settings.providerKey(provider.id)
-        const endpoint = endpointFor(provider, apiKey)
+        const endpoint = endpointFor(provider, apiKey, { model: targetModel })
         const res = await chat(
           provider.protocol,
           endpoint,

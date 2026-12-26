@@ -1,4 +1,11 @@
-import { normalizeAgentMode, type AgentMode, type ExecMode, type OrchestratorPhase, type WorkScene } from '../shared/types.ts'
+import {
+  normalizeAgentMode,
+  type AgentMode,
+  type ExecMode,
+  type OrchestratorPhase,
+  type SkydiveMode,
+  type WorkScene,
+} from '../shared/types.ts'
 import { orchestratorDirective } from './orchestrator.ts'
 
 export const CLEARED_PLAN_SYSTEM_NOTE =
@@ -17,6 +24,8 @@ export interface SystemPromptOptions {
   computerUse?: boolean
   browserComputerUse?: boolean
   desktopControl?: boolean
+  /** Active Skydive companion mode ('collaborate' = full control + overlay; 'guide' = read-only screen annotations). */
+  skydiveMode?: SkydiveMode
   /** Ultracode: plan a multi-subagent workflow for each substantive task. */
   ultracode?: boolean
   /** Remind model that an earlier task checklist was stopped/cleared by the user. */
@@ -63,11 +72,15 @@ export function systemPrompt(
     'For `type="react"` artifacts (TSX/JSX with `export default function App()`), Atrium bundles an offline runtime with `react`, `lucide-react`, `recharts` charts (`ResponsiveContainer`, `BarChart`, `LineChart`, `AreaChart`, `PieChart`, etc.), and common Tailwind utility classes — zero external CDNs needed since previews run strictly sandboxed.',
     'Interactive `react` and `html` artifacts can also be pinned by the user as standalone desktop micro-apps ("Pin as App") and may use Atrium’s controlled host bridge: persistent KV storage via `await window.storage.get(key)` / `set(key, str)` / `delete(key)` / `list(prefix)` (also aliased at `window.atriumApp.storage`) and live LLM completions via `await window.atriumApp.complete(promptOrOpts)` (or `await window.claude.complete(prompt)`).',
     "Reply in the user's language.",
-    '',
-    '## Task Plan & Live Progress',
-    '- For substantive or multi-step tasks (3+ distinct steps), call `update_plan` early with an ordered checklist of concise imperative `steps` (`pending` / `in_progress` / `done` / `skipped` / `failed`), keeping at most one step `in_progress` at a time (unless running parallel subagents) and optionally setting a brief `focus` label.',
-    '- Do not jump steps straight from `pending` to `done`: mark each step `in_progress` as you begin it, update the full list whenever you advance or adapt the plan (providing a short `explanation` when changing approach), and call `update_plan` once more before your final answer so all steps are in a terminal state (`done`, `skipped`, or `failed`).',
-    '- Skip `update_plan` for simple questions, casual conversation, or trivial 1-2 step requests.',
+    ...(opts?.skydiveMode
+      ? []
+      : [
+          '',
+          '## Task Plan & Live Progress',
+          '- For substantive or multi-step tasks (3+ distinct steps), call `update_plan` early with an ordered checklist of concise imperative `steps` (`pending` / `in_progress` / `done` / `skipped` / `failed`), keeping at most one step `in_progress` at a time (unless running parallel subagents) and optionally setting a brief `focus` label.',
+          '- Do not jump steps straight from `pending` to `done`: mark each step `in_progress` as you begin it, update the full list whenever you advance or adapt the plan (providing a short `explanation` when changing approach), and call `update_plan` once more before your final answer so all steps are in a terminal state (`done`, `skipped`, or `failed`).',
+          '- Skip `update_plan` for simple questions, casual conversation, or trivial 1-2 step requests.',
+        ]),
   )
   if (opts?.clearedPlanNote) {
     lines.push(`- ${CLEARED_PLAN_SYSTEM_NOTE}`)
@@ -106,15 +119,35 @@ export function systemPrompt(
       '- Prefer interactive element refs (`e1`, `e2`, ...) or screenshot coordinates `(x, y)` reported by `browser_open`/`browser_screenshot`, and inspect each updated screenshot after acting.',
     )
   }
-  if (opts?.desktopControl || (opts?.computerUse && opts?.browserComputerUse === undefined)) {
+  if (opts?.skydiveMode === 'guide') {
+    lines.push(
+      '',
+      '<live_guide_mode>',
+      'ATRIUM LIVE — VISUAL GUIDE MODE (READ-ONLY SCREEN ANNOTATION):',
+      '- You are accompanying the user live in Guide Mode. You may inspect the desktop (`desktop_screenshot`) and draw clear, click-through visual highlights directly on the screen (`desktop_annotate` with `circle`, `box`, `arrow`, or `callout`) — NEVER click, type, or run mutating desktop actions.',
+      '- If a `[Live Desktop Snapshot]` is already attached to the user’s message, inspect it directly and call `desktop_annotate` immediately — do NOT call `desktop_screenshot` again first.',
+      '- Prefer targeting listed UI Automation element refs (`ref: "d1"`) in `desktop_annotate`, falling back to exact screenshot `(x, y)` coordinates when pointing at custom elements.',
+      '- Keep spoken/text guidance ultra-concise (1–3 crisp sentences) so the user can follow along immediately while looking at your on-screen callouts.',
+      '</live_guide_mode>',
+    )
+  } else if (opts?.desktopControl || (opts?.computerUse && opts?.browserComputerUse === undefined)) {
     lines.push(
       '',
       'Global OS Desktop Computer Use (`desktop_*` tools) IS ENABLED AND MANDATORY for inspecting or automating any native OS desktop application, launcher, game, or window outside the built-in browser:',
       '- Every `desktop_mouse` action operates Atrium’s dedicated virtual desktop cursor and dispatches window-targeted events directly without moving or hijacking the user’s physical OS mouse cursor.',
-      '- Whenever the user asks for Global Computer Use / 全局 Computer Use / 全局操控 / desktop GUI automation (clicking, dragging, scrolling, focusing windows, or reading native app screens), you MUST use `desktop_screenshot`, `desktop_mouse`, `desktop_keyboard`, `desktop_window`, and `desktop_wait`.',
+      '- Whenever the user asks for Global Computer Use / 全局 Computer Use / 全局操控 / desktop GUI automation (clicking, dragging, scrolling, focusing windows, or reading native app screens), you MUST use `desktop_screenshot`, `desktop_mouse`, `desktop_keyboard`, `desktop_window`, `desktop_batch`, `desktop_annotate`, and `desktop_wait`.',
       '- STRICTLY FORBIDDEN: Do NOT write or run PowerShell, Python, VBS, C#, or shell GUI automation scripts (`SetCursorPos`, `mouse_event`, `SendInput`, `CopyFromScreen`, `pyautogui`, `pynput`, `xdotool`, `osascript`, `cliclick`, or helper scripts like `gui.ps1`) via `run_command` to capture the desktop or move/click the mouse — even if earlier messages in this conversation used a script before Global Computer Use was enabled.',
       '- Still use workspace file/shell tools for file inspection, launching executables, or checking logs/ports, and `browser_*` tools for web pages; use `desktop_*` for ALL native desktop UI vision and mouse/keyboard control.',
-      '- Begin desktop UI tasks with `desktop_screenshot` (or `desktop_window` with `action: "list"`/`"focus"`) to inspect both the screen and any detected interactive UI Automation element refs (`[d1]`, `[d2]`, ...). Prefer passing `ref` (e.g. `desktop_mouse({ action: "click", ref: "d1" })`) for listed native controls, falling back to exact `(x, y)` coordinates for custom canvases/games, and inspect each updated screenshot before chaining the next step.',
+      opts?.skydiveMode === 'collaborate'
+        ? '- If a `[Live Desktop Snapshot]` with `[d1]..` refs is already attached to the user’s message, act IMMEDIATELY using those refs or coordinates — do NOT call `desktop_screenshot` first. Otherwise call `desktop_screenshot` (or `desktop_window` with `action: "list"`/`"focus"`) to inspect the screen and Set-of-Mark `[d1]`, `[d2]`, ... tags.'
+        : '- Begin desktop UI tasks with `desktop_screenshot` (or `desktop_window` with `action: "list"`/`"focus"`) to inspect both the screen and any detected interactive UI Automation element refs (`[d1]`, `[d2]`, ...). Compact `[d1]`, `[d2]`, ... Set-of-Mark tags are stamped directly onto the screenshot copy; match the visible tag and pass `ref` (e.g. `desktop_mouse({ action: "click", ref: "d1" })`) for pixel-accurate targeting, falling back to exact `(x, y)` coordinates for custom canvases/games.',
+      '- Check `Screen delta: UNCHANGED` or stale-target warnings on returned snapshots: if an action left the screen unchanged, re-evaluate your target instead of assuming it succeeded. Password fields (`PasswordEdit`) are redacted for privacy.',
+      '- For predictable multi-step UI sequences (such as focusing an input, typing text, and pressing Enter), prefer `desktop_batch` (up to 8 steps with a single post-batch screenshot) to stay fast and responsive. If emitting multiple `desktop_*` tool calls in one turn, set `captureAfter: false` on intermediate steps so only the final step captures. Use `desktop_annotate` whenever pointing out an element visually helps the user follow along.',
+      ...(opts?.skydiveMode === 'collaborate'
+        ? [
+            '- ATRIUM LIVE COLLABORATE MODE IS ACTIVE: Act fluidly with minimal round-trips — strongly default to `desktop_batch` for any predictable 2–8 step flow (click -> type -> Enter, focus -> hotkey -> type, multi-click menus) so actions flow continuously without stop-and-go pauses. Keep replies short, real-time, and action-oriented. Atrium operates its own dedicated virtual cursor while the user’s physical mouse remains free to move at all times.',
+          ]
+        : []),
     )
   } else if (opts?.browserComputerUse) {
     lines.push(

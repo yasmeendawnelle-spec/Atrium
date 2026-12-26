@@ -168,22 +168,35 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   if (PASSTHROUGH_SUBCOMMANDS.has(result.command)) {
     const rest = argv.slice(i)
     const filtered: string[] = []
+    let afterDashDash = false
     for (let j = 0; j < rest.length; j += 1) {
       const tok = rest[j]!
-      if (tok === '--json') {
+      if (afterDashDash) {
+        filtered.push(tok)
+        continue
+      }
+      if (tok === '--') {
+        afterDashDash = true
+        filtered.push(tok)
+        continue
+      }
+      if (tok === '-h' || tok === '--help') {
+        result.help = true
+      } else if (tok === '--json') {
         result.json = true
         result.outputFormat = 'stream-json'
       } else if (tok === '--no-color') {
         result.color = false
-      } else if ((tok === '-C' || tok === '--cwd' || tok === '--workspace') && rest[j + 1] && !rest[j + 1]!.startsWith('-')) {
-        result.workspace = rest[++j]!
+      } else if (tok === '-C' || tok === '--cwd' || tok === '--workspace') {
+        result.workspace = takeValue(rest, j, tok)
+        j += 1
+      } else if (tok.startsWith('-C=') || tok.startsWith('--cwd=') || tok.startsWith('--workspace=')) {
+        const eq = tok.indexOf('=')
+        const val = tok.slice(eq + 1)
+        if (!val) throw new Error(`Option ${tok.slice(0, eq)} requires a value.`)
+        result.workspace = val
       } else {
         filtered.push(tok)
-      }
-    }
-    if (filtered.length === 0 || (filtered.length === 1 && (filtered[0] === '-h' || filtered[0] === '--help'))) {
-      if (filtered[0] === '-h' || filtered[0] === '--help') {
-        result.help = true
       }
     }
     result.subArgs = filtered
@@ -391,6 +404,139 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   }
 
   return result
+}
+
+export function formatSubcommandHelp(command: CliCommand, subArgs: readonly string[] = []): string | null {
+  switch (command) {
+    case 'serve':
+      return `Usage: atrium serve [--port <port>] [--host <host>] [--token <token>] [-C <workspace>] [--json]
+
+Starts an authenticated Atrium Remote Workspace daemon so Atrium Desktop or CLI (--remote)
+can drive files, diffs, Git, and commands on this machine (e.g. over SSH port forwarding).
+
+Options:
+  -p, --port <port>     Port to listen on (default: 4318, 0 for ephemeral)
+  --host <host>         Bind address (default: 127.0.0.1)
+  --token <token>       Custom bearer token (auto-generated when omitted)
+  -C, --cwd <dir>       Workspace directory to expose (default: current directory)
+  --json                Emit machine-readable JSON connection info
+`
+    case 'login':
+      return `Usage: atrium login [email] [options]
+
+Sign in to your Atrium account interactively or via flags.
+
+Options:
+  --email <email>       Account email address
+  --password <pw>       Account password
+  --code <code>         One-time email verification code
+  --google              Sign in with Google OAuth in your browser
+  --github              Sign in with GitHub OAuth in your browser
+`
+    case 'logout':
+      return `Usage: atrium logout
+
+Sign out of the Atrium account on this machine.
+`
+    case 'auth':
+      return `Usage: atrium auth <login|logout|status> [options]
+
+Commands:
+  login    Sign in to Atrium account (--email/--password/--code/--google/--github)
+  logout   Sign out of the Atrium account on this machine
+  status   Show account sign-in state (--json)
+`
+    case 'mcp':
+      return `Usage: atrium mcp <command> [options]
+
+Commands:
+  list                                            List configured MCP servers and status
+  get <name>                                      Show configuration and status of an MCP server
+  add [options] <name> <commandOrUrl> [args...]   Add an MCP server (--transport stdio|http, -e K=V, --header "K: V")
+  add-json <name> <json>                          Add an MCP server from JSON config
+  remove <name>                                   Remove an MCP server
+  login <name>                                    Run browser OAuth login for an HTTP MCP server
+  logout <name>                                   Clear OAuth tokens for an MCP server
+`
+    case 'plugin':
+    case 'plugins':
+      return `Usage: atrium plugin <command> [options]
+
+Commands:
+  list                        List installed plugins
+  discover                    Discover Claude Code, Codex, Antigravity & workspace plugins
+  import <path-or-github-url> Import a plugin from a local directory or GitHub URL
+  enable <name|id>            Enable an installed plugin
+  disable <name|id>           Disable an installed plugin
+  unlock <name|id> [password] Unlock & enable a password-gated official plugin (asks, hidden, when omitted)
+  remove <name|id>            Uninstall a plugin
+`
+    case 'import':
+      if (subArgs[0]?.toLowerCase() === 'sessions') {
+        return `Usage: atrium import sessions [--source <agent>] [--path <folder>] [--all] [--limit <n>] [--overwrite] [--json]
+
+Scans local AI agent sessions (Claude Code, Codex, DSH, Antigravity, Cursor, Gemini CLI, Cline, OpenCode, Aider)
+or any custom folder and imports conversations into Atrium.
+`
+      }
+      return `Usage: atrium import [--all] [--source <claude-code|codex|antigravity|workspace>] [--json]
+       atrium import sessions [--source <agent>] [--path <folder>] [--all] [--limit <n>] [--json]
+
+Scans local external AI agent plugins/skills or conversation histories and imports them into Atrium.
+`
+    case 'policy':
+      return `Usage: atrium policy <command> [options]
+
+Commands:
+  status                            Show active security policy rules & shield status
+  check <path> [read|write]         Test whether reading/writing a path is allowed
+  check-cmd <command...>            Test whether a shell command is allowed
+  init [project|local]              Create .atrium/policy.json or .atrium/policy.local.json
+  shield <on|off> [--local]         Toggle built-in sensitive-file shield
+  deny-read|allow-read <glob>       Append read policy glob rule
+  deny-write|allow-write <glob>     Append write policy glob rule
+  deny-cmd|allow-cmd <rule>         Append shell command policy rule
+`
+    case 'fleet':
+      return `Usage: atrium fleet <command> [options]
+
+Commands:
+  list                              List isolated worktree workers & diff stats
+  launch <task1> [;; task2]         Create isolated worktrees and run tasks in parallel
+  diff <idx|id|branch>              Show changed files & unified diffs for a worker
+  merge <idx|id|branch> [--keep]    Merge worktree branch into base branch cleanly
+  discard <idx|id|branch>           Stop worker and delete its worktree & branch
+  stop [idx|id|all]                 Stop running worktree task(s)
+`
+    case 'status':
+      return `Usage: atrium status [-C <dir>] [--json]
+
+Show active provider/model, workspace, account, and MCP status.
+`
+    case 'models':
+      return `Usage: atrium models [--json]
+
+List available providers and models.
+`
+    case 'chats':
+      return `Usage: atrium chats [--json]
+
+List recent conversations.
+`
+    case 'doctor':
+      return `Usage: atrium doctor [-C <dir>] [--json]
+
+Check CLI installation, credentials, instructions, plugins, and Git.
+`
+    case 'usage':
+      return `Usage: atrium usage [--json]
+
+Show token usage summary across chats and providers.
+`
+    case 'chat':
+    default:
+      return null
+  }
 }
 
 export function formatHelpText(version: string): string {

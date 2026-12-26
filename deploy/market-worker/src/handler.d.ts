@@ -11,14 +11,19 @@ export interface MarketHandlerOptions {
   coContributorEmails?: string
   coContributorGithubLogins?: string
   reviewerEmails?: string
+  installPingLimit?: number
+  installPingWindowMs?: number
   fetchImpl?: typeof fetch
   now?: () => number
 }
 
+export function normalizeAppVersion(raw: unknown): string | undefined
+export function compareSemver(a: string, b: string): number
 export function extractGithubLoginFromProfile(user: unknown): string | null
 export function parseEmailSet(raw: string | undefined): Set<string>
 export function sanitizeBundlePath(rawPath: string): string | null
 export function validateAvatar(raw: unknown): string | null
+export function serializePublicPlugin<T extends Record<string, unknown>>(plugin: T): T
 export function summarizeBundleFiles(
   files: Array<{ path: string; content: string; encoding: 'utf8' | 'base64'; size: number }>,
 ): {
@@ -33,6 +38,8 @@ export function summarizeBundleFiles(
   features?: string[]
   requiresUnlock?: boolean
   unlockModels?: string[]
+  minAppVersion?: string
+  maxAppVersion?: string
   fileCount: number
   totalBytes: number
 }

@@ -653,20 +653,29 @@ export async function writeApproved(workspace: string, requested: string, conten
   invalidateWorkspaceFilesCache(workspace)
 }
 
-/** Saves a generated artifact cleanly inside the active workspace after validating path containment. */
+/** Saves a generated artifact cleanly inside the active workspace after validating path containment and write policy. */
 export async function saveArtifactFile(workspace: string | undefined, requested: string, content: string): Promise<string> {
   if (!workspace) throw new WorkspaceError('No workspace folder is set.')
-  if (isRemoteWorkspaceUri(workspace)) {
-    return callRemoteWorkspace<string>(workspace, 'files.saveArtifact', { path: requested, content })
-  }
   const clean = requested.trim().replace(/^[/\\]+/, '')
   if (!clean) throw new WorkspaceError('A file path is required.')
+  if (isRemoteWorkspaceUri(workspace)) {
+    const decision = await evaluateFileWritePolicy(workspace, clean)
+    if (!decision.allowed) {
+      throw new WorkspaceError(decision.reason ?? `Writing to "${clean}" is blocked by project security policy.`)
+    }
+    return callRemoteWorkspace<string>(workspace, 'files.saveArtifact', { path: clean, content })
+  }
+  const root = await resolveInsideReal(workspace, '.')
   const file = await resolveInsideReal(workspace, clean)
+  const rel = relative(root, file).replace(/\\/g, '/') || clean
+  const decision = await evaluateFileWritePolicy(workspace, rel)
+  if (!decision.allowed) {
+    throw new WorkspaceError(decision.reason ?? `Writing to "${rel}" is blocked by project security policy.`)
+  }
   await mkdir(dirname(file), { recursive: true })
   await writeFile(file, content, 'utf8')
   invalidateWorkspaceFilesCache(workspace)
-  const root = await realpath(resolve(workspace)).catch(() => resolve(workspace))
-  return relative(root, file).replace(/\\/g, '/')
+  return rel
 }
 
 export interface PreparedEdit {

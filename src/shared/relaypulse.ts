@@ -23,6 +23,24 @@ export function isStagingOrigin(rawOrigin?: string | null): boolean {
   }
 }
 
+export function isRelayPulseBaseUrl(rawUrl?: string | null): boolean {
+  const clean = (rawUrl || '').trim()
+  if (!clean) return false
+  try {
+    const parsed = new URL(clean)
+    const origin = parsed.origin.toLowerCase()
+    const host = parsed.hostname.toLowerCase()
+    return (
+      origin === RELAYPULSE_PROD_ORIGIN.toLowerCase() ||
+      origin === RELAYPULSE_STAGING_ORIGIN.toLowerCase() ||
+      host === 'rpulse.top' ||
+      host.endsWith('.rpulse.top')
+    )
+  } catch {
+    return false
+  }
+}
+
 export const ALLOWED_EMAIL_DOMAINS = [
   'gmail.com',
   'outlook.com',
@@ -45,6 +63,8 @@ export interface RelayPulseGroupOption {
 }
 
 export const UNFILTERED_DEEPSEEK_GROUP_ID = 'deepseek-unfiltered'
+/** Global switch pausing new subscription sign-ups, renewals, and tier changes while keeping active plans valid. */
+export const USER_SUBSCRIPTIONS_PAUSED = false
 export const UNFILTERED_DEEPSEEK_MODELS = [
   'deepseek-v4.1-flash-abliterated',
   'deepseek-v4.1-flash-abliterated-fast',
@@ -102,8 +122,6 @@ export interface SubscriptionCategoryPlan {
   name: string
   badge: string
   priceCny: number
-  weeklyLimitUsd: number
-  monthlyLimitUsd: number
   preferredKeyGroup: string
   eligibleGroups: readonly string[]
   highlights: readonly string[]
@@ -181,160 +199,202 @@ export const SUBSCRIPTION_CATEGORY_SPECS: readonly SubscriptionCategorySpec[] = 
 
 export const SUBSCRIPTION_CATEGORY_PLANS: readonly SubscriptionCategoryPlan[] = [
   {
-    id: 'gpt_standard',
-    category: 'gpt',
-    level: 'standard',
-    name: 'GPT 标准版',
-    badge: '月度基础',
-    priceCny: 39.9,
-    weeklyLimitUsd: 9.5,
-    monthlyLimitUsd: 38,
-    preferredKeyGroup: 'gpt-pro',
-    eligibleGroups: ['gpt-pro'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '满足日常编码协作、对话与推理需求', '覆盖 GPT 主力与 Codex 代码模型'],
-  },
-  {
-    id: 'gpt_pro',
-    category: 'gpt',
-    level: 'pro',
-    name: 'GPT 进阶版',
-    badge: '高额进阶',
-    priceCny: 79.9,
-    weeklyLimitUsd: 19,
-    monthlyLimitUsd: 76,
-    preferredKeyGroup: 'gpt-pro',
-    eligibleGroups: ['gpt-pro'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '更高并发吞吐与双倍以上周期可用空间', '适合长程 Agent 任务与重度深度推理'],
-  },
-  {
     id: 'claude_standard',
     category: 'claude',
     level: 'standard',
     name: 'Claude 标准版',
-    badge: '月度基础',
-    priceCny: 69.9,
-    weeklyLimitUsd: 17,
-    monthlyLimitUsd: 68,
+    badge: '标准版',
+    priceCny: 99,
     preferredKeyGroup: 'claude-kiro',
     eligibleGroups: ['claude-kiro'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '高性价比日常编程与稳定工程主力', '覆盖 Sonnet / Haiku 全场景协作'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '高性价比日常编程与稳定工程主力', '覆盖 Claude Kiro 专属通道'],
   },
   {
     id: 'claude_pro',
     category: 'claude',
     level: 'pro',
     name: 'Claude 进阶版',
-    badge: '高额进阶',
-    priceCny: 139.9,
-    weeklyLimitUsd: 34,
-    monthlyLimitUsd: 136,
+    badge: '进阶版',
+    priceCny: 199,
     preferredKeyGroup: 'claude-kiro',
     eligibleGroups: ['claude-kiro'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '充沛周期用量支撑大型重构与高频任务', '适合复杂多轮代码推演与连续开发'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '充沛周期空间支撑大型重构与高频任务', '适合复杂多轮代码推演与连续开发'],
+  },
+  {
+    id: 'claude_max',
+    category: 'claude',
+    level: 'max',
+    name: 'Claude 旗舰版',
+    badge: '旗舰版',
+    priceCny: 399,
+    preferredKeyGroup: 'claude-kiro',
+    eligibleGroups: ['claude-kiro'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '旗舰级周期可用空间，从容应对重度 Agent 开发', '全天候高强度工程协作首选'],
+  },
+  {
+    id: 'gpt_standard',
+    category: 'gpt',
+    level: 'standard',
+    name: 'GPT 标准版',
+    badge: '标准版',
+    priceCny: 69,
+    preferredKeyGroup: 'gpt-pro',
+    eligibleGroups: ['gpt-pro', 'gpt-pro-normal', 'gpt-plus', 'gpt-own-plus', 'gpt-plus-012', 'gpt-plus-007'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '满足日常编码协作、对话与推理需求', '覆盖 GPT Pro / Plus 专属模型池'],
+  },
+  {
+    id: 'gpt_pro',
+    category: 'gpt',
+    level: 'pro',
+    name: 'GPT 进阶版',
+    badge: '进阶版',
+    priceCny: 139,
+    preferredKeyGroup: 'gpt-pro',
+    eligibleGroups: ['gpt-pro', 'gpt-pro-normal', 'gpt-plus', 'gpt-own-plus', 'gpt-plus-012', 'gpt-plus-007'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '更高并发吞吐与更大周期可用空间', '适合长程 Agent 任务与重度深度推理'],
+  },
+  {
+    id: 'gpt_max',
+    category: 'gpt',
+    level: 'max',
+    name: 'GPT 旗舰版',
+    badge: '旗舰版',
+    priceCny: 269,
+    preferredKeyGroup: 'gpt-pro',
+    eligibleGroups: ['gpt-pro', 'gpt-pro-normal', 'gpt-plus', 'gpt-own-plus', 'gpt-plus-012', 'gpt-plus-007'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '旗舰级周期可用空间，高强度 Codex 开发无忧', '适合多任务并发与全天候代码工程'],
   },
   {
     id: 'gemini_standard',
     category: 'gemini',
     level: 'standard',
     name: 'Gemini 标准版',
-    badge: '月度基础',
-    priceCny: 34.9,
-    weeklyLimitUsd: 8.5,
-    monthlyLimitUsd: 34,
+    badge: '标准版',
+    priceCny: 59,
     preferredKeyGroup: 'gemini',
-    eligibleGroups: ['gemini'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '超长 2M 上下文阅读与代码理解', '适合日常文档梳理与多模态问答'],
+    eligibleGroups: ['gemini', 'gemini-ultra'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '超长 2M 上下文阅读与代码理解', '适合日常文档梳理与多模态问答'],
   },
   {
     id: 'gemini_pro',
     category: 'gemini',
     level: 'pro',
     name: 'Gemini 进阶版',
-    badge: '高额进阶',
-    priceCny: 69.9,
-    weeklyLimitUsd: 17,
-    monthlyLimitUsd: 68,
+    badge: '进阶版',
+    priceCny: 119,
     preferredKeyGroup: 'gemini',
-    eligibleGroups: ['gemini'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '更大可用余量，支持高频视觉与仓库扫描', '从容应对连续多模态长文检索任务'],
+    eligibleGroups: ['gemini', 'gemini-ultra'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '更大可用余量，支持高频视觉与仓库扫描', '从容应对连续多模态长文检索任务'],
   },
   {
-    id: 'deepseek_standard',
-    category: 'deepseek',
-    level: 'standard',
-    name: 'DeepSeek 标准版',
-    badge: '月度基础',
-    priceCny: 14.9,
-    weeklyLimitUsd: 3.5,
-    monthlyLimitUsd: 14,
-    preferredKeyGroup: 'deepseek',
-    eligibleGroups: ['deepseek', 'deepseek-max', 'deepseek-bailian-1017'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '高性价比日常推理、问答与代码协作', '覆盖 DeepSeek V4 / V4.1 / Pro 主力'],
-  },
-  {
-    id: 'deepseek_pro',
-    category: 'deepseek',
-    level: 'pro',
-    name: 'DeepSeek 进阶版',
-    badge: '高额进阶',
-    priceCny: 29.9,
-    weeklyLimitUsd: 7.25,
-    monthlyLimitUsd: 29,
-    preferredKeyGroup: 'deepseek',
-    eligibleGroups: ['deepseek', 'deepseek-max', 'deepseek-bailian-1017'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '双倍以上周可用空间，长程推演更从容', '适合重度代码分析与全天候深度推理'],
-  },
-  {
-    id: 'zhipu_standard',
-    category: 'zhipu',
-    level: 'standard',
-    name: '智谱 GLM 标准版',
-    badge: '月度基础',
-    priceCny: 14.9,
-    weeklyLimitUsd: 3.5,
-    monthlyLimitUsd: 14,
-    preferredKeyGroup: 'zhipu',
-    eligibleGroups: ['zhipu'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '轻量高效中文写作与日常开发辅助', '覆盖 GLM-5.3 / 5.2 / Flash 全系模型'],
-  },
-  {
-    id: 'zhipu_pro',
-    category: 'zhipu',
-    level: 'pro',
-    name: '智谱 GLM 进阶版',
-    badge: '高额进阶',
-    priceCny: 29.9,
-    weeklyLimitUsd: 7.25,
-    monthlyLimitUsd: 29,
-    preferredKeyGroup: 'zhipu',
-    eligibleGroups: ['zhipu'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '更大可用周期容量，支持海量文档阅读', '适合长程多轮任务与全库代码辅助'],
+    id: 'gemini_max',
+    category: 'gemini',
+    level: 'max',
+    name: 'Gemini 旗舰版',
+    badge: '旗舰版',
+    priceCny: 229,
+    preferredKeyGroup: 'gemini',
+    eligibleGroups: ['gemini', 'gemini-ultra'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '旗舰级周期可用空间，海量多模态文档畅读', '适合全仓代码审阅与高频视觉分析'],
   },
   {
     id: 'kimi_standard',
     category: 'kimi',
     level: 'standard',
     name: 'Kimi 标准版',
-    badge: '月度基础',
-    priceCny: 24.9,
-    weeklyLimitUsd: 6,
-    monthlyLimitUsd: 24,
+    badge: '标准版',
+    priceCny: 59,
     preferredKeyGroup: 'kimi',
     eligibleGroups: ['kimi', 'kimi-max'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '长文精读与结构化深度分析优选', '覆盖 Kimi K3 与 K2.7 Code 主力'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '长文精读与结构化深度分析优选', '覆盖 Kimi K3 与 K2.7 Code 主力'],
   },
   {
     id: 'kimi_pro',
     category: 'kimi',
     level: 'pro',
     name: 'Kimi 进阶版',
-    badge: '高额进阶',
-    priceCny: 49.9,
-    weeklyLimitUsd: 12,
-    monthlyLimitUsd: 48,
+    badge: '进阶版',
+    priceCny: 119,
     preferredKeyGroup: 'kimi',
     eligibleGroups: ['kimi', 'kimi-max'],
-    highlights: ['每周一 00:00 UTC 自动刷新周期额度', '充裕周度配额满足高频旗舰 K3 调用', '适合长文档综合与大型代码工程'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '充裕周期空间满足高频旗舰 K3 调用', '适合长文档综合与大型代码工程'],
+  },
+  {
+    id: 'kimi_max',
+    category: 'kimi',
+    level: 'max',
+    name: 'Kimi 旗舰版',
+    badge: '旗舰版',
+    priceCny: 229,
+    preferredKeyGroup: 'kimi',
+    eligibleGroups: ['kimi', 'kimi-max'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '旗舰级周期可用空间，高频 K3 / Code 畅用', '适配超长资料综述与复杂代码重构'],
+  },
+  {
+    id: 'zhipu_standard',
+    category: 'zhipu',
+    level: 'standard',
+    name: '智谱 GLM 标准版',
+    badge: '标准版',
+    priceCny: 39,
+    preferredKeyGroup: 'zhipu',
+    eligibleGroups: ['zhipu'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '高效中文写作与日常开发辅助', '覆盖 GLM-5.3 / 5.2 / Flash 全系模型'],
+  },
+  {
+    id: 'zhipu_pro',
+    category: 'zhipu',
+    level: 'pro',
+    name: '智谱 GLM 进阶版',
+    badge: '进阶版',
+    priceCny: 79,
+    preferredKeyGroup: 'zhipu',
+    eligibleGroups: ['zhipu'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '更大周期可用容量，支持海量文档阅读', '适合长程多轮任务与全库代码辅助'],
+  },
+  {
+    id: 'zhipu_max',
+    category: 'zhipu',
+    level: 'max',
+    name: '智谱 GLM 旗舰版',
+    badge: '旗舰版',
+    priceCny: 149,
+    preferredKeyGroup: 'zhipu',
+    eligibleGroups: ['zhipu'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '旗舰级周期可用空间，全天候高强度使用', '适合重度中文长文创作与连续研发'],
+  },
+  {
+    id: 'deepseek_standard',
+    category: 'deepseek',
+    level: 'standard',
+    name: 'DeepSeek 标准版',
+    badge: '标准版',
+    priceCny: 29,
+    preferredKeyGroup: 'deepseek',
+    eligibleGroups: ['deepseek', 'deepseek-max', 'deepseek-bailian-1017'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '高性价比日常推理、问答与代码协作', '覆盖 DeepSeek V4 / V4.1 / Pro 主力'],
+  },
+  {
+    id: 'deepseek_pro',
+    category: 'deepseek',
+    level: 'pro',
+    name: 'DeepSeek 进阶版',
+    badge: '进阶版',
+    priceCny: 59,
+    preferredKeyGroup: 'deepseek',
+    eligibleGroups: ['deepseek', 'deepseek-max', 'deepseek-bailian-1017'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '更大周期可用空间，长程推演更从容', '适合重度代码分析与全天候深度推理'],
+  },
+  {
+    id: 'deepseek_max',
+    category: 'deepseek',
+    level: 'max',
+    name: 'DeepSeek 旗舰版',
+    badge: '旗舰版',
+    priceCny: 119,
+    preferredKeyGroup: 'deepseek',
+    eligibleGroups: ['deepseek', 'deepseek-max', 'deepseek-bailian-1017'],
+    highlights: ['周期可用额度自动刷新，触顶平滑回退余额', '旗舰级周期可用空间，高并发自动化推演首选', '全天候重度推理与复杂代码分析'],
   },
 ] as const
 
@@ -482,8 +542,11 @@ export function estimateModelUsageCostUsd(
     }
   }
 
+  // `inputTokens` across Atrium providers represents total input tokens (uncached + cached),
+  // so subtract cached read/write tokens before applying the uncached input rate.
+  const uncachedInTok = Math.max(0, inTok - cacheReadTok - cacheWriteTok)
   const cost =
-    (inTok * inRate +
+    (uncachedInTok * inRate +
       outTok * outRate +
       cacheReadTok * cacheRate +
       cacheWriteTok * writeRate) /

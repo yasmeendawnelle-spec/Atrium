@@ -37,6 +37,7 @@ import {
 
 const DEFAULT_CONVERSATION_KEY = '__default__'
 const DEFAULT_OFFSCREEN_BOUNDS = { x: 0, y: 0, width: 960, height: 640 }
+export const MAX_LIVE_BROWSER_SESSIONS = 4
 
 const COLLECT_DOM_SCRIPT = `(() => {
   const sel = 'a[href], button, input, select, textarea, [role="button"], [role="link"]';
@@ -339,11 +340,14 @@ export interface BrowserControllerOptions {
   userDataDir?: string
   preferCdp?: boolean
   initialMode?: BrowserMode
+  maxLiveSessions?: number
 }
 
 interface ElectronSessionState {
   key: string
   conversationId?: string
+  lastUsedAt: number
+  lastUsedSeq: number
   pageOpen: boolean
   lastRequestedUrl: string
   consoleLogs: BrowserConsoleEntry[]
@@ -361,9 +365,28 @@ interface ElectronSessionState {
   lastCapturedLayoutKey: string
 }
 
+export function selectLruEvictionKeys(
+  entries: ReadonlyArray<{ key: string; lastUsedSeq: number }>,
+  maxLive: number,
+  protectedKeys: ReadonlySet<string>,
+): string[] {
+  const cap = Math.max(1, Math.floor(maxLive))
+  if (entries.length <= cap) return []
+  const overflow = entries.length - cap
+  const sorted = [...entries].sort((a, b) => a.lastUsedSeq - b.lastUsedSeq)
+  const victims: string[] = []
+  for (const item of sorted) {
+    if (victims.length >= overflow) break
+    if (protectedKeys.has(item.key)) continue
+    victims.push(item.key)
+  }
+  return victims
+}
+
 export class BuiltinBrowserController {
   private readonly profileDir: string
   private readonly preferCdp: boolean
+  private readonly maxLiveSessions: number
   private chromeBin: ChromeBinaryInfo | null
   private mode: BrowserMode
   private baseUserAgent = ''
@@ -376,6 +399,7 @@ export class BuiltinBrowserController {
 
   // Per-conversation Electron WebContentsView sessions
   private readonly sessions = new Map<string, ElectronSessionState>()
+  private lruClock = 0
   private activeConversationKey = DEFAULT_CONVERSATION_KEY
   private dockedView: WebContentsView | null = null
   private dockedSessionKey: string | null = null
@@ -409,6 +433,10 @@ export class BuiltinBrowserController {
   constructor(opts: BrowserControllerOptions = {}) {
     this.profileDir = opts.userDataDir ? join(opts.userDataDir, 'chrome-profile') : join(process.cwd(), '.chrome-profile')
     this.preferCdp = opts.preferCdp === true
+    this.maxLiveSessions =
+      typeof opts.maxLiveSessions === 'number' && Number.isFinite(opts.maxLiveSessions) && opts.maxLiveSessions >= 1
+        ? Math.floor(opts.maxLiveSessions)
+        : MAX_LIVE_BROWSER_SESSIONS
     this.mode = normalizeBrowserMode(opts.initialMode, 'google')
     this.chromeBin = this.preferCdp ? findInstalledChrome(this.mode === 'edge' ? 'edge-cdp' : 'chrome-cdp') : null
   }
@@ -418,6 +446,101 @@ export class BuiltinBrowserController {
     return clean || this.activeConversationKey || DEFAULT_CONVERSATION_KEY
   }
 
+  private touchSession(sess: ElectronSessionState): void {
+    sess.lastUsedAt = Date.now()
+    sess.lastUsedSeq = ++this.lruClock
+  }
+
+  private hasLiveViews(sess: ElectronSessionState): boolean {
+    this.pruneEmbeddedTabs(sess)
+    return sess.embeddedTabs.length > 0 || Boolean(sess.view && !sess.view.webContents.isDestroyed())
+  }
+
+  private evictLruSessionsIfNeeded(protectedKey: string): void {
+    const liveEntries: Array<{ key: string; lastUsedSeq: number }> = []
+    for (const sess of this.sessions.values()) {
+      if (this.hasLiveViews(sess)) {
+        liveEntries.push({ key: sess.key, lastUsedSeq: sess.lastUsedSeq })
+      }
+    }
+    if (liveEntries.length <= this.maxLiveSessions) return
+
+    const preferredProtected = new Set<string>([protectedKey])
+    if (this.dockedLive && this.dockedSessionKey) preferredProtected.add(this.dockedSessionKey)
+    if (this.activeConversationKey) preferredProtected.add(this.activeConversationKey)
+
+    let victims = selectLruEvictionKeys(liveEntries, this.maxLiveSessions, preferredProtected)
+    if (liveEntries.length - victims.length > this.maxLiveSessions) {
+      const strictProtected = new Set<string>([protectedKey])
+      victims = selectLruEvictionKeys(liveEntries, this.maxLiveSessions, strictProtected)
+    }
+    for (const victimKey of victims) {
+      this.closeSessionByKey(victimKey)
+    }
+  }
+
+  private closeSessionByKey(key: string): BrowserSnapshot {
+    const sess = this.sessions.get(key)
+    if (!sess) {
+      const info = this.engineInfo()
+      const cleanCid = key !== DEFAULT_CONVERSATION_KEY ? key : undefined
+      return {
+        ...(cleanCid ? { conversationId: cleanCid } : {}),
+        open: false,
+        url: '',
+        title: '',
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        elements: [],
+        consoleLogs: [],
+        mode: this.mode,
+        engine: info.engine,
+        browserLabel: info.browserLabel,
+        tabs: [],
+        popoutOpen: false,
+        dockedLive: false,
+      }
+    }
+    const wasOpen = sess.pageOpen || this.hasLiveViews(sess)
+    ++sess.openSeq
+    this.destroySessionTabs(sess)
+    sess.pageOpen = false
+    sess.lastElements = []
+    sess.cursor = undefined
+    this.clearScreenshotCache(sess)
+    sess.lastCapturedLayoutKey = ''
+    sess.lastError = undefined
+    if (this.lastLayout?.conversationId === sess.key) {
+      this.lastLayout = { ...this.lastLayout, visible: false }
+    }
+    if (this.activeConversationKey === sess.key) {
+      this.activeConversationKey = DEFAULT_CONVERSATION_KEY
+    }
+    if (sess.key !== DEFAULT_CONVERSATION_KEY) {
+      this.sessions.delete(sess.key)
+    }
+    const closed = this.closedState(sess)
+    if (wasOpen) {
+      this.onStateChange?.(closed)
+    }
+    return closed
+  }
+
+  closeSession(conversationId?: string): BrowserSnapshot {
+    const clean = typeof conversationId === 'string' ? conversationId.trim() : ''
+    const key = clean || this.activeConversationKey || DEFAULT_CONVERSATION_KEY
+    return this.closeSessionByKey(key)
+  }
+
+  liveSessionKeys(): string[] {
+    const keys: string[] = []
+    for (const sess of this.sessions.values()) {
+      if (this.hasLiveViews(sess)) keys.push(sess.key)
+    }
+    return keys
+  }
+
   private getOrCreateSession(conversationId?: string): ElectronSessionState {
     const key = this.resolveSessionKey(conversationId)
     let sess = this.sessions.get(key)
@@ -425,6 +548,8 @@ export class BuiltinBrowserController {
       sess = {
         key,
         ...(key !== DEFAULT_CONVERSATION_KEY ? { conversationId: key } : {}),
+        lastUsedAt: Date.now(),
+        lastUsedSeq: ++this.lruClock,
         pageOpen: false,
         lastRequestedUrl: '',
         consoleLogs: [],
@@ -442,6 +567,8 @@ export class BuiltinBrowserController {
         lastCapturedLayoutKey: '',
       }
       this.sessions.set(key, sess)
+    } else {
+      this.touchSession(sess)
     }
     return sess
   }
@@ -994,16 +1121,20 @@ export class BuiltinBrowserController {
     sess.embeddedTabs.push(tab)
     sess.activeTabId = id
     sess.view = view
+    this.touchSession(sess)
+    this.evictLruSessionsIfNeeded(sess.key)
     return tab
   }
 
   private ensureView(sess: ElectronSessionState): WebContentsView {
     this.pruneEmbeddedTabs(sess)
+    this.touchSession(sess)
     const active = sess.embeddedTabs.find((t) => t.id === sess.activeTabId) ?? sess.embeddedTabs[0]
     if (active) {
       sess.activeTabId = active.id
       sess.view = active.view
       this.ensureViewAddedToHost(active.view)
+      this.evictLruSessionsIfNeeded(sess.key)
       return active.view
     }
     return this.createEmbeddedTab(sess).view
@@ -1216,6 +1347,7 @@ export class BuiltinBrowserController {
     if (!sess || !sess.pageOpen || !sess.view || sess.view.webContents.isDestroyed()) {
       return this.state(conversationId)
     }
+    this.touchSession(sess)
     const wc = sess.view.webContents
     try {
       const res = (await wc.executeJavaScript(COLLECT_DOM_SCRIPT)) as BrowserElementRef[]
@@ -1302,6 +1434,7 @@ export class BuiltinBrowserController {
       }
     }
 
+    this.touchSession(sess)
     this.ensureViewAddedToHost(sess.view)
     const bounds = {
       x: Math.round(rawLayout.x),
@@ -1414,6 +1547,9 @@ export class BuiltinBrowserController {
     }
     if (this.isCdpMode()) {
       return this.actionCdp(act, cid)
+    }
+    if (act.kind === 'close') {
+      return this.closeSession(cid)
     }
     const sess = this.getOrCreateSession(cid)
     return this.actionElectron(sess, act)
@@ -1581,14 +1717,22 @@ export class BuiltinBrowserController {
     if (sess.view && !tabs.some((tab) => tab.view === sess.view)) {
       this.removeViewFromHost(sess.view)
       if (!sess.view.webContents.isDestroyed()) {
-        sess.view.webContents.close()
+        try {
+          sess.view.webContents.close({ waitForBeforeUnload: false })
+        } catch {
+          /* ignore */
+        }
       }
     }
     for (const tab of tabs) {
       if (this.dockedView === tab.view) this.hideDockedView()
       this.removeViewFromHost(tab.view)
       if (!tab.view.webContents.isDestroyed()) {
-        tab.view.webContents.close()
+        try {
+          tab.view.webContents.close({ waitForBeforeUnload: false })
+        } catch {
+          /* ignore */
+        }
       }
     }
     sess.view = null
@@ -1596,20 +1740,7 @@ export class BuiltinBrowserController {
 
   private async actionElectron(sess: ElectronSessionState, act: BrowserActionInput): Promise<BrowserSnapshot> {
     if (act.kind === 'close') {
-      ++sess.openSeq
-      this.destroySessionTabs(sess)
-      sess.pageOpen = false
-      sess.lastElements = []
-      sess.cursor = undefined
-      this.clearScreenshotCache(sess)
-      sess.lastCapturedLayoutKey = ''
-      sess.lastError = undefined
-      if (sess.key !== DEFAULT_CONVERSATION_KEY) {
-        this.sessions.delete(sess.key)
-      }
-      const closed = this.closedState(sess)
-      this.onStateChange?.(closed)
-      return closed
+      return this.closeSessionByKey(sess.key)
     }
 
     if (act.kind === 'launch') {
@@ -1672,7 +1803,11 @@ export class BuiltinBrowserController {
         if (removed.view === sess.view) sess.view = null
         this.removeViewFromHost(removed.view)
         if (!removed.view.webContents.isDestroyed()) {
-          removed.view.webContents.close()
+          try {
+            removed.view.webContents.close({ waitForBeforeUnload: false })
+          } catch {
+            /* ignore */
+          }
         }
       }
       if (sess.activeTabId === act.tabId || !sess.embeddedTabs.some((t) => t.id === sess.activeTabId)) {
@@ -2011,6 +2146,7 @@ export class BuiltinBrowserController {
     const sess = this.sessions.get(this.resolveSessionKey(conversationId))
     const view = sess?.pageOpen && sess.view && !sess.view.webContents.isDestroyed() ? sess.view : null
     if (!view) return { value: 'No browser page is open yet. Call browser_open first.', isError: true }
+    if (sess) this.touchSession(sess)
     try {
       const res = await view.webContents.executeJavaScript(`(async () => { return (${script}); })()`)
       if (res === undefined) return { value: 'undefined' }

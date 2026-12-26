@@ -375,19 +375,22 @@ export async function stageGitFiles(dir: string, paths: string[], staged: boolea
 /** Extracts a standalone unified patch for a single 0-based hunk index inside a file diff. */
 export function buildSingleHunkPatch(fileDiff: string, hunkIndex: number, fallbackPath?: string): string | null {
   if (!fileDiff.trim() || hunkIndex < 0) return null
-  const lines = fileDiff.replace(/\r\n/g, '\n').split('\n')
+  // Split on LF only: in a file stored with CRLF the "\r" ends every content line, and
+  // `git apply` rejects a hunk whose lines lost it. Only header lines get a stray "\r" removed.
+  const lines = fileDiff.split('\n')
   const headers: string[] = []
   const hunks: string[][] = []
   let currentHunk: string[] | null = null
 
-  for (const line of lines) {
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\r$/, '')
     if (line.startsWith('@@ ')) {
       currentHunk = [line]
       hunks.push(currentHunk)
       continue
     }
     if (currentHunk) {
-      currentHunk.push(line)
+      currentHunk.push(rawLine)
     } else if (
       line.startsWith('diff --git ') ||
       line.startsWith('index ') ||
@@ -735,7 +738,9 @@ export function splitUnifiedGitDiff(raw: string): Map<string, string> {
     if (!chunk.startsWith('diff --git ')) continue
     const path = extractPathFromDiffBlock(chunk)
     if (!path) continue
-    out.set(path, chunk.replace(/\s+$/, '').slice(0, DIFF_CHAR_CAP))
+    // Drop only the final line feeds. In a CRLF file the last line's "\r" (and any trailing
+    // spaces on a context line) are content, and a hunk patch built without them no longer applies.
+    out.set(path, chunk.replace(/\n+$/, '').slice(0, DIFF_CHAR_CAP))
   }
   return out
 }

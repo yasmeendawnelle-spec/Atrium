@@ -32,6 +32,7 @@ import type {
   RelayPulseAccountState,
   SandboxCapabilities,
   SkillInfo,
+  SkydiveState,
   TerminalSessionInfo,
   TokenUsage,
   ToolRunStatus,
@@ -46,6 +47,7 @@ import type {
 } from '@shared/platform.ts'
 import { call, getProvidersMutationSeq, getSettingsMutationSeq, shell } from './api.ts'
 import { RELAYPULSE_DEFAULT_ORIGIN } from '@shared/relaypulse.ts'
+import { DEFAULT_SKYDIVE_SHORTCUT } from '@shared/skydive.ts'
 
 export type View = 'chat' | 'connections' | 'market' | 'automations' | 'knowledge' | 'platform' | 'apps' | 'settings'
 
@@ -160,6 +162,7 @@ export interface State {
   browserSnapshot: BrowserSnapshot | null
   browserSnapshotsByChat: Record<string, BrowserSnapshot>
   browserRequestedOpen: number
+  browserOcclusionCount?: number
   previewServers: PreviewServerInfo[]
   chats: ConversationMeta[]
   activeChatId: string | null
@@ -185,6 +188,7 @@ export interface State {
   drafts: Record<string, ChatDraft>
   sessionAllows: string[]
   changesRevision: number
+  appVersion: string
   update: UpdateState | null
   updatePromptForced: boolean
   snoozedUpdateKey: string | null
@@ -194,6 +198,7 @@ export interface State {
   platformActiveSessionId: string | null
   pinnedApps: PinnedArtifactApp[]
   ideStatus: IdeBridgeStatus | null
+  skydive: SkydiveState
   toast: { id: number; text: string; tone: 'ok' | 'error' } | null
 }
 
@@ -275,6 +280,7 @@ let state: State = {
   browserSnapshot: null,
   browserSnapshotsByChat: {},
   browserRequestedOpen: 0,
+  browserOcclusionCount: 0,
   previewServers: [],
   chats: [],
   activeChatId: null,
@@ -289,6 +295,7 @@ let state: State = {
   drafts: loadPersistedDrafts(),
   sessionAllows: [],
   changesRevision: 0,
+  appVersion: '',
   update: null,
   updatePromptForced: false,
   snoozedUpdateKey: null,
@@ -298,6 +305,15 @@ let state: State = {
   platformActiveSessionId: null,
   pinnedApps: [],
   ideStatus: null,
+  skydive: {
+    enabled: false,
+    open: false,
+    mode: 'collaborate',
+    paused: false,
+    shortcut: DEFAULT_SKYDIVE_SHORTCUT,
+    conversationId: null,
+    annotationCount: 0,
+  },
   toast: null,
 }
 
@@ -324,13 +340,66 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
   for (const l of listeners) l()
 }
 
+const subscribeStore = (listener: () => void): (() => void) => {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
 export function useStore<T>(selector: (s: State) => T): T {
-  return useSyncExternalStore(
-    (l) => {
-      listeners.add(l)
-      return () => listeners.delete(l)
-    },
-    () => selector(state),
+  return useSyncExternalStore(subscribeStore, () => selector(state))
+}
+
+const browserOccluders = new Set<string>()
+let browserOccluderSeq = 0
+
+export function pushBrowserOcclusion(id?: string): () => void {
+  const token = id ?? `occ_${++browserOccluderSeq}`
+  if (!browserOccluders.has(token)) {
+    browserOccluders.add(token)
+    setState({ browserOcclusionCount: browserOccluders.size })
+  }
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    if (browserOccluders.delete(token)) {
+      setState({ browserOcclusionCount: browserOccluders.size })
+    }
+  }
+}
+
+export function isUpdatePromptVisible(s: State): boolean {
+  const update = s.update
+  const status = update?.status
+  const activeStage = status === 'available' || status === 'downloading' || status === 'downloaded'
+  if (!update || !activeStage) return false
+  const forced = s.updatePromptForced
+  const stageKey = `${status}:${update.version ?? ''}`
+  const skippedThis =
+    !forced &&
+    status === 'available' &&
+    update.source !== 'manual' &&
+    Boolean(update.version && s.settings?.skippedUpdateVersion === update.version)
+  const hiddenOnSettings = !forced && s.settingsOpen
+  const snoozedThis = !forced && s.snoozedUpdateKey === stageKey
+  return !skippedThis && !hiddenOnSettings && !snoozedThis
+}
+
+export function isBrowserOccluded(s: State): boolean {
+  return Boolean(
+    s.settingsOpen ||
+      s.paletteOpen ||
+      s.shortcutsOpen ||
+      s.fleetOpen ||
+      s.policyOpen ||
+      s.sessionImportOpen ||
+      s.accountModalOpen ||
+      s.pluginDiscoveryOpen ||
+      s.archiveModeOpen ||
+      (s.browserOcclusionCount ?? 0) > 0 ||
+      isUpdatePromptVisible(s),
   )
 }
 
@@ -557,6 +626,63 @@ export function clearDiffComments(key: string): void {
   })
 }
 
+const pendingSideDeltas = new Map<string, { queryId: string; text: string }>()
+let sideFlushHandle: number | ReturnType<typeof setTimeout> | null = null
+let sideFlushUsesRaf = false
+
+function scheduleSideDeltaFlush(): void {
+  if (sideFlushHandle !== null) return
+  if (typeof requestAnimationFrame === 'function') {
+    sideFlushUsesRaf = true
+    sideFlushHandle = requestAnimationFrame(() => {
+      sideFlushHandle = null
+      flushSideDeltas()
+    })
+  } else {
+    sideFlushUsesRaf = false
+    sideFlushHandle = setTimeout(() => {
+      sideFlushHandle = null
+      flushSideDeltas()
+    }, 16)
+  }
+}
+
+export function flushSideDeltas(): void {
+  if (sideFlushHandle !== null) {
+    if (sideFlushUsesRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(sideFlushHandle as number)
+    } else {
+      clearTimeout(sideFlushHandle as ReturnType<typeof setTimeout>)
+    }
+    sideFlushHandle = null
+  }
+  if (pendingSideDeltas.size === 0) return
+  const batch = new Map(pendingSideDeltas)
+  pendingSideDeltas.clear()
+
+  setState((s) => {
+    let nextSideChats: State['sideChats'] | null = null
+    for (const [id, delta] of batch) {
+      const cur = (nextSideChats ?? s.sideChats)[id]
+      if (!cur || cur.queryId !== delta.queryId) continue
+      if (!nextSideChats) nextSideChats = { ...s.sideChats }
+      nextSideChats[id] = { ...cur, answer: cur.answer + delta.text }
+    }
+    return nextSideChats ? { sideChats: nextSideChats } : {}
+  })
+}
+
+function queueSideDelta(id: string, queryId: string, chunk: string): void {
+  if (!chunk) return
+  const existing = pendingSideDeltas.get(id)
+  if (existing && existing.queryId === queryId) {
+    existing.text += chunk
+  } else {
+    pendingSideDeltas.set(id, { queryId, text: chunk })
+  }
+  scheduleSideDeltaFlush()
+}
+
 function updateTurn(id: string, fn: (t: LiveTurn) => Partial<LiveTurn>): void {
   setState((s) => {
     const cur = s.live[id] ?? emptyTurn()
@@ -718,18 +844,10 @@ function onAgent(e: AgentEvent): void {
       }
       return
     case 'side_delta':
-      setState((s) => {
-        const cur = s.sideChats[id]
-        if (!cur || cur.queryId !== e.queryId) return {}
-        return {
-          sideChats: {
-            ...s.sideChats,
-            [id]: { ...cur, answer: cur.answer + e.text },
-          },
-        }
-      })
+      queueSideDelta(id, e.queryId, e.text)
       return
     case 'side_done':
+      flushSideDeltas()
       setState((s) => {
         const cur = s.sideChats[id]
         if (!cur || cur.queryId !== e.queryId) return {}
@@ -776,6 +894,7 @@ function onAgent(e: AgentEvent): void {
         stopping: false,
         hasText: false,
         hasReasoning: false,
+        tools: {},
         approvals: [],
         compacting: undefined,
         retryWait: undefined,
@@ -788,7 +907,6 @@ function onAgent(e: AgentEvent): void {
 }
 
 const terminalChunkListeners = new Map<string, Set<(chunk: string) => void>>()
-const terminalLocalBuffers = new Map<string, string>()
 
 export function subscribeTerminalOutput(id: string, cb: (chunk: string) => void): () => void {
   let set = terminalChunkListeners.get(id)
@@ -804,10 +922,6 @@ export function subscribeTerminalOutput(id: string, cb: (chunk: string) => void)
       if (s.size === 0) terminalChunkListeners.delete(id)
     }
   }
-}
-
-export function clearTerminalLocalBuffer(id: string): void {
-  terminalLocalBuffers.set(id, '')
 }
 
 export function requestOpenTerminalDrawer(): void {
@@ -965,8 +1079,6 @@ export function handleCoreEvent(event: CoreEvent): void {
   else if (event.channel === 'terminal') {
     const t = event.payload
     if (t.type === 'data') {
-      const prev = terminalLocalBuffers.get(t.id) ?? ''
-      terminalLocalBuffers.set(t.id, (prev + t.chunk).slice(-100_000))
       const listenersForId = terminalChunkListeners.get(t.id)
       if (listenersForId) for (const fn of listenersForId) fn(t.chunk)
     } else if (t.type === 'state') {
@@ -979,7 +1091,6 @@ export function handleCoreEvent(event: CoreEvent): void {
         }
       })
     } else if (t.type === 'closed') {
-      terminalLocalBuffers.delete(t.id)
       setState((s) => {
         const next = s.terminalSessions.filter((x) => x.id !== t.id)
         return {
@@ -999,6 +1110,10 @@ export function handleCoreEvent(event: CoreEvent): void {
     setBrowserSnapshot(event.payload)
   } else if (event.channel === 'preview') {
     setState({ previewServers: event.payload.servers })
+  } else if (event.channel === 'providers') {
+    setState({ providers: event.payload })
+  } else if (event.channel === 'settings') {
+    setState({ settings: event.payload })
   } else if (event.channel === 'account') {
     setState({ account: event.payload })
     const sSeq = getSettingsMutationSeq()
@@ -1023,8 +1138,27 @@ export function handleCoreEvent(event: CoreEvent): void {
     }
   } else if (event.channel === 'artifactApps') {
     setState({ pinnedApps: event.payload })
+  } else if (event.channel === 'artifactAppStorage') {
+    const delta = event.payload
+    setState((s) => {
+      const idx = s.pinnedApps.findIndex((app) => app.id === delta.appId)
+      if (idx < 0) return {}
+      const cur = s.pinnedApps[idx]!
+      if (cur.storageKeysCount === delta.storageKeysCount && cur.storageBytes === delta.storageBytes) {
+        return {}
+      }
+      const next = [...s.pinnedApps]
+      next[idx] = {
+        ...cur,
+        storageKeysCount: delta.storageKeysCount,
+        storageBytes: delta.storageBytes,
+      }
+      return { pinnedApps: next }
+    })
   } else if (event.channel === 'ide') {
     setState({ ideStatus: event.payload })
+  } else if (event.channel === 'skydive') {
+    setState({ skydive: event.payload })
   } else if (event.channel === 'ideAction') {
     const act = event.payload
     if (act.conversationId) {
@@ -1056,7 +1190,7 @@ export function handleCoreEvent(event: CoreEvent): void {
       }
     })
   }
-  else if (event.channel === 'core') void loadAll()
+  else if (event.channel === 'core') void loadAll().catch(() => undefined)
 }
 
 export async function refreshSkills(workspace?: string): Promise<SkillInfo[]> {
@@ -1080,9 +1214,10 @@ export async function loadAll(): Promise<void> {
     call('platform.sessions').catch(() => [] as PlatformSessionSummary[]),
     call('artifactApps.list').catch(() => [] as PinnedArtifactApp[]),
     call('ide.status').catch(() => null),
+    shell.skydiveState().catch(() => null),
   ])
 
-  const [settings, providers, servers, statuses, chats, sessionAllows, account, update, activePluginTheme] = await Promise.all([
+  const [settings, providers, servers, statuses, chats, sessionAllows, account, update, appInfo, activePluginTheme] = await Promise.all([
     call('settings.get'),
     call('providers.list'),
     call('mcp.list'),
@@ -1091,6 +1226,7 @@ export async function loadAll(): Promise<void> {
     call('agent.allows').catch(() => [] as string[]),
     call('account.state').catch(() => ({ origin: RELAYPULSE_DEFAULT_ORIGIN, connected: false })),
     shell.updateState().catch(() => null),
+    shell.info().catch(() => null),
     call('plugins.activeTheme').catch(() => null),
   ])
   setState({
@@ -1101,12 +1237,13 @@ export async function loadAll(): Promise<void> {
     servers,
     chats,
     sessionAllows,
+    appVersion: appInfo?.version || update?.currentVersion || '',
     update,
     activePluginTheme,
     statuses: Object.fromEntries(statuses.map((st) => [st.id, st])),
   })
 
-  void secondaryPromise.then(([skills, plugins, terminalSessions, automations, sandboxInfo, browserSnapshot, previewServers, platformAgents, platformSessions, pinnedApps, ideStatus]) => {
+  void secondaryPromise.then(([skills, plugins, terminalSessions, automations, sandboxInfo, browserSnapshot, previewServers, platformAgents, platformSessions, pinnedApps, ideStatus, skydive]) => {
     setState((s) => {
       const bKey = browserSnapshot?.conversationId || '__default__'
       return {
@@ -1126,6 +1263,7 @@ export async function loadAll(): Promise<void> {
         platformActiveSessionId: s.platformActiveSessionId ?? platformSessions[0]?.id ?? null,
         pinnedApps,
         ideStatus,
+        ...(skydive ? { skydive } : {}),
         ...(browserSnapshot ? { browserSnapshotsByChat: { ...s.browserSnapshotsByChat, [bKey]: browserSnapshot } } : {}),
       }
     })
@@ -1470,6 +1608,7 @@ export async function acknowledgeDiscoveredPlugins(dismissForever = false): Prom
 export async function runSideChat(conversationId: string, question: string): Promise<void> {
   const clean = question.trim()
   if (!clean) return
+  pendingSideDeltas.delete(conversationId)
   const queryId = `btw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
   setState((s) => ({
     sideChats: {
@@ -1506,6 +1645,7 @@ export function stopSideChat(conversationId: string): void {
 }
 
 export function clearSideChat(conversationId: string): void {
+  pendingSideDeltas.delete(conversationId)
   const cur = getState().sideChats[conversationId]
   if (cur?.running) {
     void call('agent.stopSideQuery', cur.queryId).catch(() => undefined)

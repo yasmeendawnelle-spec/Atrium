@@ -21,11 +21,29 @@ permissions:
 
 jobs:
   prepare-release:
-    name: Prepare Draft Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Verify Version Alignment & Prepare Release
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify version alignment across packages, CLI, and plugins
+        shell: bash
+        run: |
+          TAG="${{ inputs.release_tag != '' && inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}"
+          if [ -n "$TAG" ]; then
+            node scripts/bump-version.mjs --check --tag "$TAG"
+          else
+            node scripts/bump-version.mjs --check
+          fi
+
       - name: Ensure draft GitHub Release exists
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -38,7 +56,7 @@ jobs:
   build-mac:
     name: Build Desktop (macOS arm64 + x64)
     needs: [prepare-release]
-    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
+    if: needs.prepare-release.result == 'success'
     runs-on: macos-15-intel
     steps:
       - name: Checkout repository
@@ -104,7 +122,7 @@ jobs:
   build-linux:
     name: Build Desktop (Linux x64)
     needs: [prepare-release]
-    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
+    if: needs.prepare-release.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -156,7 +174,7 @@ jobs:
   build-win:
     name: Build Desktop (Windows x64)
     needs: [prepare-release]
-    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') && (startsWith(github.ref, 'refs/tags/v') || inputs.include_windows == true)
+    if: needs.prepare-release.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || inputs.include_windows == true)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -208,7 +226,14 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-mac, build-linux, build-win]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    if: >-
+      always() &&
+      !cancelled() &&
+      (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '') &&
+      needs.build-mac.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      ((startsWith(github.ref, 'refs/tags/v') && needs.build-win.result == 'success') ||
+      (!startsWith(github.ref, 'refs/tags/v') && (needs.build-win.result == 'success' || needs.build-win.result == 'skipped')))
     runs-on: ubuntu-latest
     steps:
       - name: Mark release published and latest

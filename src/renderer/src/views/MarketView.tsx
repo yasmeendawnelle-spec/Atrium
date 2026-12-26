@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
+  AlertTriangle,
+  ArrowUpCircle,
   BadgeCheck,
   Check,
   ClipboardCheck,
@@ -10,6 +12,7 @@ import {
   GitBranch,
   Lock,
   Package,
+  Radio,
   Search,
   ShieldCheck,
   Star,
@@ -17,20 +20,22 @@ import {
   X,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import type {
-  InstallOption,
-  InstalledPlugin,
-  MarketCatalogResult,
-  MarketExternalHit,
-  MarketExternalSource,
-  MarketIdentity,
-  MarketPluginListing,
-  MarketSearchScope,
-  MarketUnifiedSearchResult,
+import {
+  checkPluginAppVersion,
+  formatPluginAppVersionRequirement,
+  type InstallOption,
+  type InstalledPlugin,
+  type MarketCatalogResult,
+  type MarketExternalHit,
+  type MarketExternalSource,
+  type MarketIdentity,
+  type MarketPluginListing,
+  type MarketSearchScope,
+  type MarketUnifiedSearchResult,
 } from '@shared/types.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
 import { formFromOption } from '../lib/serverForm.ts'
-import { refreshPlugins, toast, useStore } from '../lib/store.ts'
+import { openSettings, refreshPlugins, toast, useStore } from '../lib/store.ts'
 import { useFeatureText } from '../locales/features.ts'
 import {
   MarketGithubImportModal,
@@ -82,6 +87,7 @@ export function MarketView() {
   const ft = useFeatureText()
   const workspace = useStore((s) => s.settings?.workspace)
   const installedPlugins = useStore((s) => s.plugins)
+  const appVersion = useStore((s) => s.appVersion || s.update?.currentVersion || '')
 
   const [catalog, setCatalog] = useState<MarketCatalogResult>({ official: [], community: [] })
   const [identity, setIdentity] = useState<MarketIdentity>({
@@ -335,6 +341,7 @@ export function MarketView() {
                   <CuratedPluginCard
                     key={item.id}
                     item={item}
+                    appVersion={appVersion}
                     installed={isListingInstalled(item)}
                     installing={installingId === item.id}
                     onInstall={() => void handleInstallListing(item)}
@@ -369,6 +376,7 @@ export function MarketView() {
                   <CuratedPluginCard
                     key={item.id}
                     item={item}
+                    appVersion={appVersion}
                     installed={isListingInstalled(item)}
                     installing={installingId === item.id}
                     onInstall={() => void handleInstallListing(item)}
@@ -406,6 +414,7 @@ export function MarketView() {
                       <CuratedPluginCard
                         key={item.id}
                         item={item}
+                        appVersion={appVersion}
                         installed={isListingInstalled(item)}
                         installing={installingId === item.id}
                         onInstall={() => void handleInstallListing(item)}
@@ -429,6 +438,7 @@ export function MarketView() {
                       <CuratedPluginCard
                         key={item.id}
                         item={item}
+                        appVersion={appVersion}
                         installed={isListingInstalled(item)}
                         installing={installingId === item.id}
                         onInstall={() => void handleInstallListing(item)}
@@ -493,6 +503,7 @@ export function MarketView() {
       {detailPlugin && (
         <MarketPluginDetailModal
           listing={detailPlugin}
+          appVersion={appVersion}
           installed={isListingInstalled(detailPlugin)}
           installing={installingId === detailPlugin.id}
           onInstall={() => void handleInstallListing(detailPlugin)}
@@ -530,12 +541,14 @@ export function MarketView() {
 
 function CuratedPluginCard({
   item,
+  appVersion,
   installed,
   installing,
   onInstall,
   onDetails,
 }: {
   item: MarketPluginListing
+  appVersion: string
   installed: boolean
   installing: boolean
   onInstall: () => void
@@ -544,6 +557,8 @@ function CuratedPluginCard({
   const ft = useFeatureText()
   const { t } = useTranslation()
   const isOfficial = item.section === 'official'
+  const compat = checkPluginAppVersion(item, appVersion)
+  const reqLabel = formatPluginAppVersionRequirement(item)
 
   return (
     <li className={`market-card market-card-v2${isOfficial ? ' is-official' : ''}`}>
@@ -599,10 +614,24 @@ function CuratedPluginCard({
             {ft('plugins.telemetryChip')}
           </span>
         )}
+        {item.features?.includes('live') && (
+          <span className="skill-asset-chip plugin-theme-chip">
+            <Radio size={10} />
+            {ft('plugins.skydiveChip')}
+          </span>
+        )}
         {item.requiresUnlock && (
           <span className="skill-asset-chip plugin-warn-chip">
             <Lock size={10} />
             {ft('plugins.lockedChip')}
+          </span>
+        )}
+        {reqLabel && (
+          <span className={`skill-asset-chip${compat.compatible ? '' : ' plugin-warn-chip'}`}>
+            {!compat.compatible && <AlertTriangle size={10} />}
+            {compat.compatible
+              ? ft('plugins.appVersionChip', { req: reqLabel })
+              : ft('plugins.appVersionIncompatibleChip', { req: reqLabel })}
           </span>
         )}
         {item.tags.slice(0, 3).map((tag) => (
@@ -614,21 +643,41 @@ function CuratedPluginCard({
         <button type="button" className="btn btn-small" onClick={onDetails}>
           {ft('marketHub.detailsBtn')}
         </button>
-        <button
-          type="button"
-          className={`btn btn-small${installed ? '' : ' btn-primary'}`}
-          disabled={installing}
-          onClick={onInstall}
-        >
-          {installed && <Check size={12} />}
-          <span>
-            {installing
-              ? ft('marketHub.installingBtn')
-              : installed
-                ? ft('marketHub.installedBadge')
-                : ft('marketHub.installBtn')}
-          </span>
-        </button>
+        {!compat.compatible ? (
+          <button
+            type="button"
+            className="btn btn-small"
+            onClick={() => openSettings('system')}
+            title={
+              compat.reason === 'too_old' && compat.minAppVersion
+                ? ft('plugins.appVersionTooOldBanner', { min: compat.minAppVersion, current: compat.currentVersion || appVersion })
+                : compat.maxAppVersion
+                  ? ft('plugins.appVersionTooNewBanner', { max: compat.maxAppVersion, current: compat.currentVersion || appVersion })
+                  : undefined
+            }
+          >
+            <ArrowUpCircle size={12} />
+            <span>
+              {compat.reason === 'too_old' ? ft('marketHub.updateAtriumBtn') : ft('marketHub.updateRequiredBtn', { req: reqLabel })}
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={`btn btn-small${installed ? '' : ' btn-primary'}`}
+            disabled={installing}
+            onClick={onInstall}
+          >
+            {installed && <Check size={12} />}
+            <span>
+              {installing
+                ? ft('marketHub.installingBtn')
+                : installed
+                  ? ft('marketHub.installedBadge')
+                  : ft('marketHub.installBtn')}
+            </span>
+          </button>
+        )}
       </div>
     </li>
   )

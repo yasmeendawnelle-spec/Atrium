@@ -5,7 +5,8 @@ import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { HostCall } from '../core/secrets.ts'
-import type { BrowserSnapshot, DesktopSnapshot } from '../shared/types.ts'
+import type { BrowserSnapshot, DesktopSnapshot, SkydiveState } from '../shared/types.ts'
+import { DEFAULT_SKYDIVE_SHORTCUT } from '../shared/skydive.ts'
 
 interface EncryptedEntry {
   v: 1
@@ -140,29 +141,52 @@ export class CliSecretStore {
   }
 }
 
-/** Validates and opens an HTTP(S) URL in the default browser when a desktop session exists. */
-export async function openExternalUrl(rawUrl: string): Promise<void> {
+export interface OpenExternalCommand {
+  cmd: string
+  args: string[]
+  href: string
+}
+
+/** Validates an HTTP(S) URL and builds a shell-free platform command to open it in the default browser. */
+export function buildOpenExternalCommand(
+  rawUrl: string,
+  platform: NodeJS.Platform = process.platform,
+): OpenExternalCommand {
+  if (/[\r\n\0]/.test(rawUrl)) {
+    throw new Error('Refusing to open URL containing control characters.')
+  }
   const parsed = new URL(rawUrl)
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Refusing to open non-HTTP URL: ${parsed.protocol}`)
   }
   const href = parsed.href
+  if (platform === 'win32') {
+    // Use rundll32 url.dll,FileProtocolHandler without a shell so `&` or shell metacharacters
+    // in OAuth URLs neither break query parameters nor allow cmd.exe command injection.
+    return {
+      cmd: 'rundll32.exe',
+      args: ['url.dll,FileProtocolHandler', href],
+      href,
+    }
+  }
+  if (platform === 'darwin') {
+    return { cmd: 'open', args: [href], href }
+  }
+  return { cmd: 'xdg-open', args: [href], href }
+}
+
+/** Validates and opens an HTTP(S) URL in the default browser when a desktop session exists. */
+export async function openExternalUrl(rawUrl: string): Promise<void> {
+  const { cmd, args, href } = buildOpenExternalCommand(rawUrl)
   process.stderr.write(`Opening browser: ${href}\n`)
 
   try {
-    let cmd: string
-    let args: string[]
-    if (process.platform === 'win32') {
-      cmd = 'cmd'
-      args = ['/c', 'start', '', href]
-    } else if (process.platform === 'darwin') {
-      cmd = 'open'
-      args = [href]
-    } else {
-      cmd = 'xdg-open'
-      args = [href]
-    }
-    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true })
+    const child = spawn(cmd, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      shell: false,
+    })
     child.on('error', () => undefined)
     child.unref()
   } catch {
@@ -223,7 +247,30 @@ export function createCliHostCall(secretStore: CliSecretStore): HostCall {
       case 'app.setKeepAwake':
       case 'app.setTaskbarState':
       case 'computer.setHud':
+      case 'computer.prewarm':
+      case 'computer.abort':
+      case 'computer.resume':
+      case 'computer.setAutoPauseOnMouse':
         return undefined
+      case 'skydive.syncConfig':
+      case 'skydive.open':
+      case 'skydive.hide':
+      case 'skydive.toggle':
+      case 'skydive.setMode':
+      case 'skydive.state':
+      case 'skydive.setConversation':
+        return {
+          enabled: false,
+          open: false,
+          mode: 'collaborate',
+          paused: false,
+          shortcut: DEFAULT_SKYDIVE_SHORTCUT,
+          conversationId: null,
+          annotationCount: 0,
+        } satisfies SkydiveState
+      case 'skydive.captureScreen':
+      case 'skydive.captureDesktopSnapshot':
+        return null
       case 'app.updateQuickShortcut':
         return { ok: true }
       case 'browser.state':
@@ -238,6 +285,8 @@ export function createCliHostCall(secretStore: CliSecretStore): HostCall {
       case 'computer.keyboard':
       case 'computer.window':
       case 'computer.wait':
+      case 'computer.annotate':
+      case 'computer.batch':
         return headlessGuiError('Desktop') as unknown as DesktopSnapshot
       default:
         throw new Error(`Unsupported CLI host method: ${method}`)

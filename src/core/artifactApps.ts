@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { resolveConversationTarget } from '../shared/orchestrator.ts'
 import type {
   ArtifactAppKind,
+  ArtifactAppStorageDelta,
   ArtifactCompleteRequest,
   ArtifactCompleteResult,
   ArtifactStorageDeleteResult,
@@ -15,6 +16,8 @@ import type {
   PinnedArtifactApp,
   ProviderConfig,
 } from '../shared/types.ts'
+
+export type { ArtifactAppStorageDelta }
 import type { ChatStore } from './chats.ts'
 import { chat, endpointFor } from './providers/index.ts'
 import type { SettingsStore } from './settings.ts'
@@ -100,6 +103,7 @@ export class ArtifactAppManager {
   private readonly settings: SettingsStore
   private readonly chats: ChatStore
   private readonly onChange?: (apps: PinnedArtifactApp[]) => void
+  private readonly onStorageChange?: (delta: ArtifactAppStorageDelta) => void
   private readonly onBeforeModelCall?: (provider: ProviderConfig, model: string) => Promise<void>
 
   private metas: PersistedAppMeta[] = []
@@ -113,6 +117,7 @@ export class ArtifactAppManager {
     settings: SettingsStore
     chats: ChatStore
     onChange?: (apps: PinnedArtifactApp[]) => void
+    onStorageChange?: (delta: ArtifactAppStorageDelta) => void
     onBeforeModelCall?: (provider: ProviderConfig, model: string) => Promise<void>
   }) {
     this.rootDir = join(opts.dataDir, 'artifact-apps')
@@ -122,6 +127,7 @@ export class ArtifactAppManager {
     this.settings = opts.settings
     this.chats = opts.chats
     this.onChange = opts.onChange
+    this.onStorageChange = opts.onStorageChange
     this.onBeforeModelCall = opts.onBeforeModelCall
   }
 
@@ -308,6 +314,19 @@ export class ArtifactAppManager {
 
   // ---- Controlled Persistent KV Storage ----
 
+  private emitStorageDelta(scopeKey: string, data: ScopeStorageData): void {
+    if (!scopeKey.startsWith('app:') || !this.onStorageChange) return
+    const appId = scopeKey.slice(4)
+    if (!appId) return
+    const stats = computeStorageStats(data.entries)
+    this.onStorageChange({
+      appId,
+      storageKeysCount: stats.count,
+      storageBytes: stats.bytes,
+      updatedAt: data.updatedAt,
+    })
+  }
+
   async storageGet(scopeId: string, key: string, shared = false): Promise<ArtifactStorageGetResult | null> {
     const cleanKey = validateStorageKey(key)
     const scopeKey = normalizeScopeKey(scopeId, shared)
@@ -339,9 +358,7 @@ export class ArtifactAppManager {
 
     data.entries = nextEntries
     await this.saveScopeStorage(scopeKey, data)
-    if (scopeKey.startsWith('app:')) {
-      void this.list().then((items) => this.onChange?.(items))
-    }
+    this.emitStorageDelta(scopeKey, data)
     return { key: cleanKey, value: strVal, shared: Boolean(shared) }
   }
 
@@ -353,9 +370,7 @@ export class ArtifactAppManager {
     if (existed) {
       delete data.entries[cleanKey]
       await this.saveScopeStorage(scopeKey, data)
-      if (scopeKey.startsWith('app:')) {
-        void this.list().then((items) => this.onChange?.(items))
-      }
+      this.emitStorageDelta(scopeKey, data)
     }
     return { key: cleanKey, deleted: existed, shared: Boolean(shared) }
   }
@@ -380,9 +395,7 @@ export class ArtifactAppManager {
     const clearedKeys = Object.keys(data.entries).length
     data.entries = {}
     await this.saveScopeStorage(scopeKey, data)
-    if (scopeKey.startsWith('app:')) {
-      void this.list().then((items) => this.onChange?.(items))
-    }
+    this.emitStorageDelta(scopeKey, data)
     return { clearedKeys }
   }
 
@@ -401,7 +414,12 @@ export class ArtifactAppManager {
         : 'You are an AI engine embedded inside a sandboxed Atrium Artifact micro-app. Follow the prompt instructions directly and concisely.'
 
     const now = Date.now()
-    const history = (this.completionTimestamps.get(scopeKey) ?? []).filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS)
+    for (const [k, stamps] of this.completionTimestamps.entries()) {
+      const fresh = stamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS)
+      if (fresh.length === 0) this.completionTimestamps.delete(k)
+      else if (fresh.length !== stamps.length) this.completionTimestamps.set(k, fresh)
+    }
+    const history = this.completionTimestamps.get(scopeKey) ?? []
     if (history.length >= RATE_LIMIT_MAX_CALLS) {
       throw new Error(`Rate limit exceeded for this app (${RATE_LIMIT_MAX_CALLS} AI calls per minute).`)
     }
@@ -431,7 +449,7 @@ export class ArtifactAppManager {
     this.activeCompletions++
     try {
       await this.onBeforeModelCall?.(provider, model)
-      const endpoint = endpointFor(provider, apiKey)
+      const endpoint = endpointFor(provider, apiKey, { model })
       const maxTokens = Math.min(4096, Math.max(64, Math.round(req.maxTokens ?? 1536)))
       const res = await chat(
         provider.protocol,

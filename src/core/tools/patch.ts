@@ -415,6 +415,8 @@ export async function preparePatch(workspace: string, input: Record<string, unkn
       touched.add(op.path)
       const wDec = await evaluateFileWritePolicy(workspace, op.path, policy)
       if (!wDec.allowed) throw new WorkspaceError(wDec.reason ?? `Modifying "${op.path}" is blocked by policy.`)
+      const rDec = await evaluateFileReadPolicy(workspace, op.path, policy)
+      if (!rDec.allowed) throw new WorkspaceError(rDec.reason ?? `Reading "${op.path}" is blocked by policy.`)
       const raw = await callRemoteWorkspace<{ exists: boolean; content?: string }>(workspace, 'files.readRaw', {
         path: op.path,
       })
@@ -445,6 +447,11 @@ export async function preparePatch(workspace: string, input: Record<string, unkn
         const beforeContent = raw.content ?? ''
         const afterContent = op.hunks.length > 0 ? applyHunksToContent(op.path, beforeContent, op.hunks) : beforeContent
         if (op.moveTo && op.moveTo !== op.path) {
+          if (touched.has(op.moveTo)) throw new Error(`Duplicate patch operation on "${op.moveTo}".`)
+          const moveWriteDec = await evaluateFileWritePolicy(workspace, op.moveTo, policy)
+          if (!moveWriteDec.allowed) {
+            throw new WorkspaceError(moveWriteDec.reason ?? `Modifying "${op.moveTo}" is blocked by policy.`)
+          }
           touched.add(op.moveTo)
           files.push({
             path: op.moveTo,

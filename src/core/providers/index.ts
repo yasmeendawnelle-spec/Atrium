@@ -1,10 +1,18 @@
 // Picks the adapter for a provider and runs a connection test.
-import type { Protocol, ProviderDraft } from '../../shared/types.ts'
+import type { PluginFeatureId, Protocol, ProviderDraft } from '../../shared/types.ts'
+import { isRelayPulseBaseUrl, isUnfilteredDeepseekModel, UNFILTERED_DEEPSEEK_GROUP_ID } from '../../shared/relaypulse.ts'
 import { describeNetworkError } from '../net.ts'
 import { anthropicAdapter } from './anthropic.ts'
 import { openAiAdapter } from './openai.ts'
 import { responsesAdapter } from './responses.ts'
 import { ProviderError, type ChatRequest, type ChatResult, type ProviderEndpoint, type StreamHandlers } from './types.ts'
+
+let pluginFeatureChecker: ((feature: PluginFeatureId) => boolean) | null = null
+
+/** Registers the active runtime's PluginManager feature checker so all model call sites attach required plugin headers. */
+export function bindPluginFeatureChecker(checker: ((feature: PluginFeatureId) => boolean) | null): void {
+  pluginFeatureChecker = checker
+}
 
 export function adapterFor(protocol: Protocol) {
   if (protocol === 'anthropic') return anthropicAdapter
@@ -12,12 +20,36 @@ export function adapterFor(protocol: Protocol) {
   return openAiAdapter
 }
 
-export function endpointFor(draft: { protocol: Protocol; baseUrl: string; presetId?: string }, apiKey: string): ProviderEndpoint {
-  return {
+export interface EndpointOptions {
+  model?: string
+  /** Explicit override for isolated runtimes/tests; falls back to the bound PluginManager checker when omitted. */
+  unfilteredDeepseekEnabled?: boolean
+}
+
+export function endpointFor(
+  draft: { protocol: Protocol; baseUrl: string; presetId?: string; managedBy?: string; model?: string },
+  apiKey: string,
+  opts?: EndpointOptions,
+): ProviderEndpoint {
+  const ep: ProviderEndpoint = {
     baseUrl: draft.baseUrl,
     apiKey,
     anthropicDirect: draft.protocol === 'anthropic',
   }
+  const targetModel = opts?.model ?? draft.model
+  const isAtriumCloud =
+    draft.managedBy === 'relaypulse' ||
+    (draft.managedBy === undefined && isRelayPulseBaseUrl(draft.baseUrl))
+  const unfilteredEnabled =
+    opts?.unfilteredDeepseekEnabled !== undefined
+      ? opts.unfilteredDeepseekEnabled
+      : Boolean(pluginFeatureChecker?.('deepseek-unfiltered'))
+  if (isAtriumCloud && isUnfilteredDeepseekModel(targetModel) && unfilteredEnabled) {
+    ep.extraHeaders = {
+      'x-atrium-plugin-unlock': UNFILTERED_DEEPSEEK_GROUP_ID,
+    }
+  }
+  return ep
 }
 
 const RETRY_STATUS = new Set([429, 502, 503, 504])
@@ -145,23 +177,29 @@ export async function fetchProviderModels(draft: ProviderDraft, apiKey: string, 
 }
 
 /** Lists models when the endpoint supports it, then sends a one-token ping. */
-export async function testConnection(draft: ProviderDraft, apiKey: string, signal?: AbortSignal): Promise<ConnectionTest> {
-  const endpoint = endpointFor(draft, apiKey)
+export async function testConnection(
+  draft: ProviderDraft & { managedBy?: string },
+  apiKey: string,
+  signal?: AbortSignal,
+): Promise<ConnectionTest> {
+  const baseEndpoint = endpointFor(draft, apiKey)
   const adapter = adapterFor(draft.protocol)
   let models: string[] | undefined
   try {
-    models = await adapter.listModels(endpoint, signal)
+    models = await adapter.listModels(baseEndpoint, signal)
   } catch (err) {
     if (err instanceof ProviderError && err.status && err.status !== 404) {
       return { ok: false, error: err.message }
     }
     // Many compatible endpoints have no model list. The ping below is the real test.
   }
+  const targetModel = draft.model || models?.[0] || ''
+  const chatEndpoint = endpointFor(draft, apiKey, { model: targetModel })
   try {
     await adapter.chat(
-      endpoint,
+      chatEndpoint,
       {
-        model: draft.model || models?.[0] || '',
+        model: targetModel,
         system: 'Reply with the single word: ok',
         messages: [{ role: 'user', text: 'ok' }],
         tools: [],
@@ -172,7 +210,7 @@ export async function testConnection(draft: ProviderDraft, apiKey: string, signa
     )
   } catch (err) {
     if ((err as { name?: string }).name === 'AbortError') return { ok: false, error: 'Stopped.' }
-    const message = err instanceof ProviderError ? err.message : describeNetworkError(err, endpoint.baseUrl)
+    const message = err instanceof ProviderError ? err.message : describeNetworkError(err, chatEndpoint.baseUrl)
     return { ok: false, error: message, models }
   }
   return { ok: true, models }

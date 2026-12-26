@@ -23,16 +23,8 @@ import { defaultBrowserModeForLocale, getBrowserProfile, normalizeBrowserUrl } f
 import type { BrowserElementRef, BrowserMode, BrowserViewLayout, ImageAttachment } from '@shared/types.ts'
 import { resolveLocale } from '../i18n.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
-import { browserSnapshotFor, setBrowserSnapshot, setState, toast, useStore } from '../lib/store.ts'
+import { browserSnapshotFor, isBrowserOccluded, setBrowserSnapshot, setState, toast, useStore } from '../lib/store.ts'
 import { useFeatureText } from '../locales/features.ts'
-
-const OVERLAY_SELECTOR =
-  '[role="dialog"], .ctx-menu, .mention-popover, .open > .model-popover, .open > .tools-popover, .open > .workspace-popover, .open > .perm-popover, .open > .context-popover, .open > .plus-popover'
-
-function isViewportOccluded(): boolean {
-  if (typeof document === 'undefined') return false
-  return Boolean(document.querySelector(OVERLAY_SELECTOR))
-}
 
 function toSafeHttpUrl(raw: string): string | null {
   try {
@@ -67,8 +59,7 @@ export function BrowserPreviewPanel({
       : undefined) ??
     previewServers.find((srv) => srv.status === 'running' || srv.status === 'starting')
   const snapshot = useStore((s) => browserSnapshotFor(s, effectiveCid))
-  const settingsOpen = useStore((s) => s.settingsOpen)
-  const paletteOpen = useStore((s) => s.paletteOpen)
+  const occluded = useStore(isBrowserOccluded)
   const autoMode = defaultBrowserModeForLocale(resolveLocale(settings?.locale ?? 'system'))
   const browserMode: BrowserMode = snapshot?.mode ?? settings?.browserMode ?? autoMode
   const modeProfile = getBrowserProfile(browserMode)
@@ -76,7 +67,6 @@ export function BrowserPreviewPanel({
   const [busy, setBusy] = useState(false)
   const [logsOpen, setLogsOpen] = useState(false)
   const [refsOpen, setRefsOpen] = useState(true)
-  const [domOccluded, setDomOccluded] = useState(isViewportOccluded)
   const [activeInputRef, setActiveInputRef] = useState<BrowserElementRef | null>(null)
   const [typeDraft, setTypeDraft] = useState('')
   const [launcherOpen, setLauncherOpen] = useState(false)
@@ -91,8 +81,6 @@ export function BrowserPreviewPanel({
   const autoLaunchStartedRef = useRef(false)
   const wheelCooldownRef = useRef(0)
   const reqSeqRef = useRef(0)
-
-  const occluded = settingsOpen || paletteOpen || domOccluded
 
   useEffect(() => {
     autoLaunchStartedRef.current = false
@@ -178,19 +166,6 @@ export function BrowserPreviewPanel({
       setUrlInput(snapshot.url)
     }
   }, [snapshot?.url])
-
-  useEffect(() => {
-    const check = () => setDomOccluded(isViewportOccluded())
-    check()
-    const obs = new MutationObserver(check)
-    obs.observe(document.body, {
-      attributes: true,
-      attributeFilter: ['class', 'open'],
-      childList: true,
-      subtree: true,
-    })
-    return () => obs.disconnect()
-  }, [])
 
   const pushStageLayout = useCallback(() => {
     const stageVisible = Boolean(

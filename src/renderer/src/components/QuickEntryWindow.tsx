@@ -70,12 +70,20 @@ export function QuickEntryWindow() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault()
+        voice.cancel()
         void shell.quickHide()
       }
     }
+    const onVisibility = () => {
+      if (document.hidden) voice.cancel()
+    }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [])
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [voice.cancel])
 
   const lastReply = (() => {
     const msgs = conv?.messages ?? []
@@ -98,18 +106,29 @@ export function QuickEntryWindow() {
   useEffect(() => {
     const el = cardRef.current
     if (!el) return
-    const syncHeight = () => {
-      const h = Math.ceil(Math.max(el.getBoundingClientRect().height, el.scrollHeight))
-      if (h > 0 && h !== lastHeightRef.current) {
+    let rafId = 0
+    const applyResize = () => {
+      rafId = 0
+      const node = cardRef.current
+      if (!node) return
+      const h = Math.ceil(Math.max(node.getBoundingClientRect().height, node.scrollHeight))
+      if (h > 0 && Math.abs(h - lastHeightRef.current) > 1) {
         lastHeightRef.current = h
         void shell.quickResize(h).catch(() => undefined)
       }
     }
-    syncHeight()
-    const observer = new ResizeObserver(syncHeight)
+    const scheduleSync = () => {
+      if (rafId) return
+      rafId = requestAnimationFrame(applyResize)
+    }
+    scheduleSync()
+    const observer = new ResizeObserver(scheduleSync)
     observer.observe(el)
-    return () => observer.disconnect()
-  }, [text, images.length, answerText, live.busy, live.error, live.approvals.length, account.connected])
+    return () => {
+      observer.disconnect()
+      if (rafId) cancelAnimationFrame(rafId)
+    }
+  }, [])
 
   const captureScreen = async () => {
     try {
@@ -163,7 +182,7 @@ export function QuickEntryWindow() {
       const imgsToSend = [...images]
       setText('')
       setImages([])
-      await call('agent.send', targetId, clean || 'Please inspect this screenshot.', imgsToSend)
+      await call('agent.send', targetId, clean || t('quick.inspectScreenshot'), imgsToSend)
     } catch (err) {
       if (createdId) {
         await call('chats.remove', createdId).catch(() => undefined)
@@ -313,7 +332,7 @@ export function QuickEntryWindow() {
             onClick={() => void toggleScene()}
             title={t('nav.workSceneHint')}
           >
-            <span>{settings?.workScene === 'work' ? 'Work' : 'Code'}</span>
+            <span>{t(settings?.workScene === 'work' ? 'scene.work' : 'scene.code')}</span>
             {wsName && <span className="quick-meta-ws">· {wsName}</span>}
           </button>
         </div>

@@ -30,16 +30,32 @@ export interface CommandResult {
   exitCode: number | null
 }
 
-function killProcessTree(child: ChildProcess): void {
-  if (process.platform === 'win32' && child.pid) {
+export function killProcessTree(child: ChildProcess, signal: NodeJS.Signals = 'SIGTERM'): void {
+  const pid = child.pid
+  if (process.platform === 'win32' && pid) {
     try {
-      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+      spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
       return
     } catch {
       /* fall back to direct signal */
     }
   }
-  child.kill()
+  if (process.platform !== 'win32' && pid) {
+    try {
+      process.kill(-pid, signal)
+      return
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code !== 'ESRCH') {
+        /* fall back to direct child.kill below */
+      }
+    }
+  }
+  try {
+    child.kill(signal)
+  } catch {
+    /* ignore already-exited process */
+  }
 }
 
 export async function runCommand(
@@ -114,10 +130,12 @@ export async function runCommand(
   const timeout = Math.min(600, Math.max(5, timeoutSeconds || 120)) * 1000
   return new Promise((resolvePromise) => {
     // `shell: true` is what makes `npm test` work on Windows without the user
-    // having to know about cmd.exe. The workspace is the only cwd allowed.
+    // having to know about cmd.exe. On POSIX, `detached: true` creates a new
+    // process group so `process.kill(-pid)` reaps the full grandchild tree.
     const child = spawn(command, {
       cwd: workspace,
       shell: true,
+      detached: process.platform !== 'win32',
       windowsHide: true,
       env: childEnv,
     })
@@ -166,10 +184,12 @@ export async function runCommand(
         resolvePromise(result)
       })
     }
+    const killFallbackGraceMs = process.platform === 'win32' ? 1500 : 400
     const timer = setTimeout(() => {
       timedOut = true
-      killProcessTree(child)
+      killProcessTree(child, 'SIGTERM')
       exitFallbackTimer = setTimeout(() => {
+        killProcessTree(child, 'SIGKILL')
         child.stdout?.destroy()
         child.stderr?.destroy()
         const tail = truncated ? '\n… output truncated' : ''
@@ -178,17 +198,18 @@ export async function runCommand(
           isError: true,
           exitCode: child.exitCode,
         })
-      }, 400)
+      }, killFallbackGraceMs)
       exitFallbackTimer.unref?.()
     }, timeout)
     const onAbort = () => {
-      killProcessTree(child)
+      killProcessTree(child, 'SIGTERM')
       abortFallbackTimer = setTimeout(() => {
+        killProcessTree(child, 'SIGKILL')
         child.stdout?.destroy()
         child.stderr?.destroy()
         const tail = truncated ? '\n… output truncated' : ''
         settle({ output: `${output}${tail}\nStopped by the user.`, isError: true, exitCode: child.exitCode })
-      }, 400)
+      }, killFallbackGraceMs)
       abortFallbackTimer.unref?.()
     }
     signal.addEventListener('abort', onAbort, { once: true })

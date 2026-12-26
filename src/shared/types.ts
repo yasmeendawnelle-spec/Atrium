@@ -36,7 +36,7 @@ export interface ProviderDraft extends Omit<ProviderConfig, 'id' | 'hasKey'> {
 
 export type SubscriptionCategory = 'gpt' | 'claude' | 'gemini' | 'deepseek' | 'zhipu' | 'kimi'
 
-export type SubscriptionTierLevel = 'standard' | 'pro'
+export type SubscriptionTierLevel = 'standard' | 'pro' | 'max'
 
 export interface CategorySubscriptionInfo {
   category: SubscriptionCategory
@@ -46,10 +46,6 @@ export interface CategorySubscriptionInfo {
   status: 'active' | 'expired'
   active: boolean
   priceCny: number
-  weeklyLimitUsd: number
-  weeklyUsedUsd: number
-  monthlyLimitUsd: number
-  monthlyUsedUsd: number
   remainingPercent: number
   usedPercent: number
   daysRemaining: number | null
@@ -107,11 +103,18 @@ export type RechargePayChannel = 'wxpay' | 'alipay'
 
 export interface RechargeCreateOrderRequest {
   payChannel: RechargePayChannel
-  amountCny: number
+  amountCny?: number
+  orderType?: 'standard' | 'subscription'
+  planId?: string
+  category?: SubscriptionCategory
+  level?: SubscriptionTierLevel
 }
 
 export interface RechargeOrderInfo {
   outTradeNo: string
+  orderType?: 'standard' | 'subscription'
+  planId?: string
+  planName?: string
   amountCny: number
   payCny: number
   exchangeRate?: number
@@ -305,6 +308,7 @@ export interface QueuedMessage {
   text: string
   images?: ImageAttachment[]
   documents?: DocumentAttachment[]
+  turnContext?: string
   createdAt: number
 }
 
@@ -848,6 +852,8 @@ export interface GithubPluginProposal {
   name: string
   displayName?: string
   version?: string
+  minAppVersion?: string
+  maxAppVersion?: string
   description: string
   repoUrl: string
   skillNames: string[]
@@ -891,6 +897,8 @@ export interface MarketPluginListing {
   name: string
   displayName?: string
   version: string
+  minAppVersion?: string
+  maxAppVersion?: string
   description: string
   category?: string
   tags: string[]
@@ -955,6 +963,8 @@ export interface MarketLocalPackPreview {
   name: string
   displayName?: string
   version: string
+  minAppVersion?: string
+  maxAppVersion?: string
   description: string
   skillNames: string[]
   commandNames: string[]
@@ -977,6 +987,8 @@ export interface MarketSubmitRequest {
   name: string
   displayName?: string
   version?: string
+  minAppVersion?: string
+  maxAppVersion?: string
   description: string
   category?: string
   tags?: string[]
@@ -1196,33 +1208,198 @@ export interface ActivePluginThemePayload {
   effects?: PluginThemeEffects
 }
 
-export type PluginFeatureId = 'usage-telemetry' | 'deepseek-unfiltered'
+export type PluginFeatureId = 'usage-telemetry' | 'deepseek-unfiltered' | 'live'
 
 export const PLUGIN_FEATURE_USAGE_TELEMETRY: PluginFeatureId = 'usage-telemetry'
 export const PLUGIN_FEATURE_DEEPSEEK_UNFILTERED: PluginFeatureId = 'deepseek-unfiltered'
+export const PLUGIN_FEATURE_LIVE: PluginFeatureId = 'live'
 
 export function normalizePluginFeatures(raw: unknown): PluginFeatureId[] {
   if (!Array.isArray(raw)) return []
   const out: PluginFeatureId[] = []
   for (const item of raw) {
-    if ((item === 'usage-telemetry' || item === 'deepseek-unfiltered') && !out.includes(item)) {
-      out.push(item)
+    const normalized: PluginFeatureId | null =
+      item === 'usage-telemetry' || item === 'deepseek-unfiltered' || item === 'live'
+        ? item
+        : item === 'skydive-live'
+          ? 'live'
+          : null
+    if (normalized && !out.includes(normalized)) {
+      out.push(normalized)
     }
   }
   return out
 }
 
+/** Features that unlock password-gated, billed Atrium Cloud models: honoured only for official installs. */
+export const OFFICIAL_ONLY_PLUGIN_FEATURES: readonly PluginFeatureId[] = ['deepseek-unfiltered']
+
+/** Drops official-only features from a plugin that was not installed from the official Marketplace. */
+export function filterPluginFeaturesForTrust(features: readonly PluginFeatureId[], official: boolean): PluginFeatureId[] {
+  return official ? [...features] : features.filter((f) => !OFFICIAL_ONLY_PLUGIN_FEATURES.includes(f))
+}
+
+export interface PluginAppVersionBounds {
+  minAppVersion?: string
+  maxAppVersion?: string
+}
+
+export interface PluginAppVersionCheckResult {
+  compatible: boolean
+  reason?: 'too_old' | 'too_new'
+  currentVersion?: string
+  minAppVersion?: string
+  maxAppVersion?: string
+}
+
+const SEMVER_PART_RE = /^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
+
+/** Normalizes a version string (e.g. "v1.3.2", ">=1.3.2", "^1.3.2") to canonical semver ("1.3.2"). */
+export function normalizeAppVersion(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim().replace(/^(?:>=|<=|==|[>^~=])\s*/, '').trim()
+  if (!trimmed || trimmed.length > 40) return undefined
+  const m = SEMVER_PART_RE.exec(trimmed)
+  if (!m) return undefined
+  const major = Number(m[1])
+  const minor = Number(m[2])
+  const patch = m[3] !== undefined ? Number(m[3]) : 0
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return undefined
+  const pre = m[4] ? `-${m[4]}` : ''
+  return `${major}.${minor}.${patch}${pre}`
+}
+
+/** Extracts `minAppVersion` / `maxAppVersion` from plugin manifests (`minAppVersion`, `minAtriumVersion`, `engines.atrium`). */
+export function extractPluginAppVersionBounds(
+  manifest: Record<string, unknown> | null | undefined,
+): PluginAppVersionBounds {
+  if (!manifest || typeof manifest !== 'object') return {}
+  let minAppVersion = normalizeAppVersion(manifest.minAppVersion ?? manifest.minAtriumVersion)
+  let maxAppVersion = normalizeAppVersion(manifest.maxAppVersion ?? manifest.maxAtriumVersion)
+
+  const engines = manifest.engines
+  if (engines && typeof engines === 'object' && !Array.isArray(engines)) {
+    const atriumSpec = (engines as Record<string, unknown>).atrium
+    if (typeof atriumSpec === 'string' && atriumSpec.trim()) {
+      const tokens = atriumSpec.trim().split(/[\s,]+/).filter(Boolean)
+      for (const tok of tokens) {
+        if (tok.startsWith('<=') || tok.startsWith('<')) {
+          if (!maxAppVersion) maxAppVersion = normalizeAppVersion(tok)
+        } else if (!minAppVersion) {
+          minAppVersion = normalizeAppVersion(tok)
+        }
+      }
+    }
+  }
+
+  return {
+    ...(minAppVersion ? { minAppVersion } : {}),
+    ...(maxAppVersion ? { maxAppVersion } : {}),
+  }
+}
+
+/** Compares two semver strings per SemVer 2.0 (`-1`, `0`, `1`). */
+export function compareSemver(a: string, b: string): number {
+  const normA = normalizeAppVersion(a)
+  const normB = normalizeAppVersion(b)
+  if (!normA || !normB) return a.localeCompare(b)
+  const ma = SEMVER_PART_RE.exec(normA)!
+  const mb = SEMVER_PART_RE.exec(normB)!
+  for (const idx of [1, 2, 3] as const) {
+    const da = Number(ma[idx] ?? 0)
+    const db = Number(mb[idx] ?? 0)
+    if (da !== db) return da < db ? -1 : 1
+  }
+  const preA = ma[4]
+  const preB = mb[4]
+  if (!preA && !preB) return 0
+  if (!preA) return 1
+  if (!preB) return -1
+  const idsA = preA.split('.')
+  const idsB = preB.split('.')
+  const len = Math.max(idsA.length, idsB.length)
+  for (let i = 0; i < len; i++) {
+    const ia = idsA[i]
+    const ib = idsB[i]
+    if (ia === undefined) return -1
+    if (ib === undefined) return 1
+    const numA = /^\d+$/.test(ia)
+    const numB = /^\d+$/.test(ib)
+    if (numA && numB) {
+      const na = Number(ia)
+      const nb = Number(ib)
+      if (na !== nb) return na < nb ? -1 : 1
+    } else if (numA !== numB) {
+      return numA ? -1 : 1
+    } else if (ia !== ib) {
+      return ia < ib ? -1 : 1
+    }
+  }
+  return 0
+}
+
+/** Evaluates whether `currentAppVersion` satisfies a plugin's `minAppVersion` / `maxAppVersion` bounds. */
+export function checkPluginAppVersion(
+  bounds: PluginAppVersionBounds | null | undefined,
+  currentAppVersion?: string | null,
+): PluginAppVersionCheckResult {
+  const minAppVersion = normalizeAppVersion(bounds?.minAppVersion)
+  const maxAppVersion = normalizeAppVersion(bounds?.maxAppVersion)
+  const currentVersion = normalizeAppVersion(currentAppVersion)
+  if (!currentVersion || (!minAppVersion && !maxAppVersion)) {
+    return {
+      compatible: true,
+      ...(currentVersion ? { currentVersion } : {}),
+      ...(minAppVersion ? { minAppVersion } : {}),
+      ...(maxAppVersion ? { maxAppVersion } : {}),
+    }
+  }
+  if (minAppVersion && compareSemver(currentVersion, minAppVersion) < 0) {
+    return { compatible: false, reason: 'too_old', currentVersion, minAppVersion, ...(maxAppVersion ? { maxAppVersion } : {}) }
+  }
+  if (maxAppVersion && compareSemver(currentVersion, maxAppVersion) > 0) {
+    return { compatible: false, reason: 'too_new', currentVersion, ...(minAppVersion ? { minAppVersion } : {}), maxAppVersion }
+  }
+  return {
+    compatible: true,
+    currentVersion,
+    ...(minAppVersion ? { minAppVersion } : {}),
+    ...(maxAppVersion ? { maxAppVersion } : {}),
+  }
+}
+
+/** Human-readable short version constraint label (e.g. `≥ v1.3.1`, `v1.3.1 – v2.0.0`). */
+export function formatPluginAppVersionRequirement(bounds: PluginAppVersionBounds | null | undefined): string {
+  const min = normalizeAppVersion(bounds?.minAppVersion)
+  const max = normalizeAppVersion(bounds?.maxAppVersion)
+  if (min && max) return `v${min} – v${max}`
+  if (min) return `≥ v${min}`
+  if (max) return `≤ v${max}`
+  return ''
+}
+
 export function hasEnabledPluginFeature(
-  plugins: ReadonlyArray<Pick<InstalledPlugin, 'id' | 'enabled' | 'features' | 'requiresUnlock' | 'unlocked'>> | undefined,
+  plugins:
+    | ReadonlyArray<
+        Pick<
+          InstalledPlugin,
+          'id' | 'enabled' | 'features' | 'requiresUnlock' | 'unlocked' | 'official' | 'appVersionIncompatible'
+        >
+      >
+    | undefined,
   feature: PluginFeatureId,
 ): boolean {
   if (!plugins || plugins.length === 0) return false
+  const officialOnly = OFFICIAL_ONLY_PLUGIN_FEATURES.includes(feature)
   return plugins.some(
     (p) =>
       p.enabled &&
+      !p.appVersionIncompatible &&
       (!p.requiresUnlock || p.unlocked === true) &&
+      (!officialOnly || p.official === true) &&
       (Boolean(p.features?.includes(feature)) ||
-        (feature === 'usage-telemetry' && p.id.toLowerCase() === 'usage-telemetry')),
+        (feature === 'usage-telemetry' && p.id.toLowerCase() === 'usage-telemetry') ||
+        (feature === 'live' && (p.id.toLowerCase() === 'live' || p.id.toLowerCase() === 'skydive-live'))),
   )
 }
 
@@ -1232,6 +1409,8 @@ export interface PluginCandidate {
   name: string
   displayName?: string
   version?: string
+  minAppVersion?: string
+  maxAppVersion?: string
   description: string
   author?: string
   homepage?: string
@@ -1262,6 +1441,10 @@ export interface InstalledPlugin {
   name: string
   displayName?: string
   version?: string
+  minAppVersion?: string
+  maxAppVersion?: string
+  /** True when the currently running Atrium version does not satisfy `minAppVersion` / `maxAppVersion`. */
+  appVersionIncompatible?: boolean
   description: string
   author?: string
   homepage?: string
@@ -1284,6 +1467,8 @@ export interface InstalledPlugin {
   requiresUnlock?: boolean
   unlocked?: boolean
   unlockModels?: string[]
+  /** Installed from the Official section of the Atrium Marketplace (or migrated from such an install). */
+  official?: boolean
   warnings?: string[]
 }
 
@@ -1405,6 +1590,22 @@ export interface AppSettings {
   memoryEnabled?: boolean
   /** Global accelerator to summon/hide the floating Quick Entry window (empty to disable). */
   quickEntryShortcut?: string
+  /** Global accelerator to summon/hide the Live companion bar (when `live` plugin is enabled). */
+  skydiveShortcut?: string
+  /** Default Live mode ('collaborate' = control + annotate; 'guide' = visual overlay annotations only). */
+  skydiveMode?: SkydiveMode
+  /** Optional dedicated provider ID for Live sessions (allows picking any custom third-party provider without changing main chat). */
+  skydiveProviderId?: string
+  /** Optional dedicated model name for Live sessions. */
+  skydiveModel?: string
+  /** Read concise Live replies aloud via Web Speech TTS when toggled on. */
+  skydiveTtsEnabled?: boolean
+  /** Automatically pause desktop actions when the user moves their physical OS mouse or presses a key (default true). */
+  skydiveAutoPauseOnMouse?: boolean
+  /** Stamp compact Set-of-Mark (`[d1]`, `[d2]`, ...) badges onto model screenshot copies (default true). */
+  skydiveSomOverlay?: boolean
+  /** Auto-send confident Live voice transcripts immediately (default true; false fills the input box for review). */
+  skydiveVoiceAutoSend?: boolean
   /** Speech-to-text backend preference for voice dictation. */
   voiceMode?: VoiceMode
   /** Custom OpenAI-compatible Whisper base URL (e.g. https://api.openai.com/v1 or local whisper.cpp). */
@@ -1666,10 +1867,12 @@ export interface KnowledgeStats {
 
 // ---- P2: Voice Dictation ----
 
-export type VoiceMode = 'auto' | 'whisper' | 'system'
+export type VoiceMode = 'auto' | 'whisper' | 'multimodal' | 'system'
+
+export type SpeechBackend = 'whisper' | 'multimodal' | 'windows-speech'
 
 export interface SpeechTranscribeRequest {
-  /** Base64 encoded 16kHz 16-bit mono PCM WAV audio for local OS or Whisper engines. */
+  /** Base64 encoded 16kHz 16-bit mono PCM WAV audio for local OS, multimodal, or Whisper engines. */
   wavBase64?: string
   /** Fallback encoded audio blob if recorded compressed. */
   audioBase64?: string
@@ -1679,7 +1882,23 @@ export interface SpeechTranscribeRequest {
 
 export interface SpeechTranscribeResult {
   text: string
-  backend: 'whisper' | 'windows-speech'
+  backend: SpeechBackend
+  model?: string
+  providerName?: string
+  /** Recognizer confidence in [0, 1] when reported by the backend (e.g. Windows SAPI). */
+  confidence?: number
+  /** True when output confidence is low and callers should let the user review before executing. */
+  lowConfidence?: boolean
+  /** Optional non-fatal note when a higher-priority engine fell back to an offline engine. */
+  fallbackNote?: string
+}
+
+export interface SpeechEngineStatus {
+  mode: VoiceMode
+  resolvedBackend: SpeechBackend | 'none'
+  providerName?: string
+  model?: string
+  fallbackBackend?: SpeechBackend
 }
 
 // ---- P2: Built-in Chromium Browser Preview & Control ----
@@ -1850,6 +2069,10 @@ export interface DesktopElementInfo {
   centerX: number
   centerY: number
   windowTitle?: string
+  /** Top-level window handle where this element was observed, used for pre-click drift verification. */
+  windowHwnd?: string
+  /** True when UI Automation marks this control as a password/credential input (value always redacted). */
+  isPassword?: boolean
 }
 
 export interface DesktopSnapshot {
@@ -1861,14 +2084,92 @@ export interface DesktopSnapshot {
     x: number
     y: number
     inDisplay: boolean
-    action?: DesktopMouseAction | 'type' | 'key' | 'hotkey' | 'capture' | 'window' | 'idle'
+    action?: DesktopMouseAction | 'type' | 'key' | 'hotkey' | 'capture' | 'window' | 'annotate' | 'idle'
     virtual?: boolean
   }
   windows: DesktopWindowInfo[]
   /** Interactive UI Automation controls detected in the active window (`d1`, `d2`, ...). */
   elements?: DesktopElementInfo[]
   screenshotDataUrl?: string
+  /** Number of visual Set-of-Mark (`[d1]`..) badges stamped onto the attached screenshot copy. */
+  somRendered?: number
+  /** True when the captured screen is visually unchanged compared to the previous capture on this display. */
+  frameUnchanged?: boolean
+  /** Present when a ref-targeted click was aborted safely because the target window changed underneath. */
+  staleTargetWarning?: string
+  /** Set when desktop execution paused due to human physical mouse/keyboard takeover or manual pause. */
+  paused?: boolean
+  pauseReason?: SkydivePauseReason
+  /** Present on `desktop_batch` results to report how many steps executed before completing or pausing. */
+  completedSteps?: number
+  totalSteps?: number
+  /** Active screen annotation count rendered on the transparent overlay. */
+  annotationCount?: number
   error?: string
+}
+
+export type DesktopAnnotationKind = 'circle' | 'box' | 'arrow' | 'callout'
+
+export interface DesktopAnnotationItem {
+  id?: string
+  kind: DesktopAnnotationKind
+  /** Optional interactive UI element ref from `desktop_screenshot` (e.g. `"d1"`). */
+  ref?: string
+  /** Screenshot X coordinate (`0..shotWidth-1`). */
+  x?: number
+  /** Screenshot Y coordinate (`0..shotHeight-1`). */
+  y?: number
+  /** Optional width in screenshot pixels (for `box` or `circle` diameter). */
+  width?: number
+  /** Optional height in screenshot pixels (for `box`). */
+  height?: number
+  /** Target end X coordinate for `arrow` in screenshot pixels. */
+  toX?: number
+  /** Target end Y coordinate for `arrow` in screenshot pixels. */
+  toY?: number
+  /** Concise label or step text rendered alongside the highlight. */
+  label?: string
+  /** Named accent color (`accent`, `blue`, `green`, `amber`, `red`, `purple`) or 6-digit `#hex`. */
+  color?: string
+}
+
+export interface DesktopAnnotateInput {
+  action: 'show' | 'clear'
+  items?: DesktopAnnotationItem[]
+  displayIndex?: number
+  /** Auto-clear duration in milliseconds (default 8000; 0 keeps annotations until cleared). */
+  durationMs?: number
+}
+
+export type DesktopBatchStep =
+  | { kind: 'mouse'; mouse: Omit<DesktopMouseInput, 'captureAfter'> }
+  | { kind: 'keyboard'; keyboard: Omit<DesktopKeyboardInput, 'captureAfter'> }
+  | { kind: 'window'; window: Omit<DesktopWindowInput, 'captureAfter'> }
+  | { kind: 'wait'; seconds?: number }
+  | { kind: 'annotate'; annotate: DesktopAnnotateInput }
+
+export interface DesktopBatchInput {
+  steps: DesktopBatchStep[]
+  displayIndex?: number
+  /** Delay between consecutive steps in milliseconds (default 120, range 30..1000). */
+  stepDelayMs?: number
+  /** Capture one fresh screenshot + UI Automation tree after the batch finishes (default true). */
+  captureAfter?: boolean
+}
+
+export type SkydiveMode = 'collaborate' | 'guide'
+export type SkydivePauseReason = 'human_mouse' | 'human_keyboard' | 'manual'
+
+export interface SkydiveState {
+  enabled: boolean
+  open: boolean
+  mode: SkydiveMode
+  paused: boolean
+  pauseReason?: SkydivePauseReason
+  activeLabel?: string
+  shortcut: string
+  conversationId?: string | null
+  annotationCount?: number
 }
 
 export type DesktopMouseAction =
@@ -2033,6 +2334,13 @@ export interface ArtifactStorageDeleteResult {
   key: string
   deleted: boolean
   shared: boolean
+}
+
+export interface ArtifactAppStorageDelta {
+  appId: string
+  storageKeysCount: number
+  storageBytes: number
+  updatedAt: number
 }
 
 export interface ArtifactCompleteRequest {

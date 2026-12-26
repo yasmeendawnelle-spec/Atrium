@@ -12,6 +12,9 @@ let customUrl: string | undefined
 let resolveSystem: ResolveSystemProxy | undefined
 
 const STREAM_TIMEOUT_MS = 600_000
+export const SSE_IDLE_TIMEOUT_MS = 75_000
+const RESOLVE_PROXY_TIMEOUT_MS = 2_500
+let sseIdleTimeoutMs = SSE_IDLE_TIMEOUT_MS
 const direct = new Agent({
   connect: { timeout: 20_000 },
   headersTimeout: STREAM_TIMEOUT_MS,
@@ -20,11 +23,131 @@ const direct = new Agent({
 const proxyAgents = new Map<string, ProxyAgent>()
 const systemCache = new Map<string, string | null>()
 
-export function configureNetwork(opts: { mode: ProxyMode; url?: string; resolveSystem?: ResolveSystemProxy }): void {
+export function configureNetwork(opts: {
+  mode: ProxyMode
+  url?: string
+  resolveSystem?: ResolveSystemProxy
+  sseIdleTimeoutMs?: number
+}): void {
   mode = opts.mode
   customUrl = opts.url?.trim() || undefined
   if (opts.resolveSystem) resolveSystem = opts.resolveSystem
+  if (typeof opts.sseIdleTimeoutMs === 'number' && Number.isFinite(opts.sseIdleTimeoutMs) && opts.sseIdleTimeoutMs > 0) {
+    sseIdleTimeoutMs = opts.sseIdleTimeoutMs
+  }
   systemCache.clear()
+}
+
+export function setSseIdleTimeoutMs(ms: number): void {
+  if (Number.isFinite(ms) && ms > 0) sseIdleTimeoutMs = ms
+}
+
+/**
+ * Wraps an SSE response body stream with an inter-frame idle watchdog timer so a silently
+ * hung socket/proxy aborts with a TimeoutError instead of stalling a turn for 10 minutes.
+ */
+export function withSseIdleWatchdog(
+  body: ReadableStream<Uint8Array>,
+  idleTimeoutMs = sseIdleTimeoutMs,
+  signal?: AbortSignal,
+): ReadableStream<Uint8Array> {
+  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return body
+  if (signal?.aborted) {
+    void body.cancel().catch(() => undefined)
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new DOMException('Aborted', 'AbortError'))
+      },
+    })
+  }
+  const reader = body.getReader()
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let finished = false
+  let activeController: ReadableStreamDefaultController<Uint8Array> | null = null
+
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+
+  const cleanup = () => {
+    finished = true
+    clearTimer()
+    signal?.removeEventListener('abort', onAbort)
+  }
+
+  const onAbort = () => {
+    if (finished) return
+    cleanup()
+    void reader.cancel().catch(() => undefined)
+    try {
+      activeController?.error(new DOMException('Aborted', 'AbortError'))
+    } catch {
+      /* controller already settled */
+    }
+  }
+
+  signal?.addEventListener('abort', onAbort, { once: true })
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      activeController = controller
+    },
+    async pull(controller) {
+      if (finished) return
+      clearTimer()
+      let timedOut = false
+      timer = setTimeout(() => {
+        if (finished) return
+        timedOut = true
+        cleanup()
+        void reader.cancel().catch(() => undefined)
+        try {
+          controller.error(
+            new DOMException(
+              `SSE stream stalled: no data received within ${Math.max(1, Math.round(idleTimeoutMs / 1000))}s.`,
+              'TimeoutError',
+            ),
+          )
+        } catch {
+          /* controller already settled */
+        }
+      }, idleTimeoutMs)
+      timer.unref?.()
+
+      try {
+        const { value, done } = await reader.read()
+        clearTimer()
+        if (finished || timedOut) return
+        if (done) {
+          cleanup()
+          try {
+            reader.releaseLock()
+          } catch {
+            /* ignore */
+          }
+          controller.close()
+          return
+        }
+        if (value) controller.enqueue(value)
+      } catch (err) {
+        clearTimer()
+        if (finished || timedOut) return
+        cleanup()
+        controller.error(err)
+      }
+    },
+    async cancel(reason) {
+      cleanup()
+      try {
+        await reader.cancel(reason)
+      } catch {
+        /* ignore */
+      }
+    },
+  })
 }
 
 function isLocalHost(hostname: string): boolean {
@@ -86,10 +209,20 @@ export async function proxyFor(url: string): Promise<string | null> {
   const key = `${u.protocol}//${u.host}`
   if (systemCache.has(key)) return systemCache.get(key) ?? null
   let resolved: string | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
   try {
-    resolved = parseChromiumProxy(await resolveSystem(key))
+    const rawProxy = await Promise.race([
+      resolveSystem(key),
+      new Promise<string>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('System proxy resolution timed out.')), RESOLVE_PROXY_TIMEOUT_MS)
+        timer.unref?.()
+      }),
+    ])
+    resolved = parseChromiumProxy(rawProxy)
   } catch {
     resolved = null
+  } finally {
+    if (timer) clearTimeout(timer)
   }
   systemCache.set(key, resolved)
   return resolved
@@ -111,12 +244,30 @@ async function dispatcherFor(url: string): Promise<Dispatcher> {
   return agent
 }
 
-/** Drop-in replacement for `fetch` that applies the configured proxy. */
+/** Drop-in replacement for `fetch` that applies the configured proxy and SSE idle watchdog. */
 export const netFetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
   const dispatcher = await dispatcherFor(url)
   // undici's fetch is spec-compatible with the global one; the cast bridges the two type sets.
-  return (await undiciFetch(input as never, { ...(init as object), dispatcher } as never)) as unknown as Response
+  const res = (await undiciFetch(input as never, { ...(init as object), dispatcher } as never)) as unknown as Response
+  const contentType = res.headers.get('content-type') || ''
+  if (res.ok && res.body && contentType.toLowerCase().includes('text/event-stream')) {
+    const guardedBody = withSseIdleWatchdog(res.body, sseIdleTimeoutMs, init?.signal ?? undefined)
+    const wrapped = new Response(guardedBody, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    })
+    if (res.url) {
+      try {
+        Object.defineProperty(wrapped, 'url', { value: res.url })
+      } catch {
+        /* ignore readonly property */
+      }
+    }
+    return wrapped
+  }
+  return res
 }) as typeof fetch
 
 /** Environment variables that make child processes (npx, uvx, pip) use the same proxy. */
@@ -143,6 +294,7 @@ export function describeNetworkError(err: unknown, url: string): string {
   }
   const e = err as { name?: string; message?: string; cause?: { code?: string; message?: string } }
   if (e?.name === 'AbortError') return 'Stopped.'
+  if (e?.name === 'TimeoutError') return `Timed out waiting for ${host}.`
   const code = e?.cause?.code ?? ''
   if (code === 'ENOTFOUND' || code === 'EAI_AGAIN')
     return `Couldn't find ${host}. Check the address and your internet connection.`

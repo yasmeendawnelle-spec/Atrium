@@ -164,11 +164,19 @@ type WireMessage =
     }
   | { role: 'tool'; tool_call_id: string; content: string | TextPart[] }
 
+const CONTEXT_OVERFLOW_RE =
+  /context[_ ]?length|maximum context|too many tokens|token limit|prompt is too long|exceeds.*(?:context|limit)|input length.*exceeds|reduce the length/i
+
 function headers(endpoint: ProviderEndpoint): Record<string, string> {
   const h: Record<string, string> = { 'content-type': 'application/json' }
   if (endpoint.extraHeaders) {
-    for (const [k, v] of Object.entries(endpoint.extraHeaders)) {
-      if (k && v) h[k] = v
+    for (const [rawKey, rawVal] of Object.entries(endpoint.extraHeaders)) {
+      const k = rawKey.trim()
+      if (!k || !rawVal) continue
+      const lower = k.toLowerCase()
+      if (lower === 'content-type') continue
+      if (lower === 'authorization' && endpoint.apiKey) continue
+      h[k] = rawVal
     }
   }
   if (endpoint.apiKey) h.authorization = `Bearer ${endpoint.apiKey}`
@@ -297,7 +305,7 @@ export const openAiAdapter: ProviderAdapter = {
     const url = joinUrl(endpoint.baseUrl, 'chat/completions')
     const host = hostOf(endpoint.baseUrl)
     const hostModelKey = `${host}::${req.model.trim().toLowerCase()}`
-    const rich = !plainFallbackHosts.has(host)
+    const rich = !plainFallbackHosts.has(hostModelKey)
 
     const currentCaps = (): OpenAiRichCapabilities => ({
       streamOptions: rich,
@@ -324,7 +332,7 @@ export const openAiAdapter: ProviderAdapter = {
     let res = await send(rich, caps)
     if (rich && (res.status === 400 || res.status === 422)) {
       const errPreview = await res.clone().text().catch(() => '')
-      const isOverflow = /context[_ ]?length|too many tokens|maximum context|token limit/i.test(errPreview)
+      const isOverflow = CONTEXT_OVERFLOW_RE.test(errPreview)
       if (!isOverflow) {
         // Staged downgrade: drop optional cache fields one at a time before falling back to plain body.
         if (caps.claudeToolArrayCache && req.messages.some((m) => m.role === 'tool')) {
@@ -352,8 +360,14 @@ export const openAiAdapter: ProviderAdapter = {
           }
         }
         if (res.status === 400 || res.status === 422) {
-          plainFallbackHosts.add(host)
-          res = await send(false)
+          const retryErr = await res.clone().text().catch(() => '')
+          if (!CONTEXT_OVERFLOW_RE.test(retryErr)) {
+            res = await send(false)
+            if (res.ok) {
+              if (plainFallbackHosts.size > 200) plainFallbackHosts.clear()
+              plainFallbackHosts.add(hostModelKey)
+            }
+          }
         }
       }
     }

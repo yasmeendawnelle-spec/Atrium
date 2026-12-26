@@ -331,3 +331,29 @@ test('UX 5: CheckpointStore.previewRewind, rankFuzzyPaths, and persistent CLI hi
   const loaded = await loadCliHistory(dir)
   assert.deepEqual(loaded, ['second prompt', 'first prompt'])
 })
+
+test('CLI history never stores unlock passwords, secret flags or API keys', async (t) => {
+  const { redactHistoryEntry, cliHistoryPath } = await import('../src/cli/history.ts')
+  const { mkdtemp: mkd, readFile: rf, writeFile: wf, rm: rmDir } = await import('node:fs/promises')
+  const { tmpdir: td } = await import('node:os')
+  const { join: pj } = await import('node:path')
+
+  assert.equal(redactHistoryEntry('/plugin unlock deepseek-unfiltered hunter2 extra'), '/plugin unlock deepseek-unfiltered')
+  assert.equal(redactHistoryEntry('/plugins unlock deepseek-unfiltered'), '/plugins unlock deepseek-unfiltered')
+  assert.equal(redactHistoryEntry('!atrium serve --token abc123 --port 4318'), '!atrium serve --token *** --port 4318')
+  assert.equal(redactHistoryEntry('!tool --password="two words" --api-key=xyz'), '!tool --password=*** --api-key=***')
+  assert.equal(redactHistoryEntry('!set OPENAI_API_KEY=sk-abcdefghijklmnop1234 && run'), '!set OPENAI_API_KEY=*** && run')
+  assert.equal(redactHistoryEntry('explain the --keyboard shortcuts'), 'explain the --keyboard shortcuts')
+  assert.equal(redactHistoryEntry('fix the tokenizer in src/lexer.ts'), 'fix the tokenizer in src/lexer.ts')
+
+  // A history file written by an older version is scrubbed on the next load.
+  const dir = await mkd(pj(td(), 'atrium-cli-history-'))
+  t.after(() => rmDir(dir, { recursive: true, force: true }))
+  await wf(cliHistoryPath(dir), JSON.stringify(['/plugin unlock deepseek-unfiltered s3cret', 'hello']))
+  assert.deepEqual(await loadCliHistory(dir), ['/plugin unlock deepseek-unfiltered', 'hello'])
+  assert.doesNotMatch(await rf(cliHistoryPath(dir), 'utf8'), /s3cret/)
+
+  await saveCliHistory(dir, ['/plugin unlock x pw123', '!run --token t0ken'])
+  const onDisk = await rf(cliHistoryPath(dir), 'utf8')
+  assert.doesNotMatch(onDisk, /pw123|t0ken/)
+})

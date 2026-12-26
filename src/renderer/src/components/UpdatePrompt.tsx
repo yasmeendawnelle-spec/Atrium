@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Download, RotateCw, Settings2, SkipForward, Sparkles, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { errorMessage } from '../lib/api.ts'
@@ -6,7 +6,9 @@ import {
   closeUpdatePrompt,
   downloadAppUpdate,
   installAppUpdate,
+  isUpdatePromptVisible,
   openSettings,
+  pushBrowserOcclusion,
   skipUpdateVersion,
   toast,
   useStore,
@@ -26,26 +28,17 @@ function formatReleaseDay(raw: string | undefined): string | null {
 
 export function UpdatePrompt() {
   const { t } = useTranslation()
-  const settingsOpen = useStore((s) => s.settingsOpen)
   const update = useStore((s) => s.update)
-  const settings = useStore((s) => s.settings)
-  const forced = useStore((s) => s.updatePromptForced)
-  const snoozedKey = useStore((s) => s.snoozedUpdateKey)
+  const visible = useStore(isUpdatePromptVisible)
   const [startingDownload, setStartingDownload] = useState(false)
 
-  const status = update?.status
-  const activeStage = status === 'available' || status === 'downloading' || status === 'downloaded'
-  if (!update || !activeStage) return null
+  useEffect(() => {
+    if (!visible) return
+    return pushBrowserOcclusion('update-prompt')
+  }, [visible])
 
-  const stageKey = `${status}:${update.version ?? ''}`
-  const skippedThis =
-    !forced &&
-    status === 'available' &&
-    update.source !== 'manual' &&
-    Boolean(update.version && settings?.skippedUpdateVersion === update.version)
-  const hiddenOnSettings = !forced && settingsOpen
-  const snoozedThis = !forced && snoozedKey === stageKey
-  if (skippedThis || hiddenOnSettings || snoozedThis) return null
+  if (!visible || !update) return null
+  const status = update.status
 
   const sizeLabel = formatMb(update.downloadSize)
   const dateLabel = formatReleaseDay(update.releaseDate)

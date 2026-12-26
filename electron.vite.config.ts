@@ -7,7 +7,8 @@ import react from '@vitejs/plugin-react'
 // React Refresh preamble, which a strict policy would block.
 const CSP = [
   "default-src 'self'",
-  "script-src 'self'",
+  "script-src 'self' blob:",
+  "worker-src 'self' blob:",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: https: blob:",
   "font-src 'self' data:",

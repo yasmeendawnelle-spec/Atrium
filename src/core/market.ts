@@ -24,6 +24,7 @@ import type {
   PluginImportResult,
   RelayPulseAccountState,
 } from '../shared/types.ts'
+import { tr } from './locale.ts'
 import { describeNetworkError, netFetch } from './net.ts'
 import { configsFromMarkdown, optionFromEntry, parseConfigText } from './mcp/parse.ts'
 import { inspectGithubTreeForPlugin, type PluginManager } from './plugins.ts'
@@ -310,6 +311,7 @@ function matchesLocalCandidate(cand: PluginCandidate, needle: string): boolean {
 
 export interface MarketHubDeps {
   baseUrl?: string
+  appVersion?: string
   getAuthToken: () => Promise<string | null>
   getAccountState: () => RelayPulseAccountState
   getWorkspace?: () => string | undefined
@@ -339,10 +341,12 @@ export class MarketHub {
   ): Promise<T> {
     const token = await this.deps.getAuthToken().catch(() => null)
     if (opts?.requireAuth && !token) {
-      throw new Error('请先登录 Atrium 账号后再执行此操作。')
+      throw new Error(tr('请先登录 Atrium 账号后再执行此操作。', 'Sign in to your Atrium account to do this.'))
     }
     const url = `${this.baseOrigin()}${path}`
     const headers: Record<string, string> = { accept: 'application/json' }
+    const appVersion = this.deps.appVersion || this.deps.plugins.currentAppVersion()
+    if (appVersion) headers['x-atrium-version'] = appVersion
     if (token) headers.authorization = `Bearer ${token}`
     if (opts?.body !== undefined) headers['content-type'] = 'application/json'
 
@@ -360,7 +364,11 @@ export class MarketHub {
 
     const data = (await res.json().catch(() => ({}))) as T & { error?: string; message?: string }
     if (!res.ok) {
-      throw new Error(sanitizeMarketMessage(data.error || data.message || `市场服务请求失败 (${res.status})`))
+      throw new Error(
+        sanitizeMarketMessage(
+          data.error || data.message || tr(`市场服务请求失败 (${res.status})`, `Marketplace request failed (${res.status})`),
+        ),
+      )
     }
     return data
   }
@@ -423,8 +431,9 @@ export class MarketHub {
     }
   }
 
-  async pluginDetail(id: string): Promise<MarketPluginDetail> {
-    return this.requestJson<MarketPluginDetail>(`/api/market/plugins/${encodeURIComponent(id)}`)
+  async pluginDetail(id: string, opts?: { intent?: 'install' }): Promise<MarketPluginDetail> {
+    const suffix = opts?.intent === 'install' ? '?intent=install' : ''
+    return this.requestJson<MarketPluginDetail>(`/api/market/plugins/${encodeURIComponent(id)}${suffix}`)
   }
 
   async mySubmissions(): Promise<MarketPluginListing[]> {
@@ -480,22 +489,28 @@ export class MarketHub {
   }
 
   async installPlugin(id: string): Promise<PluginImportResult> {
-    const detail = await this.pluginDetail(id)
+    const detail = await this.pluginDetail(id, { intent: 'install' })
     const { plugin, files } = detail
+    this.deps.plugins.assertAppVersionCompatible(plugin, plugin.displayName || plugin.name)
+    // Only an Official-section listing may unlock password-gated models (see filterPluginFeaturesForTrust).
+    const official = plugin.section === 'official'
     let res: PluginImportResult
     if (plugin.submissionKind === 'github' && plugin.repoUrl) {
-      res = await this.deps.plugins.importGithub(plugin.repoUrl)
+      res = await this.deps.plugins.importGithub(plugin.repoUrl, { official })
     } else if (files && files.length > 0) {
       res = await this.deps.plugins.installFromBundle({
         id: plugin.id,
         name: plugin.displayName || plugin.name,
         displayName: plugin.displayName,
         version: plugin.version,
+        minAppVersion: plugin.minAppVersion,
+        maxAppVersion: plugin.maxAppVersion,
         description: plugin.description,
         author: plugin.author.name,
         repository: plugin.repoUrl,
         files,
         sourceRef: `atrium-market:${plugin.id}`,
+        official,
       })
     } else {
       throw new Error('This plugin listing does not contain installable files or a repository URL.')
@@ -610,7 +625,7 @@ export class MarketHub {
         })
         if (!res.ok) {
           if (res.status === 403 || res.status === 429) {
-            warnings.push('GitHub 搜索请求触发频率限制，请稍后重试。')
+            warnings.push(tr('GitHub 搜索请求触发频率限制，请稍后重试。', 'GitHub search hit its rate limit. Try again later.'))
           }
           return
         }
@@ -643,7 +658,12 @@ export class MarketHub {
           })
         }
       } catch {
-        warnings.push('GitHub 仓库搜索暂时不可用，已返回其他来源结果。')
+        warnings.push(
+          tr(
+            'GitHub 仓库搜索暂时不可用，已返回其他来源结果。',
+            'GitHub repository search is unavailable right now. Showing results from other sources.',
+          ),
+        )
       }
     })()
 
@@ -671,7 +691,7 @@ export class MarketHub {
               }
             })
             .catch(() => {
-              warnings.push('MCP 官方注册表搜索暂时不可用。')
+              warnings.push(tr('MCP 官方注册表搜索暂时不可用。', 'The official MCP registry search is unavailable right now.'))
             })
 
     await Promise.all([ghPromise, regPromise])

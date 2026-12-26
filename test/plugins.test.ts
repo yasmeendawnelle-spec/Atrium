@@ -7,7 +7,15 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { hasEnabledPluginFeature, type McpServerConfig } from '../src/shared/types.ts'
+import {
+  checkPluginAppVersion,
+  compareSemver,
+  extractPluginAppVersionBounds,
+  formatPluginAppVersionRequirement,
+  hasEnabledPluginFeature,
+  normalizeAppVersion,
+  type McpServerConfig,
+} from '../src/shared/types.ts'
 import {
   getDefaultKeyGroupForModel,
   isModelEligibleForCategorySubscription,
@@ -27,9 +35,14 @@ import {
 } from '../src/core/plugins.ts'
 import { handleMarketRequest, type MarketObjectStore } from '../deploy/market-worker/src/handler.js'
 import { systemPrompt } from '../src/core/prompt.ts'
+import { bindMessageLocale } from '../src/core/locale.ts'
+import { bindPluginFeatureChecker, endpointFor, testConnection } from '../src/core/providers/index.ts'
 import { bindSecrets } from '../src/core/secrets.ts'
 import { SettingsStore } from '../src/core/settings.ts'
 import { SkillsManager } from '../src/core/tools/skills.ts'
+
+// The unlock tests below assert the Chinese copy of core messages.
+bindMessageLocale({ preference: () => 'zh' })
 
 async function withTempDirs(fn: (dirs: { appDir: string; homeDir: string; workspace: string; outside: string }) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), 'atrium-plugins-'))
@@ -1048,12 +1061,13 @@ test('official deepseek-unfiltered plugin enforces password lock, server unlock 
           2,
         ),
       )
-      const reloaded = new PluginManager({ dir: appDir, homeDir, mcp: createFakeMcpAdapter() })
+      const reloaded = new PluginManager({ dir: appDir, homeDir, appVersion: '1.3.1', mcp: createFakeMcpAdapter() })
       await reloaded.load()
       const migrated = reloaded.list().find((x) => x.id === 'deepseek-unfiltered')!
       assert.equal(migrated.requiresUnlock, true)
       assert.equal(migrated.unlocked, false)
       assert.equal(migrated.enabled, false)
+      assert.equal(migrated.minAppVersion, '1.3.1')
       assert.deepEqual(migrated.features, ['deepseek-unfiltered'])
       assert.deepEqual(migrated.unlockModels, [...UNFILTERED_DEEPSEEK_MODELS])
       assert.equal(reloaded.hasFeature('deepseek-unfiltered'), false)
@@ -1061,4 +1075,366 @@ test('official deepseek-unfiltered plugin enforces password lock, server unlock 
       mockApi.close()
     }
   })
+})
+
+test('plugin minAppVersion / maxAppVersion gates block incompatible download, install, and runtime usage', async () => {
+  // 1. Semver & manifest bound helpers
+  assert.equal(normalizeAppVersion('v1.3.2'), '1.3.2')
+  assert.equal(normalizeAppVersion('>=1.4.0'), '1.4.0')
+  assert.equal(normalizeAppVersion('1.3'), '1.3.0')
+  assert.equal(normalizeAppVersion('not-a-version'), undefined)
+  assert.equal(compareSemver('1.3.1', '1.3.2'), -1)
+  assert.equal(compareSemver('1.10.0', '1.3.9'), 1)
+  assert.equal(compareSemver('1.4.0-beta.1', '1.4.0'), -1)
+  assert.equal(compareSemver('1.4.0-beta.2', '1.4.0-beta.10'), -1)
+  assert.deepEqual(extractPluginAppVersionBounds({ engines: { atrium: '>=1.3.2 <=2.0.0' } }), {
+    minAppVersion: '1.3.2',
+    maxAppVersion: '2.0.0',
+  })
+  assert.equal(formatPluginAppVersionRequirement({ minAppVersion: '1.3.2' }), '≥ v1.3.2')
+  assert.equal(formatPluginAppVersionRequirement({ minAppVersion: '1.3.2', maxAppVersion: '2.0.0' }), 'v1.3.2 – v2.0.0')
+  assert.equal(checkPluginAppVersion({ minAppVersion: '1.4.0' }, '1.3.1').compatible, false)
+  assert.equal(checkPluginAppVersion({ minAppVersion: '1.4.0' }, '1.3.1').reason, 'too_old')
+  assert.equal(checkPluginAppVersion({ minAppVersion: '1.4.0' }, '1.4.0').compatible, true)
+  assert.equal(checkPluginAppVersion({ maxAppVersion: '1.3.0' }, '1.3.2').reason, 'too_new')
+
+  // 2. Official repository plugins declare sensible minAppVersion bounds
+  const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  const dsInspected = await inspectPluginDirectory(join(repoRoot, 'plugins', 'deepseek-unfiltered'))
+  const telInspected = await inspectPluginDirectory(join(repoRoot, 'plugins', 'usage-telemetry'))
+  const rhineInspected = await inspectPluginDirectory(join(repoRoot, 'plugins', 'rhine-lab-theme'))
+  assert.equal(dsInspected?.minAppVersion, '1.3.1')
+  assert.equal(telInspected?.minAppVersion, '1.3.0')
+  assert.equal(rhineInspected?.minAppVersion, '1.1.0')
+
+  await withTempDirs(async ({ appDir, homeDir, workspace, outside }) => {
+    // Build a local plugin requiring Atrium >= 1.5.0
+    const futurePluginDir = join(outside, 'future-plugin')
+    await mkdir(join(futurePluginDir, 'skills', 'future-skill'), { recursive: true })
+    await mkdir(join(futurePluginDir, 'rules'), { recursive: true })
+    await writeFile(
+      join(futurePluginDir, 'plugin.json'),
+      JSON.stringify({
+        id: 'future-plugin',
+        name: 'Future Plugin',
+        version: '1.0.0',
+        minAppVersion: '1.5.0',
+        description: 'Needs Atrium 1.5.0+',
+      }),
+    )
+    await writeFile(
+      join(futurePluginDir, 'skills', 'future-skill', 'SKILL.md'),
+      '---\nname: future-skill\ndescription: Future skill\n---\nHello future!',
+    )
+    await writeFile(join(futurePluginDir, 'rules', 'guide.md'), 'Always use futuristic syntax.')
+
+    // Build a workspace copy for discoverLocal + importLocal batch check
+    const wsPluginDir = join(workspace, '.atrium', 'plugins', 'future-ws')
+    await mkdir(join(wsPluginDir, 'rules'), { recursive: true })
+    await writeFile(
+      join(wsPluginDir, 'plugin.json'),
+      JSON.stringify({
+        id: 'future-ws',
+        name: 'future-ws',
+        displayName: 'Future Workspace Plugin',
+        version: '1.0.0',
+        engines: { atrium: '>=1.5.0' },
+        description: 'Workspace plugin requiring 1.5.0+',
+      }),
+    )
+    await writeFile(join(wsPluginDir, 'rules', 'r.md'), 'Future workspace rule.')
+
+    // Older Atrium (1.3.2) cannot install via importFolder or importLocal
+    const oldMgr = new PluginManager({ dir: appDir, homeDir, appVersion: '1.3.2', mcp: createFakeMcpAdapter() })
+    await oldMgr.load()
+    await assert.rejects(() => oldMgr.importFolder(futurePluginDir), /1\.5\.0/)
+    assert.equal(oldMgr.list().length, 0)
+
+    const discovered = await oldMgr.discoverLocal(workspace)
+    const wsCand = discovered.find((c) => c.id === 'future-ws')
+    assert.ok(wsCand)
+    assert.equal(wsCand.minAppVersion, '1.5.0')
+    assert.equal(wsCand.recommended, false)
+    assert.ok(wsCand.warnings.some((w) => w.includes('1.5.0')))
+
+    const batchRes = await oldMgr.importLocal([wsPluginDir])
+    assert.equal(batchRes.installed.length, 0)
+    assert.equal(batchRes.skipped.length, 1)
+    assert.ok(batchRes.warnings.some((w) => w.includes('1.5.0')))
+
+    // Compatible Atrium (1.5.0) installs & runs skills/rules cleanly
+    const newMgr = new PluginManager({ dir: appDir, homeDir, appVersion: '1.5.0', mcp: createFakeMcpAdapter() })
+    await newMgr.load()
+    const okRes = await newMgr.importFolder(futurePluginDir)
+    assert.equal(okRes.installed.length, 1)
+    assert.equal(okRes.installed[0]?.minAppVersion, '1.5.0')
+    assert.equal(okRes.installed[0]?.enabled, true)
+    assert.equal((await newMgr.activeSkillSources()).length, 1)
+    assert.ok((await newMgr.formatActiveRulesPrompt()).includes('futuristic syntax'))
+
+    // Runtime downgrade guard: loading the same data dir on Atrium 1.3.2 disables plugin at runtime and blocks re-enable
+    const downgradedMgr = new PluginManager({ dir: appDir, homeDir, appVersion: '1.3.2', mcp: createFakeMcpAdapter() })
+    await downgradedMgr.load()
+    const downgradedItem = downgradedMgr.list().find((p) => p.id === 'future-plugin')!
+    assert.equal(downgradedItem.minAppVersion, '1.5.0')
+    assert.equal(downgradedItem.appVersionIncompatible, true)
+    assert.equal(downgradedItem.enabled, false)
+    assert.equal((await downgradedMgr.activeSkillSources()).length, 0)
+    assert.equal(await downgradedMgr.formatActiveRulesPrompt(), '')
+    await assert.rejects(() => downgradedMgr.setEnabled('future-plugin', true), /1\.5\.0/)
+
+    // Upgrading back to 1.5.0 restores compatibility automatically
+    const upgradedMgr = new PluginManager({ dir: appDir, homeDir, appVersion: '1.5.0', mcp: createFakeMcpAdapter() })
+    await upgradedMgr.load()
+    const restored = upgradedMgr.list().find((p) => p.id === 'future-plugin')!
+    assert.equal(restored.appVersionIncompatible, undefined)
+    assert.equal(restored.enabled, true)
+    assert.equal((await upgradedMgr.activeSkillSources()).length, 1)
+
+    // 3. Marketplace Worker + MarketHub server-side & client-side version gate
+    const kv = new Map<string, string>()
+    const store: MarketObjectStore = {
+      async getJson(k) {
+        const raw = kv.get(k)
+        return raw ? JSON.parse(raw) : null
+      },
+      async putJson(k, v) {
+        kv.set(k, JSON.stringify(v))
+      },
+      async delete(k) {
+        kv.delete(k)
+      },
+    }
+    const authFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/api/user/profile')) {
+        return new Response(JSON.stringify({ user: { email: 'lucas@example.com', display_name: 'Lucas Qiu' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response('Not Found', { status: 404 })
+    }) as typeof fetch
+    const workerOpts = {
+      authOrigin: 'https://auth.example.com',
+      coContributorEmails: 'lucas@example.com',
+      fetchImpl: authFetch,
+    }
+
+    // Invalid minAppVersion rejected with 400
+    const badSubmit = await handleMarketRequest(
+      new Request('https://market.example.com/api/market/plugins', {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: 'bad-ver-plugin',
+          description: 'Invalid semver test',
+          minAppVersion: 'not-a-semver',
+          submissionKind: 'bundle',
+          targetSection: 'official',
+          files: [{ path: 'rules/a.md', content: 'hi', encoding: 'utf8', size: 2 }],
+        }),
+      }),
+      store,
+      workerOpts,
+    )
+    assert.equal(badSubmit.status, 400)
+
+    // Valid submission with minAppVersion: 1.5.0 publishes cleanly to catalog
+    const bundleManifest = JSON.stringify({
+      id: 'gated-market-plugin',
+      name: 'Gated Market Plugin',
+      version: '1.0.0',
+      minAppVersion: '1.5.0',
+      description: 'Requires Atrium 1.5.0+',
+    })
+    const okSubmit = await handleMarketRequest(
+      new Request('https://market.example.com/api/market/plugins', {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Gated Market Plugin',
+          version: '1.0.0',
+          minAppVersion: '1.5.0',
+          description: 'Requires Atrium 1.5.0+',
+          submissionKind: 'bundle',
+          targetSection: 'official',
+          files: [
+            { path: 'plugin.json', content: bundleManifest, encoding: 'utf8', size: bundleManifest.length },
+            { path: 'rules/a.md', content: 'Rule body', encoding: 'utf8', size: 9 },
+          ],
+        }),
+      }),
+      store,
+      workerOpts,
+    )
+    assert.equal(okSubmit.status, 201)
+    const createdJson = (await okSubmit.json()) as { plugin: { id: string; minAppVersion?: string } }
+    assert.equal(createdJson.plugin.minAppVersion, '1.5.0')
+
+    // Incompatible client (X-Atrium-Version: 1.3.2 < minAppVersion 1.5.0) is blocked with 426 regardless of intent
+    const previewRes = await handleMarketRequest(
+      new Request(`https://market.example.com/api/market/plugins/${createdJson.plugin.id}`, {
+        headers: { 'x-atrium-version': '1.3.2' },
+      }),
+      store,
+      workerOpts,
+    )
+    assert.equal(previewRes.status, 426)
+
+    // Compatible client (X-Atrium-Version: 1.5.0) succeeds regardless of intent
+    const compatibleRes = await handleMarketRequest(
+      new Request(`https://market.example.com/api/market/plugins/${createdJson.plugin.id}`, {
+        headers: { 'x-atrium-version': '1.5.0' },
+      }),
+      store,
+      workerOpts,
+    )
+    assert.equal(compatibleRes.status, 200)
+
+    // Legacy client (omitting X-Atrium-Version) is blocked with 426 server-side for plugins requiring >= 1.3.2
+    const legacyRes = await handleMarketRequest(
+      new Request(`https://market.example.com/api/market/plugins/${createdJson.plugin.id}`),
+      store,
+      workerOpts,
+    )
+    assert.equal(legacyRes.status, 426)
+
+    // MarketHub on Atrium 1.3.2 gets blocked with 426 during installPlugin
+    const appDirOldMarket = join(outside, 'app-old-market')
+    await mkdir(appDirOldMarket, { recursive: true })
+    const oldMarketMgr = new PluginManager({ dir: appDirOldMarket, homeDir, appVersion: '1.3.2', mcp: createFakeMcpAdapter() })
+    await oldMarketMgr.load()
+    const oldHub = new MarketHub({
+      baseUrl: 'https://market.example.com',
+      appVersion: '1.3.2',
+      plugins: oldMarketMgr,
+      getAccountState: () => ({ origin: 'https://api.rpulse.top', connected: false }),
+      getAuthToken: async () => null,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(String(input), init)
+        return handleMarketRequest(req, store, workerOpts)
+      }) as never,
+    })
+    await assert.rejects(() => oldHub.installPlugin(createdJson.plugin.id), /1\.5\.0/)
+    assert.equal(oldMarketMgr.list().length, 0)
+
+    // MarketHub on Atrium 1.5.0 installs cleanly!
+    const appDirNewMarket = join(outside, 'app-new-market')
+    await mkdir(appDirNewMarket, { recursive: true })
+    const newMarketMgr = new PluginManager({ dir: appDirNewMarket, homeDir, appVersion: '1.5.0', mcp: createFakeMcpAdapter() })
+    await newMarketMgr.load()
+    const newHub = new MarketHub({
+      baseUrl: 'https://market.example.com',
+      appVersion: '1.5.0',
+      plugins: newMarketMgr,
+      getAccountState: () => ({ origin: 'https://api.rpulse.top', connected: false }),
+      getAuthToken: async () => null,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(String(input), init)
+        return handleMarketRequest(req, store, workerOpts)
+      }) as never,
+    })
+    const installed = await newHub.installPlugin(createdJson.plugin.id)
+    assert.equal(installed.installed.length, 1)
+    assert.equal(installed.installed[0]?.minAppVersion, '1.5.0')
+    assert.equal(installed.installed[0]?.enabled, true)
+  })
+})
+
+test('endpointFor and testConnection attach x-atrium-plugin-unlock across all Atrium Cloud call sites', async () => {
+  // 1. Header attached only for Atrium Cloud + abliterated model + enabled plugin feature
+  try {
+    bindPluginFeatureChecker((f) => f === 'deepseek-unfiltered')
+
+    const epProd = endpointFor(
+      { protocol: 'openai', baseUrl: 'https://api.rpulse.top/v1', model: 'deepseek-v4.1-flash-abliterated-fast' },
+      'sk-test',
+    )
+    assert.equal(epProd.extraHeaders?.['x-atrium-plugin-unlock'], 'deepseek-unfiltered')
+
+    const epStaging = endpointFor(
+      { protocol: 'openai', baseUrl: 'https://api1991.rpulse.top/v1' },
+      'sk-test',
+      { model: 'deepseek-v4.1-flash-abliterated' },
+    )
+    assert.equal(epStaging.extraHeaders?.['x-atrium-plugin-unlock'], 'deepseek-unfiltered')
+
+    const epManagedLocal = endpointFor(
+      { protocol: 'openai', baseUrl: 'http://127.0.0.1:9999/v1', managedBy: 'relaypulse' },
+      'sk-test',
+      { model: 'deepseek-v4.1-flash-abliterated' },
+    )
+    assert.equal(epManagedLocal.extraHeaders?.['x-atrium-plugin-unlock'], 'deepseek-unfiltered')
+
+    // Regular DeepSeek model & third-party provider must NOT receive the unlock header
+    const epRegularDs = endpointFor(
+      { protocol: 'openai', baseUrl: 'https://api.rpulse.top/v1', managedBy: 'relaypulse' },
+      'sk-test',
+      { model: 'deepseek-v4.1-flash' },
+    )
+    assert.equal(epRegularDs.extraHeaders?.['x-atrium-plugin-unlock'], undefined)
+
+    const epThirdParty = endpointFor(
+      { protocol: 'openai', baseUrl: 'https://api.openai.com/v1' },
+      'sk-test',
+      { model: 'deepseek-v4.1-flash-abliterated' },
+    )
+    assert.equal(epThirdParty.extraHeaders?.['x-atrium-plugin-unlock'], undefined)
+
+    // Explicit override false suppresses header even when global checker is true
+    const epOverrideOff = endpointFor(
+      { protocol: 'openai', baseUrl: 'https://api.rpulse.top/v1', managedBy: 'relaypulse' },
+      'sk-test',
+      { model: 'deepseek-v4.1-flash-abliterated', unfilteredDeepseekEnabled: false },
+    )
+    assert.equal(epOverrideOff.extraHeaders?.['x-atrium-plugin-unlock'], undefined)
+
+    // 2. testConnection sends x-atrium-plugin-unlock on /chat/completions ping
+    let seenUnlockHeader: string | undefined
+    const mockServer = createServer((req, res) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ id: 'deepseek-v4.1-flash-abliterated-fast' }] }))
+        return
+      }
+      if (req.url === '/v1/chat/completions') {
+        seenUnlockHeader = String(req.headers['x-atrium-plugin-unlock'] || '')
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((r) => mockServer.listen(0, '127.0.0.1', r))
+    const addr = mockServer.address() as { port: number }
+    try {
+      const testRes = await testConnection(
+        {
+          name: 'Atrium Cloud',
+          protocol: 'openai',
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          model: 'deepseek-v4.1-flash-abliterated-fast',
+          managedBy: 'relaypulse',
+        },
+        'sk-test',
+      )
+      assert.equal(testRes.ok, true)
+      assert.equal(seenUnlockHeader, 'deepseek-unfiltered')
+    } finally {
+      mockServer.close()
+    }
+
+    // Disabled plugin feature suppresses header everywhere
+    bindPluginFeatureChecker(() => false)
+    const epDisabled = endpointFor(
+      { protocol: 'openai', baseUrl: 'https://api.rpulse.top/v1', managedBy: 'relaypulse' },
+      'sk-test',
+      { model: 'deepseek-v4.1-flash-abliterated' },
+    )
+    assert.equal(epDisabled.extraHeaders?.['x-atrium-plugin-unlock'], undefined)
+  } finally {
+    bindPluginFeatureChecker(null)
+  }
 })

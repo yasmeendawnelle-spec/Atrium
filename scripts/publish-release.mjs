@@ -4,11 +4,12 @@ import { existsSync, mkdirSync, openSync, readSync, closeSync, rmSync, statSync 
 import { readFile, writeFile, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { bumpVersions } from './bump-version.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const WRANGLER_TOML = join(ROOT, 'deploy', 'updates-worker', 'wrangler.toml')
-const WORKER_FEED_ORIGIN = 'https://updates.rpulse.top'
-const CHANNEL_PREFIX = 'win'
+const DEFAULT_WRANGLER_TOML = join(ROOT, 'deploy', 'updates-worker', 'wrangler.toml')
+const DEFAULT_FEED_ORIGIN = 'https://updates.rpulse.top'
+const DEFAULT_CHANNEL_PREFIX = 'win'
 const CHUNK_SIZE = 16 * 1024 * 1024 // 16 MiB per KV value (well under Cloudflare 25 MiB KV limit)
 
 function parseArgs(argv) {
@@ -17,7 +18,11 @@ function parseArgs(argv) {
     setVersion: undefined,
     notes: undefined,
     notesFile: undefined,
-    outDir: 'dist-next',
+    outDir: process.env.ATRIUM_RELEASE_OUT_DIR || 'dist-next',
+    wranglerBin: process.env.WRANGLER_BIN || undefined,
+    wranglerConfig: process.env.WRANGLER_CONFIG || DEFAULT_WRANGLER_TOML,
+    feedOrigin: process.env.ATRIUM_UPDATES_ORIGIN || DEFAULT_FEED_ORIGIN,
+    channel: process.env.ATRIUM_RELEASE_CHANNEL || DEFAULT_CHANNEL_PREFIX,
     skipBuild: false,
     skipTests: false,
     keepReleases: 1,
@@ -36,6 +41,14 @@ function parseArgs(argv) {
       opts.notesFile = argv[++i]
     } else if (arg === '--out-dir' && argv[i + 1]) {
       opts.outDir = argv[++i]
+    } else if (arg === '--wrangler' && argv[i + 1]) {
+      opts.wranglerBin = argv[++i]
+    } else if (arg === '--wrangler-config' && argv[i + 1]) {
+      opts.wranglerConfig = resolve(process.cwd(), argv[++i])
+    } else if (arg === '--feed-origin' && argv[i + 1]) {
+      opts.feedOrigin = argv[++i].replace(/\/+$/, '')
+    } else if (arg === '--channel' && argv[i + 1]) {
+      opts.channel = argv[++i]
     } else if (arg === '--keep' && argv[i + 1]) {
       opts.keepReleases = Math.max(1, Number.parseInt(argv[++i], 10) || 1)
     } else if (arg === '--skip-build') {
@@ -66,19 +79,40 @@ function bumpSemver(version, mode) {
   throw new Error(`Unsupported --bump mode "${mode}" (expected patch | minor | major | none)`)
 }
 
-function resolveWranglerCommand() {
-  if (process.env.WRANGLER_BIN && existsSync(process.env.WRANGLER_BIN)) {
-    return { cmd: process.env.WRANGLER_BIN, prefixArgs: [] }
+export function resolveWranglerCommand({
+  wranglerBin = process.env.WRANGLER_BIN,
+  rootDir = ROOT,
+  cwd = process.cwd(),
+  platform = process.platform,
+} = {}) {
+  const binName = platform === 'win32' ? 'wrangler.cmd' : 'wrangler'
+  if (wranglerBin && wranglerBin.trim()) {
+    const explicit = resolve(cwd, wranglerBin.trim())
+    if (!existsSync(explicit)) {
+      throw new Error(`Configured Wrangler binary does not exist: ${explicit}`)
+    }
+    return { cmd: explicit, prefixArgs: [] }
   }
-  const shared = 'D:\\cloudflare\\node_modules\\.bin\\wrangler.cmd'
-  if (existsSync(shared)) {
-    return { cmd: shared, prefixArgs: [] }
+  const candidates = [
+    join(cwd, 'node_modules', '.bin', binName),
+    join(rootDir, 'node_modules', '.bin', binName),
+    join(rootDir, 'deploy', 'updates-worker', 'node_modules', '.bin', binName),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return { cmd: candidate, prefixArgs: [] }
+    }
   }
-  const local = join(ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'wrangler.cmd' : 'wrangler')
-  if (existsSync(local)) {
-    return { cmd: local, prefixArgs: [] }
+  return { cmd: binName, prefixArgs: [] }
+}
+
+function resolveElectronBuilderCommand(rootDir = ROOT, platform = process.platform) {
+  const binName = platform === 'win32' ? 'electron-builder.cmd' : 'electron-builder'
+  const local = join(rootDir, 'node_modules', '.bin', binName)
+  if (!existsSync(local)) {
+    throw new Error(`Local electron-builder binary not found at ${local}. Run "npm ci" first.`)
   }
-  return { cmd: process.platform === 'win32' ? 'npx.cmd' : 'npx', prefixArgs: ['--yes', 'wrangler'] }
+  return local
 }
 
 function runProcess(cmd, args, { cwd = ROOT, capture = false, quiet = false } = {}) {
@@ -152,7 +186,7 @@ async function sha512Base64(filePath) {
   return createHash('sha512').update(buf).digest('base64')
 }
 
-async function kvPutFile(wrangler, key, filePath, retries = 3) {
+async function kvPutFile(wrangler, wranglerConfig, key, filePath, retries = 3) {
   for (let attempt = 1; attempt <= retries; attempt += 1) {
     try {
       await runProcess(
@@ -164,7 +198,7 @@ async function kvPutFile(wrangler, key, filePath, retries = 3) {
           'put',
           key,
           '--config',
-          WRANGLER_TOML,
+          wranglerConfig,
           '--binding',
           'ATRIUM_RELEASES_KV',
           '--remote',
@@ -182,7 +216,7 @@ async function kvPutFile(wrangler, key, filePath, retries = 3) {
   }
 }
 
-async function kvListKeys(wrangler, prefix) {
+async function kvListKeys(wrangler, wranglerConfig, prefix) {
   const { stdout } = await runProcess(
     wrangler.cmd,
     [
@@ -191,7 +225,7 @@ async function kvListKeys(wrangler, prefix) {
       'key',
       'list',
       '--config',
-      WRANGLER_TOML,
+      wranglerConfig,
       '--binding',
       'ATRIUM_RELEASES_KV',
       '--remote',
@@ -203,7 +237,7 @@ async function kvListKeys(wrangler, prefix) {
   return JSON.parse(stdout)
 }
 
-async function kvDeleteKey(wrangler, key) {
+async function kvDeleteKey(wrangler, wranglerConfig, key) {
   await runProcess(
     wrangler.cmd,
     [
@@ -213,7 +247,7 @@ async function kvDeleteKey(wrangler, key) {
       'delete',
       key,
       '--config',
-      WRANGLER_TOML,
+      wranglerConfig,
       '--binding',
       'ATRIUM_RELEASES_KV',
       '--remote',
@@ -230,7 +264,7 @@ function defaultNotesFor(version) {
   ].join('\n')
 }
 
-async function uploadReleaseToKv(wrangler, { version, outPath, notesText }) {
+async function uploadReleaseToKv(wrangler, wranglerConfig, channelPrefix, { version, outPath, notesText }) {
   const exeName = `Atrium-Setup-${version}.exe`
   const blockmapName = `${exeName}.blockmap`
   const exePath = join(outPath, exeName)
@@ -265,7 +299,7 @@ async function uploadReleaseToKv(wrangler, { version, outPath, notesText }) {
         }
         const chunkFile = join(scratch, `chunk-${i}.bin`)
         await writeFile(chunkFile, buf.subarray(0, readTotal))
-        await kvPutFile(wrangler, `chunk:${CHANNEL_PREFIX}:${exeName}:${i}`, chunkFile)
+        await kvPutFile(wrangler, wranglerConfig, `chunk:${channelPrefix}:${exeName}:${i}`, chunkFile)
         rmSync(chunkFile, { force: true })
         console.log(`[publish]   chunk ${i + 1}/${chunkCount} uploaded`)
       }
@@ -288,12 +322,12 @@ async function uploadReleaseToKv(wrangler, { version, outPath, notesText }) {
       }),
       'utf8',
     )
-    await kvPutFile(wrangler, `meta:${CHANNEL_PREFIX}:${exeName}`, exeMetaFile)
+    await kvPutFile(wrangler, wranglerConfig, `meta:${channelPrefix}:${exeName}`, exeMetaFile)
 
     if (existsSync(blockmapPath)) {
       const bmSize = statSync(blockmapPath).size
       const bmSha = await sha512Base64(blockmapPath)
-      await kvPutFile(wrangler, `blob:${CHANNEL_PREFIX}:${blockmapName}`, blockmapPath)
+      await kvPutFile(wrangler, wranglerConfig, `blob:${channelPrefix}:${blockmapName}`, blockmapPath)
       const bmMetaFile = join(scratch, 'meta-blockmap.json')
       await writeFile(
         bmMetaFile,
@@ -307,7 +341,7 @@ async function uploadReleaseToKv(wrangler, { version, outPath, notesText }) {
         }),
         'utf8',
       )
-      await kvPutFile(wrangler, `meta:${CHANNEL_PREFIX}:${blockmapName}`, bmMetaFile)
+      await kvPutFile(wrangler, wranglerConfig, `meta:${channelPrefix}:${blockmapName}`, bmMetaFile)
       console.log(`[publish] Uploaded ${blockmapName} (${(bmSize / 1024).toFixed(1)} KB)`)
     }
 
@@ -315,7 +349,7 @@ async function uploadReleaseToKv(wrangler, { version, outPath, notesText }) {
     const ymlBuf = Buffer.from(updatedLatestYml, 'utf8')
     const ymlFile = join(scratch, 'latest.yml')
     await writeFile(ymlFile, ymlBuf)
-    await kvPutFile(wrangler, `blob:${CHANNEL_PREFIX}:latest.yml`, ymlFile)
+    await kvPutFile(wrangler, wranglerConfig, `blob:${channelPrefix}:latest.yml`, ymlFile)
 
     const ymlMetaFile = join(scratch, 'meta-latest.json')
     await writeFile(
@@ -330,7 +364,7 @@ async function uploadReleaseToKv(wrangler, { version, outPath, notesText }) {
       }),
       'utf8',
     )
-    await kvPutFile(wrangler, `meta:${CHANNEL_PREFIX}:latest.yml`, ymlMetaFile)
+    await kvPutFile(wrangler, wranglerConfig, `meta:${channelPrefix}:latest.yml`, ymlMetaFile)
 
     const indexFile = join(scratch, 'index.json')
     await writeFile(
@@ -344,14 +378,14 @@ async function uploadReleaseToKv(wrangler, { version, outPath, notesText }) {
       }),
       'utf8',
     )
-    await kvPutFile(wrangler, `index:${CHANNEL_PREFIX}`, indexFile)
+    await kvPutFile(wrangler, wranglerConfig, `index:${channelPrefix}`, indexFile)
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
 }
 
-async function verifyLiveFeed(version, expectedExePath) {
-  const ymlRes = await fetch(`${WORKER_FEED_ORIGIN}/${CHANNEL_PREFIX}/latest.yml?t=${Date.now()}`, {
+async function verifyLiveFeed(feedOrigin, channelPrefix, version, expectedExePath) {
+  const ymlRes = await fetch(`${feedOrigin}/${channelPrefix}/latest.yml?t=${Date.now()}`, {
     headers: { 'Cache-Control': 'no-cache' },
   })
   if (!ymlRes.ok) {
@@ -362,7 +396,7 @@ async function verifyLiveFeed(version, expectedExePath) {
     throw new Error(`Live latest.yml did not reflect version ${version}:\n${ymlText}`)
   }
 
-  const exeUrl = `${WORKER_FEED_ORIGIN}/${CHANNEL_PREFIX}/Atrium-Setup-${version}.exe`
+  const exeUrl = `${feedOrigin}/${channelPrefix}/Atrium-Setup-${version}.exe`
   const headRes = await fetch(exeUrl, { method: 'HEAD' })
   if (!headRes.ok) {
     throw new Error(`Live verification failed: HEAD ${exeUrl} returned ${headRes.status}`)
@@ -381,17 +415,19 @@ async function verifyLiveFeed(version, expectedExePath) {
   if (rangeBuf.byteLength !== 64) {
     throw new Error(`Expected 64 bytes from Range probe, got ${rangeBuf.byteLength}`)
   }
-  console.log(`[verify] Live feed verified at ${WORKER_FEED_ORIGIN}/${CHANNEL_PREFIX}/latest.yml (v${version}, ${localSize} bytes, Range 206 OK)`)
+  console.log(`[verify] Live feed verified at ${feedOrigin}/${channelPrefix}/latest.yml (v${version}, ${localSize} bytes, Range 206 OK)`)
 }
 
-async function pruneOldReleases(wrangler, currentVersion, keepReleases, keepBlockmaps) {
-  const metaEntries = await kvListKeys(wrangler, `meta:${CHANNEL_PREFIX}:Atrium-Setup-`)
+async function pruneOldReleases(wrangler, wranglerConfig, channelPrefix, currentVersion, keepReleases, keepBlockmaps) {
+  const metaEntries = await kvListKeys(wrangler, wranglerConfig, `meta:${channelPrefix}:Atrium-Setup-`)
+  const exeRe = new RegExp(`^meta:${channelPrefix}:Atrium-Setup-(.+)\\.exe$`)
+  const bmRe = new RegExp(`^meta:${channelPrefix}:Atrium-Setup-(.+)\\.exe\\.blockmap$`)
   const exeVersions = []
   const blockmapVersions = []
   for (const item of metaEntries) {
-    const exeMatch = /^meta:win:Atrium-Setup-(.+)\.exe$/.exec(item.name)
+    const exeMatch = exeRe.exec(item.name)
     if (exeMatch) exeVersions.push(exeMatch[1])
-    const bmMatch = /^meta:win:Atrium-Setup-(.+)\.exe\.blockmap$/.exec(item.name)
+    const bmMatch = bmRe.exec(item.name)
     if (bmMatch) blockmapVersions.push(bmMatch[1])
   }
 
@@ -408,11 +444,11 @@ async function pruneOldReleases(wrangler, currentVersion, keepReleases, keepBloc
   const obsoleteExes = sortedExes.slice(keepReleases).filter((v) => v !== currentVersion)
   for (const oldVer of obsoleteExes) {
     const oldExe = `Atrium-Setup-${oldVer}.exe`
-    const chunkKeys = await kvListKeys(wrangler, `chunk:${CHANNEL_PREFIX}:${oldExe}:`)
+    const chunkKeys = await kvListKeys(wrangler, wranglerConfig, `chunk:${channelPrefix}:${oldExe}:`)
     for (const k of chunkKeys) {
-      await kvDeleteKey(wrangler, k.name)
+      await kvDeleteKey(wrangler, wranglerConfig, k.name)
     }
-    await kvDeleteKey(wrangler, `meta:${CHANNEL_PREFIX}:${oldExe}`)
+    await kvDeleteKey(wrangler, wranglerConfig, `meta:${channelPrefix}:${oldExe}`)
     console.log(`[prune] Removed superseded installer chunks for v${oldVer} (${chunkKeys.length} chunks)`)
   }
 
@@ -420,8 +456,8 @@ async function pruneOldReleases(wrangler, currentVersion, keepReleases, keepBloc
   const obsoleteBms = sortedBlockmaps.slice(keepBlockmaps).filter((v) => v !== currentVersion)
   for (const oldVer of obsoleteBms) {
     const oldBm = `Atrium-Setup-${oldVer}.exe.blockmap`
-    await kvDeleteKey(wrangler, `blob:${CHANNEL_PREFIX}:${oldBm}`)
-    await kvDeleteKey(wrangler, `meta:${CHANNEL_PREFIX}:${oldBm}`)
+    await kvDeleteKey(wrangler, wranglerConfig, `blob:${channelPrefix}:${oldBm}`)
+    await kvDeleteKey(wrangler, wranglerConfig, `meta:${channelPrefix}:${oldBm}`)
     console.log(`[prune] Removed old blockmap for v${oldVer}`)
   }
 }
@@ -435,14 +471,13 @@ async function main() {
   const targetVersion = opts.setVersion ?? bumpSemver(pkg.version, opts.bump)
   const versionChanged = targetVersion !== pkg.version
   if (versionChanged) {
-    pkg.version = targetVersion
-    await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8')
-    console.log(`[publish] Bumped package.json version -> ${targetVersion}`)
+    await bumpVersions(ROOT, targetVersion)
+    console.log(`[publish] Bumped release versions -> ${targetVersion}`)
   } else {
     console.log(`[publish] Publishing current version ${targetVersion}`)
   }
 
-  const outPath = resolve(ROOT, opts.outDir)
+  const outPath = resolve(process.cwd(), opts.outDir)
   mkdirSync(outPath, { recursive: true })
 
   if (!opts.skipBuild) {
@@ -453,17 +488,18 @@ async function main() {
     }
     console.log('[publish] Building bundle (electron-vite build)...')
     await runNpm(['run', 'build'])
-    console.log(`[publish] Packaging NSIS installer into ${opts.outDir}...`)
+    console.log(`[publish] Packaging NSIS installer into ${outPath}...`)
+    const electronBuilderCmd = resolveElectronBuilderCommand(ROOT)
     await runProcess(
-      process.platform === 'win32' ? 'npx.cmd' : 'npx',
-      ['electron-builder', '--win', 'nsis', '--publish', 'never', `--config.directories.output=${opts.outDir}`],
+      electronBuilderCmd,
+      ['--win', 'nsis', '--publish', 'never', `--config.directories.output=${outPath}`],
       { cwd: ROOT },
     )
   }
 
   let notesText = opts.notes
   if (!notesText && opts.notesFile) {
-    notesText = await readFile(resolve(ROOT, opts.notesFile), 'utf8')
+    notesText = await readFile(resolve(process.cwd(), opts.notesFile), 'utf8')
   }
   if (!notesText) {
     notesText = defaultNotesFor(targetVersion)
@@ -475,11 +511,11 @@ async function main() {
     return
   }
 
-  const wrangler = resolveWranglerCommand()
-  await uploadReleaseToKv(wrangler, { version: targetVersion, outPath, notesText })
-  await verifyLiveFeed(targetVersion, exePath)
-  await pruneOldReleases(wrangler, targetVersion, opts.keepReleases, opts.keepBlockmaps)
-  console.log(`[publish] Atrium v${targetVersion} is now live at ${WORKER_FEED_ORIGIN}/${CHANNEL_PREFIX}`)
+  const wrangler = resolveWranglerCommand({ wranglerBin: opts.wranglerBin, rootDir: ROOT, cwd: process.cwd() })
+  await uploadReleaseToKv(wrangler, opts.wranglerConfig, opts.channel, { version: targetVersion, outPath, notesText })
+  await verifyLiveFeed(opts.feedOrigin, opts.channel, targetVersion, exePath)
+  await pruneOldReleases(wrangler, opts.wranglerConfig, opts.channel, targetVersion, opts.keepReleases, opts.keepBlockmaps)
+  console.log(`[publish] Atrium v${targetVersion} is now live at ${opts.feedOrigin}/${opts.channel}`)
 }
 
 if (import.meta.main) {

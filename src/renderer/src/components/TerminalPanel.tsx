@@ -5,7 +5,7 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { call, errorMessage } from '../lib/api.ts'
-import { clearTerminalLocalBuffer, setState, subscribeTerminalOutput, toast, useStore } from '../lib/store.ts'
+import { setState, subscribeTerminalOutput, toast, useStore } from '../lib/store.ts'
 
 function terminalTheme(dark: boolean) {
   if (dark) {
@@ -62,13 +62,12 @@ export function TerminalPanel({
   const [creating, setCreating] = useState(false)
   const [dark, setDark] = useState(() => document.documentElement.dataset.theme === 'dark')
 
+  const activeSession = sessions.find((s) => s.id === activeId) ?? sessions[0] ?? null
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
-  const activeIdRef = useRef<string | null>(activeId)
-  activeIdRef.current = activeId
-
-  const activeSession = sessions.find((s) => s.id === activeId) ?? sessions[0] ?? null
+  const activeIdRef = useRef<string | null>(activeSession?.id ?? null)
+  activeIdRef.current = activeSession?.id ?? null
 
   useEffect(() => {
     const obs = new MutationObserver(() => {
@@ -232,7 +231,6 @@ export function TerminalPanel({
 
   const clearActive = async () => {
     if (!activeSession) return
-    clearTerminalLocalBuffer(activeSession.id)
     termRef.current?.clear()
     await call('terminal.clear', activeSession.id).catch(() => undefined)
   }

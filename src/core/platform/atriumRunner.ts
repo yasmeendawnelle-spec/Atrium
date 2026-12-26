@@ -2,6 +2,7 @@
 import type { Message, ProviderConfig, ReasoningEffort, ToolCall } from '../../shared/types.ts'
 import type { PlatformLogEntry, PlatformPermissionMode } from '../../shared/platform.ts'
 import { isLocalProviderUrl } from '../../shared/orchestrator.ts'
+import { evaluateCommandPolicy, inspectWorkspacePolicy, resolveEffectiveSandbox } from '../policy.ts'
 import type { SettingsStore } from '../settings.ts'
 import { newId } from '../store.ts'
 import { chat, endpointFor } from '../providers/index.ts'
@@ -69,6 +70,7 @@ async function runWorkspaceTool(
   mode: PlatformPermissionMode,
   call: ToolCall,
   signal: AbortSignal,
+  settings: SettingsStore,
 ): Promise<{ output: string; isError: boolean }> {
   if (READ_ONLY_NAMES.has(call.name)) {
     return runReadTool(cwd, call.name, call.input)
@@ -117,8 +119,22 @@ async function runWorkspaceTool(
     }
     const command = typeof call.input.command === 'string' ? call.input.command : ''
     if (!command.trim()) return { output: 'Command is required.', isError: true }
+    const policy = await inspectWorkspacePolicy(cwd)
+    const cmdDecision = await evaluateCommandPolicy(cwd, command, policy)
+    if (!cmdDecision.allowed) {
+      return {
+        output: cmdDecision.reason ?? 'Blocked by project command security policy.',
+        isError: true,
+      }
+    }
+    const appSettings = settings.get()
+    const effSandbox = resolveEffectiveSandbox(appSettings.shellSandbox, appSettings.sandboxAllowNetwork, policy)
     const timeoutSec = typeof call.input.timeoutSeconds === 'number' ? call.input.timeoutSeconds : 120
-    const res = await runCommand(cwd, command, timeoutSec, signal)
+    const res = await runCommand(cwd, command, timeoutSec, signal, undefined, {
+      sandboxMode: effSandbox.sandboxMode,
+      allowNetwork: effSandbox.allowNetwork,
+      allowedDomains: effSandbox.allowedDomains,
+    })
     return { output: res.output, isError: res.isError }
   }
   return { output: `Unsupported tool "${call.name}".`, isError: true }
@@ -169,7 +185,7 @@ export function resolveAtriumProviderAndModel(
 export async function runAtriumPlatformAgent(opts: AtriumRunnerOptions): Promise<AtriumRunnerResult> {
   const { provider, model } = resolveAtriumProviderAndModel(opts.settings, opts.modelOverride, opts.providerId)
   const apiKey = await opts.settings.providerKey(provider.id)
-  const endpoint = endpointFor(provider, apiKey)
+  const endpoint = endpointFor(provider, apiKey, { model })
   const tools = buildToolsForTask(opts.permissionMode, opts.enablePlatformTools && Boolean(opts.busDispatcher))
 
   const messages: Message[] = [...(opts.priorHistory ?? []), { role: 'user', text: opts.prompt }]
@@ -276,7 +292,7 @@ export async function runAtriumPlatformAgent(opts: AtriumRunnerOptions): Promise
           isError = true
         }
       } else {
-        const res = await runWorkspaceTool(opts.cwd, opts.permissionMode, tc, opts.signal)
+        const res = await runWorkspaceTool(opts.cwd, opts.permissionMode, tc, opts.signal, opts.settings)
         outText = res.output
         isError = res.isError
       }

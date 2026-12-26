@@ -26,9 +26,18 @@ jobs:
             bin: atrium-linux-x64
             artifact: atrium-cli-linux-x64
             extra_files: dist-cli/atrium.cjs
-          - os: macos-latest
+          - os: ubuntu-latest
+            bin: atrium-linux-arm64
+            artifact: atrium-cli-linux-arm64
+            target: linux-arm64
+            extra_files: ''
+          # Hosted macOS arm64 runners are often out of capacity: GitHub cancels the job after ~15 min
+          # ("not acquired by Runner ... even after multiple attempts"). Cross-build the arm64 binary on
+          # the Intel runner instead, from the official Node.js darwin-arm64 executable.
+          - os: macos-15-intel
             bin: atrium-darwin-arm64
             artifact: atrium-cli-darwin-arm64
+            target: darwin-arm64
             extra_files: ''
           - os: macos-15-intel
             bin: atrium-darwin-x64
@@ -54,6 +63,16 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: npm ci
 
+      - name: Check version parity
+        shell: bash
+        run: |
+          TAG="${{ inputs.release_tag != '' && inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}"
+          if [ -n "$TAG" ]; then
+            node scripts/bump-version.mjs --check --tag "$TAG"
+          else
+            node scripts/bump-version.mjs --check
+          fi
+
       - name: Typecheck Node and CLI
         run: npm run typecheck:node
 
@@ -63,17 +82,29 @@ jobs:
       - name: Run CLI unit tests
         run: node --test --test-timeout=30000 --experimental-strip-types test/cli.test.ts
 
-      - name: Build native SEA executable
-        run: npm run build:cli:bin -- --out "dist-cli/${{ matrix.bin }}"
+      - name: Build SEA executable
+        shell: bash
+        run: npm run build:cli:bin -- --out "dist-cli/${{ matrix.bin }}" ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       - name: Smoke test CLI bundle and binary
         shell: bash
         run: |
           node dist-cli/atrium.cjs --version
           node dist-cli/atrium.cjs --help > /dev/null
-          ./dist-cli/${{ matrix.bin }} --version
-          ./dist-cli/${{ matrix.bin }} --help > /dev/null
-          ./dist-cli/${{ matrix.bin }} doctor --json
+          if [ -n "${{ matrix.target }}" ]; then
+            # A cross-built binary cannot start on this host: check its CPU type and signature instead.
+            file "dist-cli/${{ matrix.bin }}"
+            if [ "${{ runner.os }}" = "macOS" ]; then
+              lipo -archs "dist-cli/${{ matrix.bin }}" | grep -qw arm64
+              codesign --verify --verbose=2 "dist-cli/${{ matrix.bin }}"
+            else
+              file "dist-cli/${{ matrix.bin }}" | grep -Eiq 'aarch64|arm64'
+            fi
+          else
+            ./dist-cli/${{ matrix.bin }} --version
+            ./dist-cli/${{ matrix.bin }} --help > /dev/null
+            ./dist-cli/${{ matrix.bin }} doctor --json
+          fi
 
       - name: Validate installer scripts
         shell: bash
@@ -109,3 +140,44 @@ jobs:
             FILES+=("${{ matrix.extra_files }}")
           fi
           gh release upload "$TAG" "${FILES[@]}" --clobber
+
+  checksums:
+    name: Generate & Upload SHA256SUMS.txt
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: atrium-cli-*
+          path: dist-checksums
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist-checksums
+          FILES=$(find . -maxdepth 1 -type f \( -name 'atrium-*' -o -name 'atrium.cjs' \) -printf '%f\n' | LC_ALL=C sort)
+          test -n "$FILES"
+          echo "$FILES" | xargs sha256sum > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
+          sha256sum -c ../SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: atrium-cli-checksums
+          path: SHA256SUMS.txt
+
+      - name: Attach SHA256SUMS.txt to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "Atrium $TAG" --generate-notes || true
+          fi
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
