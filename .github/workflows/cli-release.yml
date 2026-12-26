@@ -55,7 +55,9 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          # Pin 24.23.0: Node.js 24.24.0 regressed darwin-x64 Mach-O header padding for postject SEA
+          # (dyld: "unsupported thread-local, larger than 4GB", nodejs/node#68460).
+          node-version: '24.23.0'
           cache: 'npm'
 
       - name: Install dependencies

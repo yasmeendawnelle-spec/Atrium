@@ -859,15 +859,61 @@ test('Windows persistent speech worker transcribes multiple utterances without i
   })
 
   const execFileAsync = promisify(execFile)
+  const probePs = `
+Add-Type -AssemblyName System.Speech
+$recs = @([System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() | ForEach-Object { $_.Culture.Name })
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$voices = @($s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { @{ name = $_.VoiceInfo.Name; culture = $_.VoiceInfo.Culture.Name } })
+$s.Dispose()
+@{ recognizers = $recs; voices = $voices } | ConvertTo-Json -Compress -Depth 4
+`
+  const probeOut = await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(probePs, 'utf16le').toString('base64')],
+    { windowsHide: true, timeout: 15_000 },
+  )
+  const probe = JSON.parse((probeOut.stdout || '{}').trim() || '{}') as {
+    recognizers?: string[] | string
+    voices?: Array<{ name: string; culture: string }> | { name: string; culture: string }
+  }
+  const recognizers = Array.isArray(probe.recognizers)
+    ? probe.recognizers
+    : probe.recognizers
+      ? [probe.recognizers]
+      : []
+  const voices = Array.isArray(probe.voices) ? probe.voices : probe.voices ? [probe.voices] : []
+
+  const pickPair = (prefix: string) => {
+    const rec = recognizers.find((c) => c.toLowerCase().startsWith(prefix))
+    if (!rec) return null
+    const voice = voices.find((v) => v.culture.toLowerCase().startsWith(prefix))
+    if (!voice) return null
+    return { recCulture: rec, voiceName: voice.name }
+  }
+
+  const zhPair = pickPair('zh')
+  const enPair = pickPair('en')
+  const chosen = zhPair
+    ? { ...zhPair, u1: '往下滚动', u2: '暂停', m1: /滚|下/, m2: /暂停|停/ }
+    : enPair
+      ? { ...enPair, u1: 'scroll down', u2: 'pause', m1: /scroll|down/i, m2: /pause|stop/i }
+      : null
+
+  if (!chosen) {
+    t.skip('No matching Windows Speech recognizer and TTS voice pair installed on this runner')
+    return
+  }
+
   const w1 = join(dir, 'cmd1.wav')
   const w2 = join(dir, 'cmd2.wav')
   const synthPs = `
 Add-Type -AssemblyName System.Speech
 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$s.SelectVoice(${JSON.stringify(chosen.voiceName)})
 $s.SetOutputToWaveFile(${JSON.stringify(w1)})
-$s.Speak('往下滚动')
+$s.Speak(${JSON.stringify(chosen.u1)})
 $s.SetOutputToWaveFile(${JSON.stringify(w2)})
-$s.Speak('暂停')
+$s.Speak(${JSON.stringify(chosen.u2)})
 $s.Dispose()
 `
   await execFileAsync(
@@ -878,15 +924,15 @@ $s.Dispose()
 
   const buf1 = await readFile(w1)
   const buf2 = await readFile(w2)
-  const r1 = await transcribeWithWindowsSpeech(buf1, 'auto')
-  const r2 = await transcribeWithWindowsSpeech(buf2, 'auto')
+  const r1 = await transcribeWithWindowsSpeech(buf1, chosen.recCulture)
+  const r2 = await transcribeWithWindowsSpeech(buf2, chosen.recCulture)
 
   assert.equal(r1.backend, 'windows-speech')
   assert.equal(r2.backend, 'windows-speech')
   assert.ok(r1.text.length > 0, 'First utterance should transcribe to non-empty text')
   assert.ok(r2.text.length > 0, 'Second utterance should transcribe to non-empty text')
-  assert.match(r1.text, /滚|下/)
-  assert.match(r2.text, /暂停|停/)
+  assert.match(r1.text, chosen.m1)
+  assert.match(r2.text, chosen.m2)
 })
 
 test('AgentLoop steerOrSend breaks out of pending desktop approval wait instead of deadlocking', async (t) => {
