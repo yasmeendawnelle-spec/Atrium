@@ -1,0 +1,14 @@
+{
+  "id": "live",
+  "name": "live",
+  "displayName": "Live · 实时控屏伴随",
+  "version": "1.0.0",
+  "minAppVersion": "1.3.2",
+  "category": "Automation",
+  "tags": ["live", "computer-use", "voice", "overlay", "official"],
+  "description": "开启 Atrium Live 屏幕顶部极简悬浮伴随条、全屏透明画框指引（画框指引 / 协作控屏双模式）、免按键连续语音 VAD 指令、任务中途实时纠偏、专属虚拟光标控屏（不抢占物理鼠标）、双击 Esc 急停与高速批量操作引擎。支持 Atrium Cloud 与任意在设置中配置的自定义第三方多模态/工具调用模型；关闭或卸载后立即释放快捷键并隐藏入口。",
+  "author": {
+    "name": "Lucas Qiu"
+  },
+  "features": ["live"]
+}
