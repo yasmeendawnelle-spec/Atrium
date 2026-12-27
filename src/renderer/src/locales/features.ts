@@ -696,6 +696,7 @@ const EN = {
   'skydive.modelNoMatches': 'No matching models found.',
   'skydive.modelNoProviders': 'No model providers configured yet.',
   'skydive.modelPinnedTag': 'Pinned',
+  'modelChannel.standard': 'standard',
 } as const
 
 type FeatureKey = keyof typeof EN
@@ -1395,6 +1396,7 @@ const ZH: Record<FeatureKey, string> = {
   'skydive.modelNoMatches': '没有匹配的模型。',
   'skydive.modelNoProviders': '尚未配置模型供应商。',
   'skydive.modelPinnedTag': '独立指定',
+  'modelChannel.standard': '标准',
 }
 
 export function useFeatureText() {

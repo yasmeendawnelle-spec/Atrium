@@ -19,6 +19,7 @@ import type {
   PlatformTaskDiffResult,
 } from '../../shared/platform.ts'
 import { displayProviderName, isLocalProviderUrl } from '../../shared/orchestrator.ts'
+import { isAtriumCloudProvider, parseAtriumCloudModel } from '../../shared/relaypulse.ts'
 import type { SettingsStore } from '../settings.ts'
 import { newId, readJson, writeJson } from '../store.ts'
 import { createGitWorktree, getGitChanges, mergeWorktreeToBase, removeGitWorktree } from '../tools/git.ts'
@@ -344,13 +345,25 @@ export class PlatformManager {
     const models: PlatformModelOption[] = []
     for (const p of usable) {
       const providerLabel = displayProviderName(p)
+      const isCloud = isAtriumCloudProvider(p)
       const list = p.models?.length ? p.models : [p.model]
       for (const raw of list) {
         const clean = raw.trim()
         const key = `${p.id}::${clean}`
         if (!clean || seen.has(key)) continue
         seen.add(key)
-        models.push({ id: clean, hint: providerLabel, group: providerLabel, providerId: p.id })
+        if (isCloud) {
+          const parsed = parseAtriumCloudModel(clean)
+          models.push({
+            id: clean,
+            label: parsed.displayName,
+            hint: parsed.channelTag ?? undefined,
+            group: providerLabel,
+            providerId: p.id,
+          })
+        } else {
+          models.push({ id: clean, hint: providerLabel, group: providerLabel, providerId: p.id })
+        }
       }
     }
     return { defaultModel: active?.model, models }

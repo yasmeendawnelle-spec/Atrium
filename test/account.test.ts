@@ -12,13 +12,21 @@ import {
   RELAYPULSE_STAGING_ORIGIN,
   classifyModelSubscriptionCategory,
   classifyModelVendor,
+  formatModelCompactLabel,
+  formatModelForProvider,
   getDefaultKeyGroupForCategory,
   getDefaultKeyGroupForModel,
   groupModelsByVendor,
   isAllowedWhitelistEmail,
+  isAtriumCloudProvider,
   isModelEligibleForCategorySubscription,
   isStagingOrigin,
   isValidAvatarValue,
+  matchesModelQuery,
+  parseAtriumCloudModel,
+  resolveModelDisplay,
+  selectDefaultAtriumCloudModels,
+  summarizeVendorChannels,
 } from '../src/shared/relaypulse.ts'
 import { RelayPulseAccountManager } from '../src/core/account.ts'
 import { bindMessageLocale } from '../src/core/locale.ts'
@@ -1307,6 +1315,304 @@ test('RelayPulseAccountManager refresh preserves primary model from another cate
     assert.equal(afterRefresh.model, 'claude-opus-5-5')
     assert.ok(afterRefresh.models?.includes('claude-opus-5-5'))
     assert.ok(afterRefresh.models?.includes('deepseek-v4'))
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('parseAtriumCloudModel formats all Atrium Cloud model families cleanly and extracts simple channel sub-tags', () => {
+  const cases: Array<[string, string, string | null]> = [
+    // Claude
+    ['claude-opus-5-5-kiro', 'Claude Opus 5.5', 'kiro'],
+    ['claude-opus-5-kiro', 'Claude Opus 5', 'kiro'],
+    ['claude-sonnet-4-6-kiro', 'Claude Sonnet 4.6', 'kiro'],
+    ['claude-fable-5-2-max', 'Claude Fable 5.2', 'max'],
+    ['claude-fable-5-1-external', 'Claude Fable 5.1', 'external'],
+    ['claude-fable-5', 'Claude Fable 5', null],
+    ['claude-haiku-5-5', 'Claude Haiku 5.5', null],
+    ['claude-3-7-sonnet', 'Claude 3.7 Sonnet', null],
+    ['claude-sonnet-4-5-20250929', 'Claude Sonnet 4.5', null],
+    // OpenAI / GPT
+    ['gpt-6.3-astra', 'GPT-6.3 Astra', null],
+    ['gpt-6.3-astra-20x', 'GPT-6.3 Astra', '20x'],
+    ['gpt-6.2-sol-own-plus', 'GPT-6.2 Sol', 'own-plus'],
+    ['gpt-6-astra-plus-012', 'GPT-6 Astra', 'plus-012'],
+    ['gpt-5.6-luna-plus-007', 'GPT-5.6 Luna', 'plus-007'],
+    ['gpt-5.6-terra-normal', 'GPT-5.6 Terra', 'normal'],
+    ['gpt-6.1-sol-plus', 'GPT-6.1 Sol', 'plus'],
+    ['gpt-6.3-astra-040', 'GPT-6.3 Astra', '040'],
+    ['gpt-5.4-mini', 'GPT-5.4 Mini', null],
+    ['codex-auto-review', 'Codex Auto Review', null],
+    // Gemini
+    ['gemini-4-carbon', 'Gemini 4 Carbon', null],
+    ['gemini-4-carbon-ultra', 'Gemini 4 Carbon', 'ultra'],
+    ['gemini-4-helium', 'Gemini 4 Helium', null],
+    ['gemini-4-helium-ultra', 'Gemini 4 Helium', 'ultra'],
+    ['gemini-4-hydrogen-official', 'Gemini 4 Hydrogen', 'official'],
+    ['gemini-3.7-flash-medium', 'Gemini 3.7 Flash Medium', null],
+    ['gemini-3.6-flash-tiered', 'Gemini 3.6 Flash Tiered', null],
+    ['gemini-3.1-pro-preview-ultra', 'Gemini 3.1 Pro Preview', 'ultra'],
+    ['gemini-2.5-flash-thinking-ultra', 'Gemini 2.5 Flash Thinking', 'ultra'],
+    ['gemini-3.1-flash-lite-ultra', 'Gemini 3.1 Flash Lite', 'ultra'],
+    ['gemini-4-ultra', 'Gemini 4 Ultra', null],
+    // DeepSeek
+    ['deepseek-v4-pro', 'DeepSeek V4 Pro', null],
+    ['deepseek-v4-pro-max', 'DeepSeek V4 Pro', 'max'],
+    ['deepseek-v4.1-flash-1017', 'DeepSeek V4.1 Flash', '1017'],
+    ['deepseek-v4.1-flash-abliterated', 'DeepSeek V4.1 Flash', 'unfiltered'],
+    ['deepseek-v4.1-flash-abliterated-fast', 'DeepSeek V4.1 Flash Fast', 'unfiltered'],
+    // Kimi, GLM, Grok
+    ['kimi-k3', 'Kimi K3', null],
+    ['kimi-k3-max', 'Kimi K3', 'max'],
+    ['kimi-k3.1-pro', 'Kimi K3.1 Pro', null],
+    ['kimi-k3.2-flash', 'Kimi K3.2 Flash', null],
+    ['kimi-k2.7-code', 'Kimi K2.7 Code', null],
+    ['glm-5.3', 'GLM-5.3', null],
+    ['glm-5.3-flash', 'GLM-5.3 Flash', null],
+    ['grok-4.7', 'Grok 4.7', null],
+    ['grok-4.6-special', 'Grok 4.6', 'special'],
+  ]
+
+  for (const [rawId, expectedName, expectedTag] of cases) {
+    const parsed = parseAtriumCloudModel(rawId)
+    assert.equal(parsed.id, rawId)
+    assert.equal(parsed.displayName, expectedName, `displayName mismatch for ${rawId}`)
+    assert.equal(parsed.channelTag, expectedTag, `channelTag mismatch for ${rawId}`)
+    assert.equal(parsed.isCloudFormatted, true)
+  }
+})
+
+test('formatModelForProvider, summarizeVendorChannels, and matchesModelQuery keep third-party IDs intact and group cloud channels cleanly', () => {
+  const cloudProvider = {
+    id: 'rp',
+    managedBy: 'relaypulse' as const,
+    baseUrl: 'https://api.rpulse.top/v1',
+    model: 'claude-opus-5-5-kiro',
+    models: ['claude-opus-5-5-kiro', 'claude-fable-5-2-max', 'claude-fable-5-2'],
+  }
+  const customProvider = {
+    id: 'local',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: 'qwen2.5-coder:32b',
+    models: ['qwen2.5-coder:32b', 'openai/gpt-4o-mini'],
+  }
+
+  assert.equal(isAtriumCloudProvider(cloudProvider), true)
+  assert.equal(isAtriumCloudProvider(customProvider), false)
+
+  // Cloud provider formats cleanly
+  const cloudFmt = formatModelForProvider('claude-opus-5-5-kiro', cloudProvider)
+  assert.equal(cloudFmt.displayName, 'Claude Opus 5.5')
+  assert.equal(cloudFmt.channelTag, 'kiro')
+  assert.equal(formatModelCompactLabel('claude-opus-5-5-kiro', cloudProvider), 'Claude Opus 5.5')
+
+  // Third-party provider keeps raw IDs intact
+  const customFmt = formatModelForProvider('qwen2.5-coder:32b', customProvider)
+  assert.equal(customFmt.displayName, 'qwen2.5-coder:32b')
+  assert.equal(customFmt.channelTag, null)
+  assert.equal(customFmt.isCloudFormatted, false)
+  assert.equal(formatModelCompactLabel('openai/gpt-4o-mini', customProvider), 'gpt-4o-mini')
+
+  // resolveModelDisplay formats cloud models and respects explicit non-cloud providerId
+  assert.equal(
+    resolveModelDisplay('claude-opus-5-5-kiro', [cloudProvider, customProvider]).displayName,
+    'Claude Opus 5.5',
+  )
+  assert.equal(
+    resolveModelDisplay('qwen2.5-coder:32b', [cloudProvider, customProvider], 'local').displayName,
+    'qwen2.5-coder:32b',
+  )
+
+  // Single-channel vendor group (e.g. Claude Kiro only) surfaces concise tag without sub-dividers
+  const singleChannel = summarizeVendorChannels(['claude-opus-5-5-kiro', 'claude-sonnet-5-5-kiro'], true)
+  assert.equal(singleChannel.hasMultipleChannels, false)
+  assert.deepEqual(singleChannel.tags, ['kiro'])
+  assert.equal(singleChannel.subgroups.length, 1)
+
+  // Multi-channel vendor group splits cleanly in stable priority order
+  const multiChannel = summarizeVendorChannels(
+    ['claude-fable-5-2-external', 'claude-opus-5-5-kiro', 'claude-fable-5-2-max', 'claude-fable-5-2'],
+    true,
+  )
+  assert.equal(multiChannel.hasMultipleChannels, true)
+  assert.deepEqual(
+    multiChannel.subgroups.map((s) => s.key),
+    ['default', 'kiro', 'max', 'external'],
+  )
+  assert.deepEqual(multiChannel.tags, ['kiro', 'max', 'external'])
+
+  // Non-cloud vendor never splits by channel
+  const thirdPartySummary = summarizeVendorChannels(['claude-opus-5-5-kiro', 'claude-fable-5-2-max'], false)
+  assert.equal(thirdPartySummary.hasMultipleChannels, false)
+  assert.deepEqual(thirdPartySummary.tags, [])
+
+  // Search matches canonical display name, raw slug, channel tag, and multi-word queries
+  assert.equal(matchesModelQuery('claude-opus-5-5-kiro', 'Claude Opus 5.5', { isCloud: true }), true)
+  assert.equal(matchesModelQuery('claude-opus-5-5-kiro', 'opus 5.5 kiro', { isCloud: true }), true)
+  assert.equal(matchesModelQuery('claude-opus-5-5-kiro', 'claude-opus-5-5-kiro', { isCloud: true }), true)
+  assert.equal(matchesModelQuery('deepseek-v4.1-flash-abliterated', 'unfiltered', { isCloud: true }), true)
+  assert.equal(matchesModelQuery('claude-opus-5-5-kiro', 'gemini', { isCloud: true }), false)
+})
+
+test('selectDefaultAtriumCloudModels and RelayPulseAccountManager refresh update all categories even when session expired', async () => {
+  const fullServerCatalog = [
+    'gpt-6.3-astra',
+    'gpt-6.3-astra-20x',
+    'gpt-6.2-astra-20x',
+    'gpt-6.3-astra-plus',
+    'claude-fable-5-2',
+    'claude-fable-5-2-max',
+    'claude-fable-5-2-external',
+    'claude-opus-5-5-kiro',
+    'claude-sonnet-5-5-kiro',
+    'gemini-4-carbon',
+    'gemini-4-hydrogen',
+    'gemini-4-neon',
+    'gemini-4-helium',
+    'gemini-4-neon-ultra',
+    'gemini-4-neon-official',
+    'deepseek-v4-pro',
+    'deepseek-v4-pro-max',
+    'deepseek-v4.1-flash',
+    'deepseek-v4.1-flash-abliterated',
+    'glm-5.3',
+    'glm-5.3-flash',
+    'kimi-k3.1-pro',
+    'kimi-k3.2-flash',
+    'kimi-k3-max',
+    'grok-4.7',
+    'grok-4.6-special',
+  ]
+
+  const selected = selectDefaultAtriumCloudModels(fullServerCatalog)
+  assert.deepEqual(selected, [
+    'gpt-6.3-astra-20x',
+    'gpt-6.2-astra-20x',
+    'claude-fable-5-2',
+    'claude-opus-5-5-kiro',
+    'claude-sonnet-5-5-kiro',
+    'gemini-4-carbon',
+    'gemini-4-hydrogen',
+    'gemini-4-neon',
+    'gemini-4-helium',
+    'deepseek-v4-pro',
+    'deepseek-v4.1-flash',
+    'glm-5.3',
+    'glm-5.3-flash',
+    'kimi-k3.1-pro',
+    'kimi-k3.2-flash',
+    'grok-4.7',
+  ])
+
+  assert.equal(getDefaultKeyGroupForModel('claude-fable-5-2'), 'claude')
+  assert.equal(getDefaultKeyGroupForModel('claude-opus-5-5-kiro'), 'claude-kiro')
+  assert.equal(getDefaultKeyGroupForModel('claude-opus-5-5-external'), 'claude-external')
+  assert.equal(getDefaultKeyGroupForModel('gpt-6.3-astra-20x'), 'gpt-pro')
+  assert.equal(getDefaultKeyGroupForModel('gpt-6.3-astra-plus'), 'gpt-plus')
+  assert.equal(getDefaultKeyGroupForModel('gemini-4-neon'), 'gemini')
+  assert.equal(getDefaultKeyGroupForModel('gemini-4-helium-ultra'), 'gemini-ultra')
+  assert.equal(getDefaultKeyGroupForModel('gemini-4-neon-official'), 'gemini-official')
+  assert.equal(getDefaultKeyGroupForModel('kimi-k3.2-flash'), 'kimi')
+  assert.equal(getDefaultKeyGroupForModel('kimi-k3-max'), 'kimi-max')
+  assert.equal(getDefaultKeyGroupForModel('grok-4.7'), 'grok')
+  assert.equal(getDefaultKeyGroupForModel('grok-4.6-special'), 'grok-special')
+
+  const { createServer } = await import('node:http')
+  const { writeFile } = await import('node:fs/promises')
+  const dir = await mkdtemp(join(tmpdir(), 'atrium-pub-refresh-'))
+  const secretStore = new Map<string, string>()
+  bindSecrets((async (method: string, ...args: unknown[]) => {
+    if (method === 'secrets.get') return secretStore.get(String(args[0])) ?? null
+    if (method === 'secrets.set') {
+      const [k, v] = args as [string, string | null]
+      if (v === null) secretStore.delete(k)
+      else secretStore.set(k, v)
+      return undefined
+    }
+    return undefined
+  }) as never)
+
+  const server = createServer((req, res) => {
+    const path = (req.url || '/').split('?')[0]
+    const auth = String(req.headers.authorization || '')
+    if (path === '/api/user/profile') {
+      // Simulate expired portal session token (401)
+      res.writeHead(401, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'session expired' }))
+      return
+    }
+    if (path === '/api/user/usage') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ balance_cny: 88.5, group: 'deepseek' }))
+      return
+    }
+    if (path === '/v1/models') {
+      // Unauthenticated returns full public catalog; authenticated key returns only its deepseek group
+      const list = auth
+        ? ['deepseek-v4-pro', 'deepseek-v4.1-flash']
+        : fullServerCatalog
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ object: 'list', data: list.map((id) => ({ id, object: 'model' })) }))
+      return
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ error: 'unmocked' }))
+  })
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address() as { port: number }
+  const origin = `http://127.0.0.1:${addr.port}`
+
+  try {
+    const settings = new SettingsStore(dir)
+    await settings.load()
+    const provider = await settings.saveProvider({
+      name: 'Atrium Cloud',
+      protocol: 'openai',
+      baseUrl: `${origin}/v1`,
+      model: 'deepseek-v4.1-flash',
+      // Stale snapshot with retired gemini-4-argon + live custom extra gemini-4-neon-ultra
+      models: ['gpt-6.2-astra', 'gemini-4-argon', 'gemini-4-neon-ultra', 'deepseek-v4.1-flash'],
+      managedBy: 'relaypulse',
+      apiKey: 'sk-rpu-stale',
+    })
+    await settings.update({ activeProviderId: provider.id })
+
+    secretStore.set('account:relaypulse:sessionToken', 'expired-session')
+    secretStore.set('account:relaypulse:apiKey', 'sk-rpu-stale')
+    await writeFile(
+      join(dir, 'relaypulse-account.json'),
+      JSON.stringify({
+        origin,
+        connected: true,
+        email: 'stale@gmail.com',
+        providerId: provider.id,
+        keyGroup: 'deepseek',
+        sessionValid: false,
+      }),
+    )
+
+    const acct = new RelayPulseAccountManager({
+      dir,
+      settings,
+      openExternal: async () => undefined,
+      onChange: () => undefined,
+    })
+    await acct.load()
+    await acct.refresh()
+
+    const updated = settings.getProvider(provider.id)!
+    assert.ok(updated.models?.includes('gpt-6.3-astra-20x'), 'expected latest gpt-6.3-astra-20x')
+    assert.ok(updated.models?.includes('gemini-4-neon'), 'expected latest gemini-4-neon')
+    assert.ok(updated.models?.includes('gemini-4-helium'), 'expected latest gemini-4-helium')
+    assert.ok(updated.models?.includes('kimi-k3.1-pro'), 'expected latest kimi-k3.1-pro')
+    assert.ok(updated.models?.includes('kimi-k3.2-flash'), 'expected latest kimi-k3.2-flash')
+    assert.ok(updated.models?.includes('claude-fable-5-2'), 'expected latest claude-fable-5-2')
+    assert.ok(updated.models?.includes('claude-opus-5-5-kiro'), 'expected latest claude-opus-5-5-kiro')
+    assert.ok(updated.models?.includes('gemini-4-neon-ultra'), 'expected still-live custom extra to be preserved')
+    assert.equal(updated.models?.includes('gemini-4-argon'), false, 'expected retired gemini-4-argon to be pruned')
+    assert.equal(updated.model, 'deepseek-v4.1-flash')
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
     await rm(dir, { recursive: true, force: true })

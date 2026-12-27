@@ -16,7 +16,15 @@ import {
   Zap,
 } from 'lucide-react'
 import type { ProviderConfig } from '@shared/types.ts'
-import { groupModelsByVendor, type ModelVendorGroup } from '@shared/relaypulse.ts'
+import {
+  formatModelCompactLabel,
+  formatModelForProvider,
+  groupModelsByVendor,
+  isAtriumCloudProvider,
+  matchesModelQuery,
+  summarizeVendorChannels,
+  type ModelVendorGroup,
+} from '@shared/relaypulse.ts'
 import {
   displayProviderName,
   isLocalProviderUrl,
@@ -25,7 +33,6 @@ import {
   ORCHESTRATOR_MIN_HANDOFFS,
   resolveOrchestratorExecutor,
   scoreFastExecutorCandidate,
-  shortModelLabel,
 } from '@shared/orchestrator.ts'
 import { useFeatureText } from '../locales/features.ts'
 import { Tile } from './Tile.tsx'
@@ -48,6 +55,7 @@ interface ExecutorMenuPos {
 interface ExecutorProviderGroup {
   provider: ProviderConfig
   label: string
+  isCloud: boolean
   vendorGroups: ModelVendorGroup[]
   totalCount: number
   fastSet: Set<string>
@@ -118,6 +126,7 @@ function OrchestratorExecutorPicker({
       return {
         provider: p,
         label: displayProviderName(p),
+        isCloud: isAtriumCloudProvider(p),
         vendorGroups: groupModelsByVendor(baseList),
         totalCount: baseList.length,
         fastSet,
@@ -147,14 +156,12 @@ function OrchestratorExecutorPicker({
   const filteredProviderGroups = useMemo<ExecutorProviderGroup[]>(() => {
     const out: ExecutorProviderGroup[] = []
     for (const pg of providerGroups) {
-      const pMatch = q ? pg.label.toLowerCase().includes(q) : false
       const nextVendors: ModelVendorGroup[] = []
       let filteredTotal = 0
       for (const vg of pg.vendorGroups) {
-        const vMatch = q ? vg.label.toLowerCase().includes(q) : false
         const models = vg.models.filter((m) => {
           if (fastOnly && !pg.fastSet.has(m)) return false
-          if (q && !pMatch && !vMatch && !m.toLowerCase().includes(q)) return false
+          if (q && !matchesModelQuery(m, q, { isCloud: pg.isCloud, extra: [pg.label, vg.label] })) return false
           return true
         })
         if (models.length > 0) {
@@ -169,14 +176,27 @@ function OrchestratorExecutorPicker({
     return out
   }, [providerGroups, q, fastOnly])
 
+  const selectedProvider = useMemo(
+    () => providerGroups.find((pg) => pg.provider.id === selectedProviderId)?.provider,
+    [providerGroups, selectedProviderId],
+  )
+  const selectedDisplay = useMemo(
+    () => (pinnedActive && selectedModel ? formatModelForProvider(selectedModel, selectedProvider) : null),
+    [pinnedActive, selectedModel, selectedProvider],
+  )
+
   const showAutoRow = useMemo(() => {
     if (!q) return true
     return (
       'auto'.includes(q) ||
       '自动'.includes(q) ||
       autoOptionLabel.toLowerCase().includes(q) ||
-      (resolved?.model.toLowerCase().includes(q) ?? false) ||
-      (resolved ? displayProviderName(resolved.provider).toLowerCase().includes(q) : false)
+      (resolved
+        ? matchesModelQuery(resolved.model, q, {
+            isCloud: isAtriumCloudProvider(resolved.provider),
+            extra: [displayProviderName(resolved.provider)],
+          })
+        : false)
     )
   }, [q, autoOptionLabel, resolved])
 
@@ -323,8 +343,11 @@ function OrchestratorExecutorPicker({
       >
         <span className="studio-select-value">
           <span className="studio-select-value-label">
-            {pinnedActive && selectedModel ? selectedModel : autoOptionLabel}
+            {selectedDisplay ? selectedDisplay.displayName : autoOptionLabel}
           </span>
+          {selectedDisplay?.channelTag && (
+            <span className="model-channel-tag">{selectedDisplay.channelTag}</span>
+          )}
           {triggerBadge && <span className="studio-select-value-badge">{triggerBadge}</span>}
         </span>
         <ChevronDown size={14} className="studio-select-chev" aria-hidden />
@@ -434,7 +457,7 @@ function OrchestratorExecutorPicker({
                       <span className="model-group-right">
                         {providerHasSelected && !isGroupOpen && selectedModel && (
                           <span className="model-group-active" title={selectedModel}>
-                            {shortModelLabel(selectedModel)}
+                            {formatModelCompactLabel(selectedModel, pg.provider)}
                           </span>
                         )}
                         <span className="model-group-count">{pg.totalCount}</span>
@@ -445,12 +468,37 @@ function OrchestratorExecutorPicker({
                       <div className="model-subgroups">
                         {pg.vendorGroups.map((vg) => {
                           const subKey = `${pg.provider.id}:${vg.id}`
-                          const isSoleVendor =
-                            pg.vendorGroups.length === 1 && pg.provider.managedBy !== 'relaypulse'
+                          const isSoleVendor = pg.vendorGroups.length === 1 && !pg.isCloud
                           const isSubOpen = Boolean(q || fastOnly || isSoleVendor || openVendors[subKey])
                           const subHasSelected = Boolean(
                             providerHasSelected && selectedModel && vg.models.includes(selectedModel),
                           )
+                          const channelSummary = summarizeVendorChannels(vg.models, pg.isCloud)
+                          const renderExecOption = (m: string) => {
+                            const isSelected = Boolean(providerHasSelected && selectedModel === m)
+                            const isFast = pg.fastSet.has(m)
+                            const parsed = formatModelForProvider(m, pg.isCloud)
+                            return (
+                              <button
+                                key={`${pg.provider.id}:${m}`}
+                                type="button"
+                                className={`orch-picker-option${isSelected ? ' active' : ''}`}
+                                title={m}
+                                onClick={() => handleSelect(pg.provider.id, m)}
+                              >
+                                <span className="orch-picker-dot" aria-hidden />
+                                <span
+                                  className={`orch-picker-model${parsed.isCloudFormatted ? ' is-formatted' : ''}`}
+                                >
+                                  {parsed.displayName}
+                                </span>
+                                {isFast && (
+                                  <span className="orch-picker-fast-badge">{ft('orchestrator.badgeFast')}</span>
+                                )}
+                                {isSelected && <Check size={13} className="orch-picker-check" aria-hidden />}
+                              </button>
+                            )
+                          }
                           return (
                             <div key={vg.id} className="model-subgroup">
                               <button
@@ -472,11 +520,25 @@ function OrchestratorExecutorPicker({
                                   )}
                                   <Tile name={vg.tileName} />
                                   <span>{vg.label}</span>
+                                  {channelSummary.tags.length > 0 && (
+                                    <span className="model-vendor-tags">
+                                      {channelSummary.tags.slice(0, 2).map((tag) => (
+                                        <span key={tag} className="model-channel-tag">
+                                          {tag}
+                                        </span>
+                                      ))}
+                                      {channelSummary.tags.length > 2 && (
+                                        <span className="model-channel-tag is-more">
+                                          +{channelSummary.tags.length - 2}
+                                        </span>
+                                      )}
+                                    </span>
+                                  )}
                                 </span>
                                 <span className="model-group-right">
                                   {subHasSelected && !isSubOpen && selectedModel && (
                                     <span className="model-group-active" title={selectedModel}>
-                                      {shortModelLabel(selectedModel)}
+                                      {formatModelCompactLabel(selectedModel, pg.provider)}
                                     </span>
                                   )}
                                   <span className="model-group-count">{vg.models.length}</span>
@@ -485,26 +547,19 @@ function OrchestratorExecutorPicker({
 
                               {isSubOpen && (
                                 <div className="model-subgroup-items">
-                                  {vg.models.map((m) => {
-                                    const isSelected = Boolean(providerHasSelected && selectedModel === m)
-                                    const isFast = pg.fastSet.has(m)
-                                    return (
-                                      <button
-                                        key={`${pg.provider.id}:${m}`}
-                                        type="button"
-                                        className={`orch-picker-option${isSelected ? ' active' : ''}`}
-                                        title={m}
-                                        onClick={() => handleSelect(pg.provider.id, m)}
-                                      >
-                                        <span className="orch-picker-dot" aria-hidden />
-                                        <span className="orch-picker-model">{m}</span>
-                                        {isFast && (
-                                          <span className="orch-picker-fast-badge">{ft('orchestrator.badgeFast')}</span>
-                                        )}
-                                        {isSelected && <Check size={13} className="orch-picker-check" aria-hidden />}
-                                      </button>
-                                    )
-                                  })}
+                                  {channelSummary.hasMultipleChannels
+                                    ? channelSummary.subgroups.map((sg) => (
+                                        <div key={sg.key} className="model-channel-group">
+                                          <div className="model-channel-subhead">
+                                            <span className={`model-channel-tag${sg.tag ? '' : ' is-default'}`}>
+                                              {sg.tag ?? ft('modelChannel.standard')}
+                                            </span>
+                                            <span className="model-channel-subcount">{sg.models.length}</span>
+                                          </div>
+                                          {sg.models.map(renderExecOption)}
+                                        </div>
+                                      ))
+                                    : vg.models.map(renderExecOption)}
                                 </div>
                               )}
                             </div>
@@ -576,7 +631,7 @@ export function OrchestratorToggle({
   const autoOptionLabel = resolved
     ? resolved.isSameAsPlanner && resolved.source !== 'pinned'
       ? ft('orchestrator.autoSameModel')
-      : ft('orchestrator.autoPick', { model: shortModelLabel(resolved.model) })
+      : ft('orchestrator.autoPick', { model: formatModelCompactLabel(resolved.model, resolved.provider) })
     : ft('orchestrator.autoPick', { model: 'Auto' })
 
   return (
@@ -624,10 +679,20 @@ export function OrchestratorToggle({
           </div>
 
           {activeProvider && resolved && (
-            <div className="orch-route-pill" title={ft('orchestrator.chipTitle', { planner: activeProvider.model, executor: resolved.model })}>
-              <span className="orch-route-node plan">{shortModelLabel(activeProvider.model)}</span>
+            <div
+              className="orch-route-pill"
+              title={ft('orchestrator.chipTitle', {
+                planner: formatModelCompactLabel(activeProvider.model, activeProvider),
+                executor: formatModelCompactLabel(resolved.model, resolved.provider),
+              })}
+            >
+              <span className="orch-route-node plan">
+                {formatModelCompactLabel(activeProvider.model, activeProvider)}
+              </span>
               <ArrowRight size={11} className="orch-route-arrow" aria-hidden />
-              <span className="orch-route-node exec">{shortModelLabel(resolved.model)}</span>
+              <span className="orch-route-node exec">
+                {formatModelCompactLabel(resolved.model, resolved.provider)}
+              </span>
             </div>
           )}
 
@@ -695,20 +760,25 @@ export function OrchestratorToggle({
 export function OrchestratorChip({
   plannerModel,
   executorModel,
+  plannerProvider,
+  executorProvider,
   onDisable,
   onOpenSettings,
 }: {
   plannerModel: string
   executorModel: string
+  plannerProvider?: Pick<ProviderConfig, 'managedBy' | 'baseUrl'>
+  executorProvider?: Pick<ProviderConfig, 'managedBy' | 'baseUrl'>
   onDisable: () => void
   onOpenSettings?: () => void
 }) {
   const ft = useFeatureText()
-  const execShort = shortModelLabel(executorModel)
+  const plannerShort = formatModelCompactLabel(plannerModel, plannerProvider)
+  const execShort = formatModelCompactLabel(executorModel, executorProvider)
   return (
     <span
       className="orch-chip"
-      title={ft('orchestrator.chipTitle', { planner: plannerModel, executor: executorModel })}
+      title={ft('orchestrator.chipTitle', { planner: plannerShort, executor: execShort })}
     >
       <button
         type="button"

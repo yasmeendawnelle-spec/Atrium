@@ -1,9 +1,17 @@
 import { useEffect, useMemo, useState } from 'react'
 import { AlertCircle, Check, ChevronRight, Plus, RefreshCw, Search } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { groupModelsByVendor } from '@shared/relaypulse.ts'
+import {
+  classifyModelVendor,
+  formatModelForProvider,
+  groupModelsByVendor,
+  isAtriumCloudProvider,
+  matchesModelQuery,
+  summarizeVendorChannels,
+} from '@shared/relaypulse.ts'
 import type { ProviderDraft } from '@shared/types.ts'
 import { call, errorMessage } from '../lib/api.ts'
+import { useFeatureText } from '../locales/features.ts'
 import { Dialog } from './Dialog.tsx'
 import { Tile } from './Tile.tsx'
 
@@ -13,6 +21,7 @@ export function ModelCatalogDialog({
   initialSelected,
   initialDefault,
   suggestedIds = [],
+  isAtriumCloud,
   onConfirm,
   onClose,
 }: {
@@ -21,10 +30,13 @@ export function ModelCatalogDialog({
   initialSelected: readonly string[]
   initialDefault: string
   suggestedIds?: readonly string[]
+  isAtriumCloud?: boolean
   onConfirm: (selectedModels: string[], defaultModel: string) => Promise<void> | void
   onClose: () => void
 }) {
   const { t } = useTranslation()
+  const ft = useFeatureText()
+  const isCloud = isAtriumCloud ?? (typeof target !== 'string' && isAtriumCloudProvider(target))
   const [fetching, setFetching] = useState(true)
   const [fetchError, setFetchError] = useState<string | null>(null)
   const [fetched, setFetched] = useState<string[]>([])
@@ -83,8 +95,10 @@ export function ModelCatalogDialog({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     if (!q) return catalog
-    return catalog.filter((id) => id.toLowerCase().includes(q))
-  }, [catalog, query])
+    return catalog.filter((id) =>
+      matchesModelQuery(id, q, { isCloud, extra: [classifyModelVendor(id).label] }),
+    )
+  }, [catalog, query, isCloud])
 
   const selectedSet = useMemo(() => new Set(selected), [selected])
 
@@ -197,13 +211,14 @@ export function ModelCatalogDialog({
               const renderCatalogRow = (id: string, idx: number) => {
                 const checked = selectedSet.has(id)
                 const isDef = checked && defaultModel === id
+                const parsed = formatModelForProvider(id, isCloud)
                 return (
                   <div
                     key={id}
                     style={{ '--cat-i': Math.min(idx, 12) } as React.CSSProperties}
                     className={`rp-catalog-item${checked ? ' selected' : ''}`}
                   >
-                    <label className="rp-catalog-check">
+                    <label className="rp-catalog-check" title={id}>
                       <input
                         type="checkbox"
                         className="rp-sr-checkbox"
@@ -213,7 +228,9 @@ export function ModelCatalogDialog({
                       <span className={`rp-catalog-box${checked ? ' checked' : ''}`} aria-hidden="true">
                         {checked && <Check size={11} strokeWidth={2.8} />}
                       </span>
-                      <span className="rp-catalog-id">{id}</span>
+                      <span className={`rp-catalog-id${parsed.isCloudFormatted ? ' is-formatted' : ''}`}>
+                        {parsed.displayName}
+                      </span>
                     </label>
                     <div className="rp-catalog-right">
                       {fetchedSet.has(id) && <span className="model-suggestion-badge">{t('modelCatalog.badgeApi')}</span>}
@@ -242,6 +259,8 @@ export function ModelCatalogDialog({
               return vendorGroups.map((vg) => {
                 const isOpen = hasQuery || Boolean(expandedVendors[vg.id])
                 const checkedCount = vg.models.filter((id) => selectedSet.has(id)).length
+                const channelSummary = summarizeVendorChannels(vg.models, isCloud)
+                let rowIdx = 0
                 return (
                   <div key={vg.id} className="rp-catalog-vendor-group">
                     <button
@@ -259,6 +278,20 @@ export function ModelCatalogDialog({
                         <ChevronRight size={13} className={`chev${isOpen ? ' open' : ''}`} />
                         <Tile name={vg.tileName} />
                         <span>{vg.label}</span>
+                        {channelSummary.tags.length > 0 && (
+                          <span className="model-vendor-tags">
+                            {channelSummary.tags.slice(0, 3).map((tag) => (
+                              <span key={tag} className="model-channel-tag">
+                                {tag}
+                              </span>
+                            ))}
+                            {channelSummary.tags.length > 3 && (
+                              <span className="model-channel-tag is-more">
+                                +{channelSummary.tags.length - 3}
+                              </span>
+                            )}
+                          </span>
+                        )}
                       </span>
                       <span className="model-group-right">
                         {checkedCount > 0 && (
@@ -267,7 +300,20 @@ export function ModelCatalogDialog({
                         <span className="model-group-count">{vg.models.length}</span>
                       </span>
                     </button>
-                    {isOpen && vg.models.map((id, idx) => renderCatalogRow(id, idx))}
+                    {isOpen &&
+                      (channelSummary.hasMultipleChannels
+                        ? channelSummary.subgroups.map((sg) => (
+                            <div key={sg.key} className="rp-catalog-channel-group">
+                              <div className="model-channel-subhead catalog">
+                                <span className={`model-channel-tag${sg.tag ? '' : ' is-default'}`}>
+                                  {sg.tag ?? ft('modelChannel.standard')}
+                                </span>
+                                <span className="model-channel-subcount">{sg.models.length}</span>
+                              </div>
+                              {sg.models.map((id) => renderCatalogRow(id, rowIdx++))}
+                            </div>
+                          ))
+                        : vg.models.map((id) => renderCatalogRow(id, rowIdx++)))}
                   </div>
                 )
               })

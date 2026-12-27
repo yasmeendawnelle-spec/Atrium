@@ -42,6 +42,7 @@ import type {
   WorkspaceChanges,
   WorkspaceFilePreview,
 } from '@shared/types.ts'
+import { resolveModelDisplay } from '@shared/relaypulse.ts'
 import { useFeatureText } from '../locales/features.ts'
 import type { ParsedArtifact } from '../lib/artifacts.ts'
 import { buildSplitDiffRows, extractHunkPatch, parseUnifiedDiff, type ParsedDiffLine } from '../lib/diff.ts'
@@ -677,6 +678,7 @@ export function StudioDrawer({
   const ft = useFeatureText()
   const [reviewScope, setReviewScope] = useState<ReviewScope>('uncommitted')
   const terminalSessions = useStore((s) => s.terminalSessions)
+  const providers = useStore((s) => s.providers)
   const runningTerminals = terminalSessions.filter((s) => s.status === 'running').length
   const browserOpen = useStore((s) => Boolean(browserSnapshotFor(s, chatId ?? s.activeChatId)?.open))
   const [fileFilter, setFileFilter] = useState('')
@@ -1455,7 +1457,7 @@ export function StudioDrawer({
                           <span>
                             {ft('review.meta', {
                               files: aiReview.filesReviewed,
-                              model: aiReview.model,
+                              model: resolveModelDisplay(aiReview.model, providers).displayName,
                               sec: (aiReview.durationMs / 1000).toFixed(1),
                             })}
                           </span>

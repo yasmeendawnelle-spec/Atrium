@@ -10,11 +10,13 @@ import {
   getCategoryPlanById,
   getDefaultKeyGroupForModel,
   getNextMondayUtcIso,
+  groupModelsByVendor,
   isStagingOrigin,
   isUnfilteredDeepseekModel,
   isValidAvatarValue,
   RELAYPULSE_DEFAULT_ORIGIN,
   RELAYPULSE_PROD_ORIGIN,
+  selectDefaultAtriumCloudModels,
   UNFILTERED_DEEPSEEK_GROUP_ID,
   UNFILTERED_DEEPSEEK_MODELS,
   USER_SUBSCRIPTIONS_PAUSED,
@@ -867,9 +869,43 @@ export class RelayPulseAccountManager {
       const ids = Array.isArray(body.data)
         ? body.data.map((m) => (typeof m?.id === 'string' ? m.id.trim() : '')).filter(Boolean)
         : []
-      return Array.from(new Set(ids)).slice(0, 120)
+      return Array.from(new Set(ids)).slice(0, 200)
     } catch {
       return this.state.availableModels ?? []
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * Fetches the full unauthenticated public model catalog from Atrium Cloud in a single request
+   * (no session token required and no KV keyGroup side-effects). Returns null if the upstream only
+   * serves a single-group list (e.g. a partition-scoped mock server) so the caller can fall back.
+   */
+  private async fetchPublicCatalog(): Promise<{ allModels: string[]; defaultModels: string[] } | null> {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(new DOMException('Public model list request timed out.', 'TimeoutError')), 10_000)
+    timer.unref?.()
+    try {
+      const res = await netFetch(`${this.state.origin}/v1/models`, {
+        headers: { 'x-atrium-client': 'atrium-desktop' },
+        signal: ac.signal,
+      })
+      if (!res.ok) return null
+      const body = (await res.json()) as { data?: Array<{ id?: string }> }
+      const allModels = Array.from(
+        new Set(
+          (Array.isArray(body.data) ? body.data : [])
+            .map((m) => (typeof m?.id === 'string' ? m.id.trim() : ''))
+            .filter(Boolean),
+        ),
+      )
+      if (groupModelsByVendor(allModels).length < 2) return null
+      const defaultModels = selectDefaultAtriumCloudModels(allModels)
+      if (defaultModels.length === 0) return null
+      return { allModels, defaultModels }
+    } catch {
+      return null
     } finally {
       clearTimeout(timer)
     }
@@ -895,10 +931,22 @@ export class RelayPulseAccountManager {
     return false
   }
 
-  private async fetchAllDefaultCategoryModels(apiKey: string, restoreModel?: string): Promise<string[]> {
+  private async fetchAllDefaultCategoryModels(
+    apiKey: string,
+    restoreModel?: string,
+  ): Promise<{ models: string[]; fullPublicSet?: Set<string> }> {
+    // Fast, session-independent single-request public catalog sync (works even if sessionToken expired).
+    const publicCatalog = await this.fetchPublicCatalog()
+    if (publicCatalog && publicCatalog.defaultModels.length > 0) {
+      return {
+        models: publicCatalog.defaultModels.slice(0, 160),
+        fullPublicSet: new Set(publicCatalog.allModels),
+      }
+    }
+
     return this.withKeyGroupLock(async () => {
       const token = await getSecret(secretKey('account', ACCOUNT_ID, SESSION_SECRET_NAME))
-      if (!token) return this.fetchModelsWithKey(apiKey)
+      if (!token) return { models: await this.fetchModelsWithKey(apiKey) }
 
       const defaultGroups = Array.from(
         new Set([
@@ -930,8 +978,8 @@ export class RelayPulseAccountManager {
       if (restoreGroup) {
         await this.patchDefaultGroupQuietly(restoreGroup, token)
       }
-      if (aggregated.length > 0) return aggregated.slice(0, 160)
-      return this.fetchModelsWithKey(apiKey)
+      if (aggregated.length > 0) return { models: aggregated.slice(0, 160) }
+      return { models: await this.fetchModelsWithKey(apiKey) }
     })
   }
 
@@ -945,9 +993,26 @@ export class RelayPulseAccountManager {
       (this.state.providerId && this.settings.getProvider(this.state.providerId)) ||
       this.settings.listProviders().find((p) => p.managedBy === 'relaypulse')
 
-    const rawModels = sweepAllCategories
-      ? await this.fetchAllDefaultCategoryModels(apiKey, existing?.model)
-      : await this.fetchModelsWithKey(apiKey)
+    let rawModels: string[]
+    let fullPublicSet: Set<string> | undefined
+    if (sweepAllCategories) {
+      const swept = await this.fetchAllDefaultCategoryModels(apiKey, existing?.model)
+      rawModels = swept.models
+      fullPublicSet = swept.fullPublicSet
+    } else if (!replaceModels) {
+      // On non-explicit refreshes, prefer the fast single-request public catalog when available so
+      // newly launched models (e.g. GPT-6.3 Astra, Gemini 4 Neon, Kimi K3.1 Pro) appear automatically
+      // across all categories and sunset models are pruned, without mutating the user's keyGroup.
+      const publicCatalog = await this.fetchPublicCatalog()
+      if (publicCatalog && publicCatalog.defaultModels.length > 0) {
+        rawModels = publicCatalog.defaultModels.slice(0, 160)
+        fullPublicSet = new Set(publicCatalog.allModels)
+      } else {
+        rawModels = await this.fetchModelsWithKey(apiKey)
+      }
+    } else {
+      rawModels = await this.fetchModelsWithKey(apiKey)
+    }
     const unfilteredActive = this.isUnfilteredDeepseekActive()
     const models = unfilteredActive
       ? Array.from(new Set([...rawModels, ...UNFILTERED_DEEPSEEK_MODELS]))
@@ -964,6 +1029,12 @@ export class RelayPulseAccountManager {
       nextModels = models
     } else if (models.length === 0) {
       nextModels = existing.models
+    } else if (fullPublicSet) {
+      // Full-catalog sync: always include all latest default models across all categories,
+      // preserve any extra channel models the user explicitly selected that are STILL live
+      // upstream (e.g. -ultra / -max / -external), and prune retired models (e.g. gemini-4-argon).
+      const liveExtras = existing.models.filter((m) => !fetchedSet.has(m) && fullPublicSet.has(m))
+      nextModels = Array.from(new Set([...models, ...liveExtras]))
     } else {
       // Replace stale/legacy-suffixed entries within the categories returned by this sync,
       // while keeping clean cached models from other categories intact.
@@ -1006,17 +1077,16 @@ export class RelayPulseAccountManager {
       !replaceModels &&
       (nextModels.length === 0 ||
         nextModels.includes(existingModel) ||
-        !existingCat ||
-        !fetchedCategories.has(existingCat))
+        (!fullPublicSet && (!existingCat || !fetchedCategories.has(existingCat))))
     const defaultModel =
       (!existingBlockedUnfiltered &&
       (canKeepExistingModel || (existingModel && (nextModels.length === 0 || nextModels.includes(existingModel))))
         ? existingModel
         : '') ||
-      nextModels.find((m) => m.includes('gpt-6') || m.includes('gpt-5') || m.includes('claude')) ||
+      nextModels.find((m) => m.includes('gpt-6.3') || m.includes('gpt-6') || m.includes('claude')) ||
       nextModels[0] ||
       models[0] ||
-      'gpt-5.4'
+      'gpt-6.3-astra-20x'
 
     const saved = await this.settings.saveProvider({
       ...(existing ? { id: existing.id } : {}),
@@ -1078,6 +1148,9 @@ export class RelayPulseAccountManager {
           lastSyncedAt: Date.now(),
         }
       }
+      // Keep the Atrium Cloud model catalog up-to-date even when the portal session expired.
+      await this.syncManagedProvider(apiKey, false, false, false).catch(() => this.persist())
+      return this.getState()
     }
     this.state.subscriptions = normalizeCategorySubscriptionsMap(this.state.subscriptions)
     await this.persist()

@@ -390,10 +390,11 @@ test('P0 #12: scripts/bump-version.mjs validates repo alignment and performs ato
     bumpVersions: (rootDir: string, newVersion: string, opts?: { dryRun?: boolean }) => Promise<BumpWriteResult>
   }>('../scripts/bump-version.mjs')
 
+  const rootPkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8')) as { version: string }
   const realCheck = await checkVersions(repoRoot)
   assert.equal(realCheck.ok, true, `Expected aligned repo versions: ${realCheck.errors.join('; ')}`)
-  assert.equal(realCheck.version, '1.3.2')
-  assert.equal(CLI_VERSION, '1.3.2')
+  assert.equal(realCheck.version, rootPkg.version)
+  assert.equal(CLI_VERSION, rootPkg.version)
 
   const tmp = await mkdtemp(join(tmpdir(), 'atrium-bump-test-'))
   t.after(() => rm(tmp, { recursive: true, force: true }))

@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom'
 import { AppWindow, ExternalLink, FolderInput, FolderOpen, GitCompareArrows, GitFork, Keyboard, MessageSquare, Minimize2, Moon, Network, Package, Plug, Plus, RefreshCw, RotateCw, Search, Settings, ShieldCheck, Sparkles, Store, Sun } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { isEmptyChatStub } from '@shared/types.ts'
-import { resolveConversationTarget, resolveOrchestratorExecutor, shortModelLabel } from '@shared/orchestrator.ts'
+import { displayProviderName, resolveConversationTarget, resolveOrchestratorExecutor } from '@shared/orchestrator.ts'
+import { formatModelCompactLabel, formatModelForProvider } from '@shared/relaypulse.ts'
 import { call, shell } from '../lib/api.ts'
 import { compactChat, newChat, openChat, selectModelForChat } from '../lib/chats.ts'
 import { checkForUpdates, installAppUpdate, navigate, openFleetModal, openPolicyModal, openSessionImportModal, openSettings, setState, toast, useStore } from '../lib/store.ts'
@@ -15,6 +16,7 @@ interface PaletteItem {
   group: 'action' | 'chat' | 'model' | 'workspace'
   label: string
   sub?: string
+  keywords?: string
   icon: typeof Plus
   active?: boolean
   run: () => void | Promise<void>
@@ -160,7 +162,7 @@ export function CommandPalette() {
             : (providers.find((p) => p.id === (settings?.activeProviderId ?? providers[0]?.id)) ?? providers[0])
           if (!activeP) return ft('orchestrator.on')
           const resolved = resolveOrchestratorExecutor(providers, activeP, settings ?? {})
-          return `${shortModelLabel(activeP.model)} → ${shortModelLabel(resolved.model)}`
+          return `${formatModelCompactLabel(activeP.model, activeP)} → ${formatModelCompactLabel(resolved.model, resolved.provider)}`
         })(),
         icon: GitCompareArrows,
         active: settings?.orchestratorEnabled === true,
@@ -264,13 +266,16 @@ export function CommandPalette() {
     const activeProviderId = effectiveTarget?.provider.id ?? settings?.activeProviderId ?? providers[0]?.id
     const activeModelId = effectiveTarget?.model
     for (const p of providers) {
+      const providerLabel = displayProviderName(p)
       const list = p.models?.length ? p.models : [p.model]
       for (const model of list.filter(Boolean)) {
+        const parsed = formatModelForProvider(model, p)
         out.push({
           id: `prov:${p.id}:${model}`,
           group: 'model',
-          label: model || p.name,
-          sub: p.name,
+          label: parsed.displayName || providerLabel,
+          sub: parsed.channelTag ? `${providerLabel} · ${parsed.channelTag}` : providerLabel,
+          keywords: model,
           icon: Sparkles,
           active: p.id === activeProviderId && model === (activeModelId ?? p.model),
           run: async () => selectModelForChat(targetChatId, p.id, model),
@@ -297,8 +302,13 @@ export function CommandPalette() {
     }
 
     if (!q) return out
+    const tokens = q.split(/\s+/).filter(Boolean)
     return out
-      .filter((item) => item.label.toLowerCase().includes(q) || (item.sub && item.sub.toLowerCase().includes(q)))
+      .filter((item) => {
+        const hay = `${item.label} ${item.sub ?? ''} ${item.keywords ?? ''}`.toLowerCase()
+        if (hay.includes(q)) return true
+        return tokens.length > 1 && tokens.every((tok) => hay.includes(tok))
+      })
       .slice(0, 48)
   }, [open, query, chats, live, activeChatId, activeConv, activeMeta, targetChatId, effectiveTarget, providers, settings, update, t, ft, modKey])
 

@@ -3,9 +3,15 @@ import { AlertCircle, Check, ChevronDown, ChevronRight, Plus, RefreshCw, X } fro
 import { useTranslation } from 'react-i18next'
 import type { ProviderTestResult } from '@shared/ipc.ts'
 import { PROVIDER_PRESETS, presetById } from '@shared/presets.ts'
-import { groupModelsByVendor } from '@shared/relaypulse.ts'
+import {
+  formatModelForProvider,
+  groupModelsByVendor,
+  isRelayPulseBaseUrl,
+  summarizeVendorChannels,
+} from '@shared/relaypulse.ts'
 import type { ProviderConfig, ProviderDraft } from '@shared/types.ts'
 import { call, errorMessage } from '../lib/api.ts'
+import { useFeatureText } from '../locales/features.ts'
 import { setState, toast } from '../lib/store.ts'
 import { ModelCatalogDialog } from './ModelCatalogDialog.tsx'
 import { Tile } from './Tile.tsx'
@@ -45,6 +51,7 @@ function draftFrom(existing?: ProviderConfig): ProviderDraft {
 
 export function ProviderForm({ existing, onSaved, onCancel }: { existing?: ProviderConfig; onSaved: (p: ProviderConfig) => void; onCancel?: () => void }) {
   const { t, i18n } = useTranslation()
+  const ft = useFeatureText()
   const [draft, setDraft] = useState<ProviderDraft>(() => draftFrom(existing))
   const [apiKey, setApiKey] = useState('')
   const [test, setTest] = useState<ProviderTestResult | 'testing' | null>(null)
@@ -143,6 +150,7 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
   const hint = preset ? (zh ? preset.keyHintZh : preset.keyHint) : undefined
   const activePreset = draft.presetId ?? 'custom'
   const isManaged = existing?.managedBy === 'relaypulse'
+  const isCloud = isManaged || isRelayPulseBaseUrl(draft.baseUrl)
 
   return (
     <div className="provider-form">
@@ -262,18 +270,21 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
                   {modelOptions.map((item) => {
                     const selected = draft.model === item.id
                     const pinned = configuredModels.includes(item.id)
+                    const parsed = formatModelForProvider(item.id, isCloud)
                     return (
                       <div key={item.id} className={`model-suggestion-row${selected ? ' active' : ''}`}>
                         <button
                           type="button"
                           className={`model-suggestion-item${selected ? ' active' : ''}`}
+                          title={item.id}
                           onClick={() => {
                             addConfiguredModel(item.id, true)
                             setListOpen(false)
                           }}
                         >
                           <span className="model-suggestion-dot" aria-hidden />
-                          <span className="model-suggestion-name">{item.id}</span>
+                          <span className="model-suggestion-name">{parsed.displayName}</span>
+                          {parsed.channelTag && <span className="model-channel-tag">{parsed.channelTag}</span>}
                           {item.badge && <span className="model-suggestion-badge">{item.badge}</span>}
                           {selected && <Check size={14} className="model-suggestion-check" />}
                         </button>
@@ -296,11 +307,40 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
         {configuredModels.length > 0 && (() => {
           const vendorGroups = groupModelsByVendor(configuredModels)
           const activeModel = draft.model.trim()
+          const activeDisplay = formatModelForProvider(activeModel, isCloud)
+          const renderChip = (m: string) => {
+            const isDefault = m === activeModel
+            const parsed = formatModelForProvider(m, isCloud)
+            return (
+              <span key={m} className={`provider-model-chip${isDefault ? ' active' : ''}`}>
+                <button
+                  type="button"
+                  className="provider-model-chip-btn"
+                  title={`${t('settings.setAsDefaultModelTitle')} · ${m}`}
+                  onClick={() => set({ model: m })}
+                >
+                  {isDefault && <Check size={11} />}
+                  <span>{parsed.displayName}</span>
+                </button>
+                {configuredModels.length > 1 && (
+                  <button
+                    type="button"
+                    className="provider-model-chip-rm"
+                    title={t('settings.removeModelTitle')}
+                    onClick={() => removeConfiguredModel(m)}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </span>
+            )
+          }
           return (
             <div className="settings-vendor-groups">
               {vendorGroups.map((vg) => {
                 const vOpen = Boolean(expandedVendorGroups[vg.id])
                 const hasDefault = vg.models.includes(activeModel)
+                const channelSummary = summarizeVendorChannels(vg.models, isCloud)
                 return (
                   <div key={vg.id} className="settings-vendor-group">
                     <button
@@ -318,40 +358,49 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
                         <ChevronRight size={13} className={`chev${vOpen ? ' open' : ''}`} />
                         <Tile name={vg.tileName} />
                         <span>{vg.label}</span>
+                        {channelSummary.tags.length > 0 && (
+                          <span className="model-vendor-tags">
+                            {channelSummary.tags.slice(0, 3).map((tag) => (
+                              <span key={tag} className="model-channel-tag">
+                                {tag}
+                              </span>
+                            ))}
+                            {channelSummary.tags.length > 3 && (
+                              <span className="model-channel-tag is-more">
+                                +{channelSummary.tags.length - 3}
+                              </span>
+                            )}
+                          </span>
+                        )}
                       </span>
                       <span className="model-group-right">
-                        {!vOpen && hasDefault && <span className="model-group-active">{activeModel}</span>}
+                        {!vOpen && hasDefault && (
+                          <span className="model-group-active" title={activeModel}>
+                            {activeDisplay.displayName}
+                          </span>
+                        )}
                         <span className="model-group-count">{vg.models.length}</span>
                       </span>
                     </button>
                     {vOpen && (
-                      <div className="provider-models-chips settings-model-chips">
-                        {vg.models.map((m) => {
-                          const isDefault = m === activeModel
-                          return (
-                            <span key={m} className={`provider-model-chip${isDefault ? ' active' : ''}`}>
-                              <button
-                                type="button"
-                                className="provider-model-chip-btn"
-                                title={t('settings.setAsDefaultModelTitle')}
-                                onClick={() => set({ model: m })}
-                              >
-                                {isDefault && <Check size={11} />}
-                                <span>{m}</span>
-                              </button>
-                              {configuredModels.length > 1 && (
-                                <button
-                                  type="button"
-                                  className="provider-model-chip-rm"
-                                  title={t('settings.removeModelTitle')}
-                                  onClick={() => removeConfiguredModel(m)}
-                                >
-                                  <X size={11} />
-                                </button>
-                              )}
-                            </span>
-                          )
-                        })}
+                      <div className="settings-model-chips-wrap">
+                        {channelSummary.hasMultipleChannels ? (
+                          channelSummary.subgroups.map((sg) => (
+                            <div key={sg.key} className="settings-channel-group">
+                              <div className="model-channel-subhead">
+                                <span className={`model-channel-tag${sg.tag ? '' : ' is-default'}`}>
+                                  {sg.tag ?? ft('modelChannel.standard')}
+                                </span>
+                                <span className="model-channel-subcount">{sg.models.length}</span>
+                              </div>
+                              <div className="provider-models-chips">{sg.models.map(renderChip)}</div>
+                            </div>
+                          ))
+                        ) : (
+                          <div className="provider-models-chips settings-model-chips">
+                            {vg.models.map(renderChip)}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -414,6 +463,7 @@ export function ProviderForm({ existing, onSaved, onCancel }: { existing?: Provi
           initialSelected={configuredModels}
           initialDefault={draft.model}
           suggestedIds={preset?.suggestedModels?.map((s) => s.id) ?? []}
+          isAtriumCloud={isCloud}
           onConfirm={(selectedModels, defaultModel) => {
             setDraft((d) => ({
               ...d,

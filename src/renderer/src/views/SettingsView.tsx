@@ -39,7 +39,14 @@ import {
 import { useTranslation } from 'react-i18next'
 import { defaultBrowserModeForLocale } from '@shared/browserUrl.ts'
 import { displayProviderName } from '@shared/orchestrator.ts'
-import { groupModelsByVendor, type ModelVendorGroup } from '@shared/relaypulse.ts'
+import {
+  formatModelForProvider,
+  groupModelsByVendor,
+  isAtriumCloudProvider,
+  matchesModelQuery,
+  summarizeVendorChannels,
+  type ModelVendorGroup,
+} from '@shared/relaypulse.ts'
 import {
   CONTEXT_WINDOW_PRESETS,
   hasEnabledPluginFeature,
@@ -739,6 +746,8 @@ function ModelsSection() {
         {providers.map((p) => {
           const isOpen = expandedId === p.id
           const isCurrent = p.id === activeId
+          const isCloud = isAtriumCloudProvider(p)
+          const activeModelDisplay = formatModelForProvider(p.model, isCloud)
           return (
             <li key={p.id} className={`model-row-item${isOpen ? ' open' : ''}`}>
               <div className="row">
@@ -752,7 +761,12 @@ function ModelsSection() {
                   <div className="row-line">
                     <ChevronRight size={14} className={`chev${isOpen ? ' open' : ''}`} />
                     <span className="row-title">{formatProviderName(p, t)}</span>
-                    <span className="model-pill">{p.model}</span>
+                    <span className="model-pill" title={p.model}>
+                      <span>{activeModelDisplay.displayName}</span>
+                      {activeModelDisplay.channelTag && (
+                        <span className="model-channel-tag">{activeModelDisplay.channelTag}</span>
+                      )}
+                    </span>
                     {(p.models?.length ?? 0) > 1 && (
                       <span className="chip">{t('settings.modelCount', { count: p.models!.length })}</span>
                     )}
@@ -809,13 +823,30 @@ function ModelsSection() {
                   {(p.models?.length ?? 0) > 0 && (() => {
                     const rawModels = p.models?.length ? p.models : [p.model]
                     const vendorGroups = groupModelsByVendor(rawModels)
-                    const autoOpenSoleVendor = vendorGroups.length === 1 && p.managedBy !== 'relaypulse'
+                    const autoOpenSoleVendor = vendorGroups.length === 1 && !isCloud
+                    const renderModelChip = (m: string) => {
+                      const activeChip = isCurrent && m === p.model
+                      const parsed = formatModelForProvider(m, isCloud)
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          title={m}
+                          className={`provider-model-chip provider-model-chip-btn${activeChip ? ' active' : ''}`}
+                          onClick={() => void pickModel(p.id, m)}
+                        >
+                          {activeChip && <Check size={11} />}
+                          <span>{parsed.displayName}</span>
+                        </button>
+                      )
+                    }
                     return (
                       <div className="settings-vendor-groups">
                         {vendorGroups.map((vg) => {
                           const vKey = `${p.id}::${vg.id}`
                           const vOpen = expandedVendorKeys[vKey] ?? autoOpenSoleVendor
                           const hasActive = isCurrent && vg.models.includes(p.model)
+                          const channelSummary = summarizeVendorChannels(vg.models, isCloud)
                           return (
                             <div key={vKey} className="settings-vendor-group">
                               <button
@@ -833,30 +864,52 @@ function ModelsSection() {
                                   <ChevronRight size={13} className={`chev${vOpen ? ' open' : ''}`} />
                                   <Tile name={vg.tileName} />
                                   <span>{vg.label}</span>
+                                  {channelSummary.tags.length > 0 && (
+                                    <span className="model-vendor-tags">
+                                      {channelSummary.tags.slice(0, 3).map((tag) => (
+                                        <span key={tag} className="model-channel-tag">
+                                          {tag}
+                                        </span>
+                                      ))}
+                                      {channelSummary.tags.length > 3 && (
+                                        <span className="model-channel-tag is-more">
+                                          +{channelSummary.tags.length - 3}
+                                        </span>
+                                      )}
+                                    </span>
+                                  )}
                                 </span>
                                 <span className="model-group-right">
-                                  {!vOpen && hasActive && <span className="model-group-active">{p.model}</span>}
+                                  {!vOpen && hasActive && (
+                                    <span className="model-group-active" title={p.model}>
+                                      {activeModelDisplay.displayName}
+                                    </span>
+                                  )}
                                   <span className="model-group-count">{vg.models.length}</span>
                                 </span>
                               </button>
-                              {vOpen && (
-                                <div className="provider-models-chips settings-model-chips">
-                                  {vg.models.map((m) => {
-                                    const activeChip = isCurrent && m === p.model
-                                    return (
-                                      <button
-                                        key={m}
-                                        type="button"
-                                        className={`provider-model-chip provider-model-chip-btn${activeChip ? ' active' : ''}`}
-                                        onClick={() => void pickModel(p.id, m)}
-                                      >
-                                        {activeChip && <Check size={11} />}
-                                        <span>{m}</span>
-                                      </button>
-                                    )
-                                  })}
-                                </div>
-                              )}
+                              {vOpen &&
+                                (channelSummary.hasMultipleChannels ? (
+                                  <div className="settings-model-chips-wrap">
+                                    {channelSummary.subgroups.map((sg) => (
+                                      <div key={sg.key} className="settings-channel-group">
+                                        <div className="model-channel-subhead">
+                                          <span className={`model-channel-tag${sg.tag ? '' : ' is-default'}`}>
+                                            {sg.tag ?? ft('modelChannel.standard')}
+                                          </span>
+                                          <span className="model-channel-subcount">{sg.models.length}</span>
+                                        </div>
+                                        <div className="provider-models-chips">
+                                          {sg.models.map(renderModelChip)}
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="provider-models-chips settings-model-chips">
+                                    {vg.models.map(renderModelChip)}
+                                  </div>
+                                ))}
                             </div>
                           )
                         })}
@@ -892,6 +945,7 @@ function ModelsSection() {
           target={catalogProvider.id}
           initialSelected={catalogProvider.models ?? [catalogProvider.model]}
           initialDefault={catalogProvider.model}
+          isAtriumCloud={isAtriumCloudProvider(catalogProvider)}
           onConfirm={async (models, defaultModel) => {
             await call('providers.setModels', catalogProvider.id, models, defaultModel)
             const [list, next] = await Promise.all([call('providers.list'), call('settings.get')])
@@ -2000,6 +2054,13 @@ function LiveModelSelectorRow() {
   const liveProvider = pinnedProvider ?? activeMainProvider
   const liveModel =
     (pinnedProvider ? (pinnedModelValid ? settings.skydiveModel : pinnedProvider.model) : activeMainProvider?.model) ?? ''
+  const liveModelDisplay = formatModelForProvider(liveModel, liveProvider)
+  const mainModelDisplay = activeMainProvider
+    ? formatModelForProvider(activeMainProvider.model, activeMainProvider)
+    : null
+  const liveModelLabelWithTag = liveModelDisplay.channelTag
+    ? `${liveModelDisplay.displayName} (${liveModelDisplay.channelTag})`
+    : liveModelDisplay.displayName
 
   const catalog = useMemo(() => {
     return providers
@@ -2007,6 +2068,7 @@ function LiveModelSelectorRow() {
         const models = Array.from(new Set([p.model, ...(p.models ?? [])].map((m) => m.trim()).filter(Boolean)))
         return {
           provider: p,
+          isCloud: isAtriumCloudProvider(p),
           label: displayProviderName(p),
           protocolLabel:
             p.managedBy === 'relaypulse'
@@ -2033,6 +2095,7 @@ function LiveModelSelectorRow() {
     const q = query.trim().toLowerCase()
     const out: Array<{
       provider: ProviderConfig
+      isCloud: boolean
       label: string
       protocolLabel: string
       totalCount: number
@@ -2040,12 +2103,15 @@ function LiveModelSelectorRow() {
     }> = []
     for (const entry of catalog) {
       if (selectedTab !== '__all__' && entry.provider.id !== selectedTab) continue
-      const pMatch = q ? entry.label.toLowerCase().includes(q) || entry.protocolLabel.toLowerCase().includes(q) : false
       const nextVendors: ModelVendorGroup[] = []
       let count = 0
       for (const vg of entry.vendorGroups) {
-        const vMatch = q ? vg.label.toLowerCase().includes(q) : false
-        const matched = vg.models.filter((m) => !q || pMatch || vMatch || m.toLowerCase().includes(q))
+        const matched = vg.models.filter((m) =>
+          matchesModelQuery(m, q, {
+            isCloud: entry.isCloud,
+            extra: [entry.label, entry.protocolLabel, vg.label],
+          }),
+        )
         if (matched.length > 0) {
           nextVendors.push({ ...vg, models: matched })
           count += matched.length
@@ -2054,6 +2120,7 @@ function LiveModelSelectorRow() {
       if (nextVendors.length > 0) {
         out.push({
           provider: entry.provider,
+          isCloud: entry.isCloud,
           label: entry.label,
           protocolLabel: entry.protocolLabel,
           totalCount: count,
@@ -2092,18 +2159,19 @@ function LiveModelSelectorRow() {
     <div className="setting-row">
       <div className="setting-row-meta">
         <strong>{ft('skydive.modelSettingTitle')}</strong>
-        <span>
+        <span title={liveModel || undefined}>
           {isFollowingMain
             ? ft('skydive.modelFollowMain', {
-                model: liveProvider ? `${displayProviderName(liveProvider)} · ${liveModel}` : '—',
+                model: liveProvider ? `${displayProviderName(liveProvider)} · ${liveModelLabelWithTag}` : '—',
               })
-            : `${liveProvider ? displayProviderName(liveProvider) : ''} · ${liveModel}`}
+            : `${liveProvider ? displayProviderName(liveProvider) : ''} · ${liveModelLabelWithTag}`}
         </span>
       </div>
       <div className="live-settings-model-picker">
         <button
           type="button"
           className={`live-model-trigger${open ? ' open' : ''}${!isFollowingMain ? ' pinned' : ''}`}
+          title={liveModel || undefined}
           onClick={() => {
             setOpen((prev) => {
               const next = !prev
@@ -2118,7 +2186,12 @@ function LiveModelSelectorRow() {
         >
           <Cpu size={12} className="live-model-trigger-ico" />
           {liveProvider && <span className="live-model-trigger-prov">{displayProviderName(liveProvider)}</span>}
-          <span className="live-model-trigger-name mono">{liveModel || '—'}</span>
+          <span className={`live-model-trigger-name${liveModelDisplay.isCloudFormatted ? '' : ' mono'}`}>
+            {liveModelDisplay.displayName || '—'}
+          </span>
+          {liveModelDisplay.channelTag && (
+            <span className="model-channel-tag">{liveModelDisplay.channelTag}</span>
+          )}
           {!isFollowingMain && <span className="live-model-trigger-dot" title={ft('skydive.modelPinnedTag')} />}
           <ChevronDown size={12} className={`live-model-trigger-chev${open ? ' open' : ''}`} />
         </button>
@@ -2196,9 +2269,13 @@ function LiveModelSelectorRow() {
                 >
                   <div className="live-model-item-main">
                     <span className="live-model-item-name">{ft('skydive.modelFollowMainShort')}</span>
-                    {activeMainProvider && (
-                      <span className="live-model-item-sub mono">
-                        {displayProviderName(activeMainProvider)} · {activeMainProvider.model}
+                    {activeMainProvider && mainModelDisplay && (
+                      <span
+                        className={`live-model-item-sub${mainModelDisplay.isCloudFormatted ? '' : ' mono'}`}
+                        title={activeMainProvider.model}
+                      >
+                        {displayProviderName(activeMainProvider)} · {mainModelDisplay.displayName}
+                        {mainModelDisplay.channelTag ? ` (${mainModelDisplay.channelTag})` : ''}
                       </span>
                     )}
                   </div>
@@ -2218,27 +2295,65 @@ function LiveModelSelectorRow() {
                       <span className="live-model-group-proto">{pg.protocolLabel}</span>
                       <span className="live-model-group-count">{pg.totalCount}</span>
                     </div>
-                    {pg.vendorGroups.map((vg) => (
-                      <div key={`${pg.provider.id}:${vg.id}`} className="live-model-vendor">
-                        {pg.vendorGroups.length > 1 && <div className="live-model-vendor-head">{vg.label}</div>}
-                        {vg.models.map((m) => {
-                          const isSelected = !isFollowingMain && pinnedProvider?.id === pg.provider.id && liveModel === m
-                          return (
-                            <button
-                              key={`${pg.provider.id}::${m}`}
-                              type="button"
-                              role="option"
-                              aria-selected={isSelected}
-                              className={`live-model-item${isSelected ? ' selected' : ''}`}
-                              onClick={() => void selectModel(pg.provider.id, m)}
-                            >
-                              <span className="live-model-item-id mono">{m}</span>
-                              {isSelected && <Check size={13} className="live-model-check" />}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    ))}
+                    {pg.vendorGroups.map((vg) => {
+                      const channelSummary = summarizeVendorChannels(vg.models, pg.isCloud)
+                      const renderLiveItem = (m: string) => {
+                        const isSelected = !isFollowingMain && pinnedProvider?.id === pg.provider.id && liveModel === m
+                        const parsed = formatModelForProvider(m, pg.isCloud)
+                        return (
+                          <button
+                            key={`${pg.provider.id}::${m}`}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            title={m}
+                            className={`live-model-item${isSelected ? ' selected' : ''}`}
+                            onClick={() => void selectModel(pg.provider.id, m)}
+                          >
+                            <span className={`live-model-item-id${parsed.isCloudFormatted ? ' is-formatted' : ' mono'}`}>
+                              {parsed.displayName}
+                            </span>
+                            {isSelected && <Check size={13} className="live-model-check" />}
+                          </button>
+                        )
+                      }
+                      return (
+                        <div key={`${pg.provider.id}:${vg.id}`} className="live-model-vendor">
+                          {(pg.vendorGroups.length > 1 || channelSummary.tags.length > 0) && (
+                            <div className="live-model-vendor-head">
+                              <span>{vg.label}</span>
+                              {channelSummary.tags.length > 0 && (
+                                <span className="model-vendor-tags">
+                                  {channelSummary.tags.slice(0, 3).map((tag) => (
+                                    <span key={tag} className="model-channel-tag">
+                                      {tag}
+                                    </span>
+                                  ))}
+                                  {channelSummary.tags.length > 3 && (
+                                    <span className="model-channel-tag is-more">
+                                      +{channelSummary.tags.length - 3}
+                                    </span>
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {channelSummary.hasMultipleChannels
+                            ? channelSummary.subgroups.map((sg) => (
+                                <div key={sg.key} className="model-channel-group">
+                                  <div className="model-channel-subhead">
+                                    <span className={`model-channel-tag${sg.tag ? '' : ' is-default'}`}>
+                                      {sg.tag ?? ft('modelChannel.standard')}
+                                    </span>
+                                    <span className="model-channel-subcount">{sg.models.length}</span>
+                                  </div>
+                                  {sg.models.map(renderLiveItem)}
+                                </div>
+                              ))
+                            : vg.models.map(renderLiveItem)}
+                        </div>
+                      )
+                    })}
                   </div>
                 ))
               )}

@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent } fro
 import { ArrowUp, Camera, Check, Copy, ExternalLink, Mic, MicOff, Plus, Square, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { ImageAttachment } from '@shared/types.ts'
+import { formatModelForProvider } from '@shared/relaypulse.ts'
 import { applyLocale } from '../i18n.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
 import { stopChat } from '../lib/chats.ts'
@@ -202,6 +203,7 @@ export function QuickEntryWindow() {
   }
 
   const activeProvider = providers.find((p) => p.id === settings?.activeProviderId) ?? providers[0]
+  const activeModelDisplay = activeProvider ? formatModelForProvider(activeProvider.model, activeProvider) : null
   const wsName = folderName(settings?.workspace)
   const voiceActive = voice.recording || voice.transcribing
 
@@ -337,9 +339,15 @@ export function QuickEntryWindow() {
           </button>
         </div>
         <div className="quick-bar-right no-drag">
-          {activeProvider && (
-            <span className="quick-model-tag mono" title={activeProvider.model}>
-              {activeProvider.model}
+          {activeProvider && activeModelDisplay && (
+            <span
+              className={`quick-model-tag${activeModelDisplay.isCloudFormatted ? '' : ' mono'}`}
+              title={activeProvider.model}
+            >
+              <span>{activeModelDisplay.displayName}</span>
+              {activeModelDisplay.channelTag && (
+                <span className="model-channel-tag">{activeModelDisplay.channelTag}</span>
+              )}
             </span>
           )}
           {chatId && (

@@ -9,6 +9,7 @@ import {
   type OrchestratorPhase,
 } from '@shared/types.ts'
 import { aggregateTurnUsage, formatCostUsd, type TurnUsageSummary } from '@shared/usage.ts'
+import { resolveModelDisplay } from '@shared/relaypulse.ts'
 import { parsePlanInput, UPDATE_PLAN_TOOL_NAME } from '@shared/plan.ts'
 import { useFeatureText } from '../locales/features.ts'
 import { splitMessageSegments, type ParsedArtifact } from '../lib/artifacts.ts'
@@ -69,20 +70,29 @@ function CompactSummary({ text }: { text: string }) {
 
 function AssistantHead({
   modelName,
+  providerId,
   isPlan,
   orchestratorPhase,
 }: {
   modelName?: string
+  providerId?: string
   isPlan?: boolean
   orchestratorPhase?: OrchestratorPhase
 }) {
   const { t } = useTranslation()
   const ft = useFeatureText()
+  const providers = useStore((s) => s.providers)
+  const parsedModel = modelName ? resolveModelDisplay(modelName, providers, providerId) : null
   return (
     <div className="msg-head">
       <Oculus state="idle" size={16} />
       <span className="msg-author">Atrium</span>
-      {modelName && <span className="msg-model">{modelName}</span>}
+      {parsedModel && (
+        <span className="msg-model" title={parsedModel.id}>
+          <span>{parsedModel.displayName}</span>
+          {parsedModel.channelTag && <span className="model-channel-tag">{parsedModel.channelTag}</span>}
+        </span>
+      )}
       {orchestratorPhase && (
         <span className={`orch-phase-badge orch-phase-${orchestratorPhase}`}>
           {ft(`orchestrator.phase.${orchestratorPhase}`)}
@@ -533,6 +543,7 @@ const SavedAssistantRow = memo(function SavedAssistantRow({
       {turnStart && (
         <AssistantHead
           modelName={m.model ?? modelName}
+          providerId={m.providerId}
           isPlan={m.mode === 'plan'}
           orchestratorPhase={m.orchestratorPhase}
         />
@@ -709,6 +720,7 @@ const ExplorationGroup = memo(function ExplorationGroup({
       {turnStart && (
         <AssistantHead
           modelName={firstMsg.model ?? modelName}
+          providerId={firstMsg.providerId}
           isPlan={firstMsg.mode === 'plan'}
           orchestratorPhase={firstMsg.orchestratorPhase}
         />

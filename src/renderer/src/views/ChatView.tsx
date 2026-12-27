@@ -42,7 +42,16 @@ import {
   type WorkspaceTrustStatus,
   type WorkScene,
 } from '@shared/types.ts'
-import { groupModelsByVendor, type ModelVendorGroup } from '@shared/relaypulse.ts'
+import {
+  formatModelCompactLabel,
+  formatModelForProvider,
+  groupModelsByVendor,
+  isAtriumCloudProvider,
+  matchesModelQuery,
+  resolveModelDisplay,
+  summarizeVendorChannels,
+  type ModelVendorGroup,
+} from '@shared/relaypulse.ts'
 import { resolveConversationTarget, resolveOrchestratorExecutor, shortModelLabel } from '@shared/orchestrator.ts'
 import { derivePlanFromMessages, getPlanStats, UPDATE_PLAN_TOOL_NAME } from '@shared/plan.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
@@ -130,6 +139,7 @@ function langFromPath(path: string): string {
 
 function ModelPicker({ direction = 'up' }: { direction?: 'up' | 'down' }) {
   const { t } = useTranslation()
+  const ft = useFeatureText()
   const providers = useStore((s) => s.providers)
   const activeId = useStore((s) => s.settings?.activeProviderId ?? s.providers[0]?.id)
   const chatId = useStore((s) => s.activeChatId)
@@ -169,27 +179,29 @@ function ModelPicker({ direction = 'up' }: { direction?: 'up' | 'down' }) {
 
   const totalModels = providers.reduce((acc, p) => acc + Math.max(1, p.models?.length ?? 0), 0)
   const q = modelQuery.trim().toLowerCase()
+  const activeIsCloud = isAtriumCloudProvider(active)
+  const activeDisplay = formatModelForProvider(active.model, activeIsCloud)
+  const activeProviderLabel =
+    active.managedBy === 'relaypulse' && active.name === 'RelayPulse' ? 'Atrium Cloud' : active.name
   const providerGroups: Array<{
     key: string
     provider: (typeof providers)[number]
     label: string
+    isCloud: boolean
     vendorGroups: ModelVendorGroup[]
     totalCount: number
   }> = []
 
   for (const p of providers) {
     const providerLabel = p.managedBy === 'relaypulse' && p.name === 'RelayPulse' ? 'Atrium Cloud' : p.name
+    const isCloud = isAtriumCloudProvider(p)
     const baseList = (p.models?.length ? p.models : [p.model]).filter(Boolean)
     const rawVendors = groupModelsByVendor(baseList)
     const filteredVendors: ModelVendorGroup[] = []
 
     for (const vg of rawVendors) {
-      const models = vg.models.filter(
-        (m) =>
-          !q ||
-          m.toLowerCase().includes(q) ||
-          vg.label.toLowerCase().includes(q) ||
-          providerLabel.toLowerCase().includes(q),
+      const models = vg.models.filter((m) =>
+        matchesModelQuery(m, q, { isCloud, extra: [vg.label, providerLabel] }),
       )
       if (models.length > 0) {
         filteredVendors.push({ ...vg, models })
@@ -202,6 +214,7 @@ function ModelPicker({ direction = 'up' }: { direction?: 'up' | 'down' }) {
         key: p.id,
         provider: p,
         label: providerLabel,
+        isCloud,
         vendorGroups: filteredVendors,
         totalCount,
       })
@@ -237,10 +250,13 @@ function ModelPicker({ direction = 'up' }: { direction?: 'up' | 'down' }) {
         }
         aria-expanded={open}
         aria-haspopup="listbox"
-        title={`${active.name} · ${active.model}`}
+        title={`${activeProviderLabel} · ${active.model}`}
       >
         <span className="model-pick-dot" aria-hidden />
-        <span className="model-pick-name">{active.model}</span>
+        <span className="model-pick-name">{activeDisplay.displayName}</span>
+        {activeDisplay.channelTag && (
+          <span className="model-channel-tag model-pick-tag">{activeDisplay.channelTag}</span>
+        )}
         {effort !== 'auto' && (
           <span className="model-pick-effort" data-level={effort}>
             <EffortMeter level={effort} size="sm" />
@@ -270,10 +286,10 @@ function ModelPicker({ direction = 'up' }: { direction?: 'up' | 'down' }) {
             )}
             <div className="model-popover-list">
           {providerGroups.map((pg) => {
-            const { provider: p, vendorGroups, totalCount } = pg
+            const { provider: p, isCloud, vendorGroups, totalCount } = pg
             const hasActiveProvider = p.id === active.id
             const providerOpen = Boolean(q) || Boolean(expandedProviders[pg.key])
-            const autoOpenSoleVendor = vendorGroups.length === 1 && p.managedBy !== 'relaypulse'
+            const autoOpenSoleVendor = vendorGroups.length === 1 && !isCloud
             return (
               <div key={pg.key} className="model-popover-group">
                 <button
@@ -293,7 +309,11 @@ function ModelPicker({ direction = 'up' }: { direction?: 'up' | 'down' }) {
                     <span>{pg.label}</span>
                   </span>
                   <span className="model-group-right">
-                    {!providerOpen && hasActiveProvider && <span className="model-group-active">{active.model}</span>}
+                    {!providerOpen && hasActiveProvider && (
+                      <span className="model-group-active" title={active.model}>
+                        {activeDisplay.displayName}
+                      </span>
+                    )}
                     <span className="model-group-count">{totalCount}</span>
                   </span>
                 </button>
@@ -303,6 +323,42 @@ function ModelPicker({ direction = 'up' }: { direction?: 'up' | 'down' }) {
                       const subKey = `${p.id}::${vg.id}`
                       const vendorOpen = Boolean(q) || (expandedVendors[subKey] ?? autoOpenSoleVendor)
                       const hasActiveVendor = hasActiveProvider && vg.models.includes(active.model)
+                      const channelSummary = summarizeVendorChannels(vg.models, isCloud)
+                      const renderOption = (modelId: string) => {
+                        const isCurrent = p.id === active.id && modelId === active.model
+                        const parsed = formatModelForProvider(modelId, isCloud)
+                        const idx = optionIdx++
+                        return (
+                          <button
+                            key={`${p.id}:${modelId}`}
+                            type="button"
+                            role="option"
+                            aria-selected={isCurrent}
+                            title={modelId}
+                            style={{ transitionDelay: open ? `${Math.min(idx, 10) * 10}ms` : '0ms' }}
+                            className={`model-option compact${isCurrent ? ' active' : ''}`}
+                            onClick={async () => {
+                              setOpen(false)
+                              setModelQuery('')
+                              setExpandedProviders({})
+                              setExpandedVendors({})
+                              await selectModelForChat(chatId, p.id, modelId)
+                            }}
+                          >
+                            <span className="model-option-dot" aria-hidden />
+                            <span className="model-option-main">
+                              <span
+                                className={`model-option-title${parsed.isCloudFormatted ? ' is-formatted' : ''}`}
+                              >
+                                {parsed.displayName}
+                              </span>
+                            </span>
+                            <span className="model-option-check" aria-hidden>
+                              {isCurrent && <Check size={14} />}
+                            </span>
+                          </button>
+                        )
+                      }
                       return (
                         <div key={subKey} className="model-subgroup">
                           <button
@@ -320,43 +376,45 @@ function ModelPicker({ direction = 'up' }: { direction?: 'up' | 'down' }) {
                               <ChevronRight size={12} className={`chev${vendorOpen ? ' open' : ''}`} />
                               <Tile name={vg.tileName} />
                               <span>{vg.label}</span>
+                              {channelSummary.tags.length > 0 && (
+                                <span className="model-vendor-tags">
+                                  {channelSummary.tags.slice(0, 2).map((tag) => (
+                                    <span key={tag} className="model-channel-tag">
+                                      {tag}
+                                    </span>
+                                  ))}
+                                  {channelSummary.tags.length > 2 && (
+                                    <span className="model-channel-tag is-more">
+                                      +{channelSummary.tags.length - 2}
+                                    </span>
+                                  )}
+                                </span>
+                              )}
                             </span>
                             <span className="model-group-right">
-                              {!vendorOpen && hasActiveVendor && <span className="model-group-active">{active.model}</span>}
+                              {!vendorOpen && hasActiveVendor && (
+                                <span className="model-group-active" title={active.model}>
+                                  {activeDisplay.displayName}
+                                </span>
+                              )}
                               <span className="model-group-count">{vg.models.length}</span>
                             </span>
                           </button>
                           {vendorOpen && (
                             <div className="model-subgroup-items">
-                              {vg.models.map((modelId) => {
-                                const isCurrent = p.id === active.id && modelId === active.model
-                                const idx = optionIdx++
-                                return (
-                                  <button
-                                    key={`${p.id}:${modelId}`}
-                                    type="button"
-                                    role="option"
-                                    aria-selected={isCurrent}
-                                    style={{ transitionDelay: open ? `${Math.min(idx, 10) * 10}ms` : '0ms' }}
-                                    className={`model-option compact${isCurrent ? ' active' : ''}`}
-                                    onClick={async () => {
-                                      setOpen(false)
-                                      setModelQuery('')
-                                      setExpandedProviders({})
-                                      setExpandedVendors({})
-                                      await selectModelForChat(chatId, p.id, modelId)
-                                    }}
-                                  >
-                                    <span className="model-option-dot" aria-hidden />
-                                    <span className="model-option-main">
-                                      <span className="model-option-title">{modelId}</span>
-                                    </span>
-                                    <span className="model-option-check" aria-hidden>
-                                      {isCurrent && <Check size={14} />}
-                                    </span>
-                                  </button>
-                                )
-                              })}
+                              {channelSummary.hasMultipleChannels
+                                ? channelSummary.subgroups.map((sg) => (
+                                    <div key={sg.key} className="model-channel-group">
+                                      <div className="model-channel-subhead">
+                                        <span className={`model-channel-tag${sg.tag ? '' : ' is-default'}`}>
+                                          {sg.tag ?? ft('modelChannel.standard')}
+                                        </span>
+                                        <span className="model-channel-subcount">{sg.models.length}</span>
+                                      </div>
+                                      {sg.models.map(renderOption)}
+                                    </div>
+                                  ))
+                                : vg.models.map(renderOption)}
                             </div>
                           )}
                         </div>
@@ -436,6 +494,13 @@ const ThinkingBar = memo(function ThinkingBar({
   orchestrator?: { phase: 'plan' | 'execute' | 'review'; model: string }
 }) {
   const ft = useFeatureText()
+  const providers = useStore((s) => s.providers)
+  const orchDisplay = orchestrator ? resolveModelDisplay(orchestrator.model, providers) : null
+  const orchLabel = orchestrator
+    ? orchDisplay?.isCloudFormatted
+      ? orchDisplay.displayName
+      : shortModelLabel(orchestrator.model)
+    : ''
   return (
     <div className="working">
       <div
@@ -449,7 +514,9 @@ const ThinkingBar = memo(function ThinkingBar({
             <span className={`thinking-phase-pill orch-phase-${orchestrator.phase}`}>
               {ft(`orchestrator.phase.${orchestrator.phase}`)}
             </span>
-            <span className="thinking-phase-model">{shortModelLabel(orchestrator.model)}</span>
+            <span className="thinking-phase-model" title={orchestrator.model}>
+              {orchLabel}
+            </span>
             <span className="thinking-sep" aria-hidden>
               ·
             </span>
@@ -880,8 +947,8 @@ export function ChatView() {
       toast(
         next && effectiveProvider && resolvedExecutor
           ? ft('orchestrator.toggledOn', {
-              planner: shortModelLabel(effectiveProvider.model),
-              executor: shortModelLabel(resolvedExecutor.model),
+              planner: formatModelCompactLabel(effectiveProvider.model, effectiveProvider),
+              executor: formatModelCompactLabel(resolvedExecutor.model, resolvedExecutor.provider),
             })
           : ft('orchestrator.toggledOff'),
       )
@@ -1296,6 +1363,8 @@ export function ChatView() {
             <OrchestratorChip
               plannerModel={effectiveProvider.model}
               executorModel={resolvedExecutor.model}
+              plannerProvider={effectiveProvider}
+              executorProvider={resolvedExecutor.provider}
               onOpenSettings={() => openSettings('general')}
               onDisable={async () => {
                 setState({ settings: await call('settings.update', { orchestratorEnabled: false }) })

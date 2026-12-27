@@ -1,4 +1,4 @@
-import type { SubscriptionCategory, SubscriptionTierLevel, TokenUsage } from './types'
+import type { ProviderConfig, SubscriptionCategory, SubscriptionTierLevel, TokenUsage } from './types'
 
 // Shared constants and helpers for RelayPulse Account Mode.
 
@@ -102,8 +102,8 @@ export const RELAYPULSE_KEY_GROUPS: readonly RelayPulseGroupOption[] = [
   { id: 'deepseek-unfiltered', label: '无审查 DeepSeek 专线 (deepseek-unfiltered)' },
   { id: 'deepseek-bailian-1017', label: '百炼 DeepSeek 1017 (deepseek-bailian-1017)' },
   { id: 'zhipu', label: '智谱 GLM 0.15x (zhipu)' },
-  { id: 'kimi', label: 'Kimi 0.20x (kimi)' },
-  { id: 'kimi-max', label: 'Kimi 官转满血 0.30x (kimi-max)' },
+  { id: 'kimi', label: 'Kimi 0.60x (kimi)' },
+  { id: 'kimi-max', label: 'Kimi 官转满血 0.80x (kimi-max)' },
 ]
 
 export interface SubscriptionCategorySpec {
@@ -141,9 +141,121 @@ export function getDefaultKeyGroupForCategory(category: SubscriptionCategory): s
 }
 
 export function getDefaultKeyGroupForModel(modelId: string): string | null {
-  if (isUnfilteredDeepseekModel(modelId)) return UNFILTERED_DEEPSEEK_GROUP_ID
+  const m = modelId.trim().toLowerCase()
+  if (!m) return null
+  if (isUnfilteredDeepseekModel(m)) return UNFILTERED_DEEPSEEK_GROUP_ID
+  if (m.includes('claude') || m.includes('sonnet') || m.includes('opus') || m.includes('haiku') || m.includes('fable')) {
+    if (m.endsWith('-external')) return 'claude-external'
+    if (m.endsWith('-kiro')) return 'claude-kiro'
+    if (m.includes('fable')) return 'claude'
+    return CATEGORY_DEFAULT_KEY_GROUPS.claude
+  }
+  if (m.startsWith('gpt-') || /^o[134](-|$)/.test(m) || m.includes('codex') || m.includes('openai')) {
+    if (m.endsWith('-own-plus')) return 'gpt-own-plus'
+    if (m.endsWith('-plus-012')) return 'gpt-plus-012'
+    if (m.endsWith('-plus-007')) return 'gpt-plus-007'
+    if (m.endsWith('-normal')) return 'gpt-pro-normal'
+    if (m.endsWith('-plus')) return 'gpt-plus'
+    if (m.endsWith('-040')) return 'gpt-040'
+    return CATEGORY_DEFAULT_KEY_GROUPS.gpt
+  }
+  if (m.includes('gemini') || m.includes('gemma')) {
+    if (m.endsWith('-official') || m.includes('gemini4argon')) return 'gemini-official'
+    if (/^gemini-[\d.]+-.+-ultra$/.test(m)) return 'gemini-ultra'
+    return CATEGORY_DEFAULT_KEY_GROUPS.gemini
+  }
+  if (m.includes('deepseek')) {
+    if (m.endsWith('-1017')) return 'deepseek-bailian-1017'
+    if (m.endsWith('-max')) return 'deepseek-max'
+    return CATEGORY_DEFAULT_KEY_GROUPS.deepseek
+  }
+  if (m.includes('kimi') || m.includes('moonshot')) {
+    if (m.endsWith('-max')) return 'kimi-max'
+    return CATEGORY_DEFAULT_KEY_GROUPS.kimi
+  }
+  if (m.includes('glm') || m.includes('zhipu')) return CATEGORY_DEFAULT_KEY_GROUPS.zhipu
+  if (m.startsWith('grok')) {
+    if (m.endsWith('-special')) return 'grok-special'
+    return 'grok'
+  }
   const category = classifyModelSubscriptionCategory(modelId)
   return category ? CATEGORY_DEFAULT_KEY_GROUPS[category] : null
+}
+
+/**
+ * Selects the clean default Atrium Cloud model catalog across all model families from the full
+ * public `/v1/models` response (e.g. GPT 20x, Claude Kiro + Claude Fable, Gemini base, DeepSeek,
+ * GLM, Kimi, Grok) without requiring per-group session mutations.
+ */
+export function selectDefaultAtriumCloudModels(allModels: readonly string[]): string[] {
+  const clean = Array.from(new Set(allModels.map((m) => m.trim()).filter(Boolean)))
+  if (clean.length === 0) return []
+
+  const gpt20x: string[] = []
+  const gptBase: string[] = []
+  const claudeKiro: string[] = []
+  const claudeFable: string[] = []
+  const claudeBase: string[] = []
+  const geminiBase: string[] = []
+  const deepseekBase: string[] = []
+  const glmBase: string[] = []
+  const kimiBase: string[] = []
+  const grokBase: string[] = []
+
+  for (const id of clean) {
+    const lower = id.toLowerCase()
+    if (lower.endsWith('-svip') || lower.startsWith('svip/') || isUnfilteredDeepseekModel(lower)) continue
+    const vendor = classifyModelVendor(id)
+    const parsed = parseAtriumCloudModel(id)
+
+    if (vendor.id === 'gpt') {
+      if (parsed.channelTag === '20x') gpt20x.push(id)
+      else if (!parsed.channelTag) gptBase.push(id)
+      continue
+    }
+    if (vendor.id === 'claude') {
+      if (parsed.channelTag === 'kiro') claudeKiro.push(id)
+      else if (!parsed.channelTag && lower.includes('fable')) claudeFable.push(id)
+      else if (!parsed.channelTag) claudeBase.push(id)
+      continue
+    }
+    if (vendor.id === 'gemini') {
+      if (!parsed.channelTag && !lower.includes('argon')) geminiBase.push(id)
+      continue
+    }
+    if (vendor.id === 'deepseek') {
+      if (!parsed.channelTag) deepseekBase.push(id)
+      continue
+    }
+    if (vendor.id === 'zhipu') {
+      if (!parsed.channelTag) glmBase.push(id)
+      continue
+    }
+    if (vendor.id === 'kimi') {
+      if (!parsed.channelTag) kimiBase.push(id)
+      continue
+    }
+    if (vendor.id === 'grok') {
+      if (!parsed.channelTag) grokBase.push(id)
+      continue
+    }
+  }
+
+  const chosenGpt = gpt20x.length > 0 ? gpt20x : gptBase
+  const chosenClaude =
+    claudeKiro.length > 0 ? [...claudeFable, ...claudeKiro] : [...claudeFable, ...claudeBase]
+
+  return Array.from(
+    new Set([
+      ...chosenGpt,
+      ...chosenClaude,
+      ...geminiBase,
+      ...deepseekBase,
+      ...glmBase,
+      ...kimiBase,
+      ...grokBase,
+    ]),
+  )
 }
 
 export const SUBSCRIPTION_CATEGORY_SPECS: readonly SubscriptionCategorySpec[] = [
@@ -151,16 +263,16 @@ export const SUBSCRIPTION_CATEGORY_SPECS: readonly SubscriptionCategorySpec[] = 
     id: 'gpt',
     shortName: 'GPT',
     title: 'OpenAI GPT 专区',
-    tagline: '覆盖 GPT-5.x / GPT-6.x / Codex 系列代码与推理模型',
-    recommendedModels: ['gpt-6.2', 'gpt-6.2-astra', 'gpt-5.6-codex'],
+    tagline: '覆盖 GPT-6.3 Astra / GPT-6.x / GPT-5.6 系列代码与推理模型',
+    recommendedModels: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol'],
     excludedNote: '周配额每周期自动刷新，独立计额',
   },
   {
     id: 'claude',
     shortName: 'Claude',
     title: 'Anthropic Claude 专区',
-    tagline: '高稳定长程编程与深度推理，覆盖 Sonnet / Haiku / Opus',
-    recommendedModels: ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-haiku-5-5'],
+    tagline: '高稳定长程编程与深度推理，覆盖 Opus / Sonnet / Fable / Haiku',
+    recommendedModels: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-2'],
     excludedNote: '周配额每周期自动刷新，独立计额',
   },
   {
@@ -168,15 +280,15 @@ export const SUBSCRIPTION_CATEGORY_SPECS: readonly SubscriptionCategorySpec[] = 
     shortName: 'Gemini',
     title: 'Google Gemini 专区',
     tagline: '超长 2M 上下文多模态推理与跨文件文档分析',
-    recommendedModels: ['gemini-4-pro', 'gemini-4-ultra', 'gemini-3.5-flash'],
+    recommendedModels: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon'],
     excludedNote: '周配额每周期自动刷新，独立计额',
   },
   {
     id: 'deepseek',
     shortName: 'DeepSeek',
     title: 'DeepSeek 深度求索专区',
-    tagline: '覆盖 DeepSeek V4 / V4.1 / Pro 高性价比推理与编程主力',
-    recommendedModels: ['deepseek-v4', 'deepseek-v4.1-flash', 'deepseek-v4-pro'],
+    tagline: '覆盖 DeepSeek V4 Pro / V4.1 Flash 高性价比推理与编程主力',
+    recommendedModels: ['deepseek-v4-pro', 'deepseek-v4.1-flash', 'deepseek-v4-flash'],
     excludedNote: '周配额每周期自动刷新，独立计额',
   },
   {
@@ -184,15 +296,15 @@ export const SUBSCRIPTION_CATEGORY_SPECS: readonly SubscriptionCategorySpec[] = 
     shortName: '智谱 GLM',
     title: '智谱 GLM 大模型专区',
     tagline: '覆盖 GLM-5.3 / 5.2 全能长文本与代码专精模型',
-    recommendedModels: ['glm-5.3', 'glm-5.2', 'glm-5.3-flash'],
+    recommendedModels: ['glm-5.3', 'glm-5.3-flash', 'glm-5.2'],
     excludedNote: '周配额每周期自动刷新，独立计额',
   },
   {
     id: 'kimi',
     shortName: 'Kimi',
     title: 'Kimi 月之暗面专区',
-    tagline: '覆盖 Kimi K3 旗舰推理与 K2.7 Code 编码系列',
-    recommendedModels: ['kimi-k3', 'kimi-k2.7-code'],
+    tagline: '覆盖 Kimi K3.2 Flash / K3.1 Pro / K3 与 K2.7 Code 全系模型',
+    recommendedModels: ['kimi-k3.2-flash', 'kimi-k3.1-pro', 'kimi-k3'],
     excludedNote: '周配额每周期自动刷新，独立计额',
   },
 ] as const
@@ -535,10 +647,14 @@ export function estimateModelUsageCostUsd(
       inRate = 1.2; outRate = 4.2; cacheRate = 0.3; writeRate = 1.2
     }
   } else if (cat === 'kimi') {
-    if (m.includes('k2.7') || m.includes('code')) {
-      inRate = 1.3; outRate = 5.6; cacheRate = 0.22; writeRate = 1.3
+    if (m.includes('k3.2') || m.includes('flash')) {
+      inRate = 1.2; outRate = 4.8; cacheRate = 0.024; writeRate = 0.0
+    } else if (m.includes('k2.7') || m.includes('code')) {
+      inRate = 3.9; outRate = 16.8; cacheRate = 0.66; writeRate = 3.9
+    } else if (m.includes('-max') || g === 'kimi-max') {
+      inRate = 16.0; outRate = 80.0; cacheRate = 1.6; writeRate = 16.0
     } else {
-      inRate = 4.0; outRate = 20.0; cacheRate = 0.4; writeRate = 4.0
+      inRate = 12.0; outRate = 60.0; cacheRate = 1.2; writeRate = 12.0
     }
   }
 
@@ -662,4 +778,398 @@ export function groupModelsByVendor(models: readonly string[]): ModelVendorGroup
     }
   }
   return [...groups.values()]
+}
+
+export function isAtriumCloudProvider(
+  provider?: Pick<ProviderConfig, 'managedBy' | 'baseUrl'> | null,
+): boolean {
+  if (!provider) return false
+  return provider.managedBy === 'relaypulse' || isRelayPulseBaseUrl(provider.baseUrl)
+}
+
+export interface ParsedModelDisplay {
+  /** Original raw API model ID (never mutated for backend requests). */
+  id: string
+  /** Canonical human-readable display name, e.g. "Claude Opus 5.5". */
+  displayName: string
+  /** Concise channel/partition sub-tag, e.g. "kiro", "max", "20x", "ultra", or null. */
+  channelTag: string | null
+  /** Stable subgroup key ("default" when untagged, otherwise channelTag). */
+  channelKey: string
+  /** True when formatted as an Atrium Cloud canonical model name. */
+  isCloudFormatted: boolean
+}
+
+export interface ModelChannelSubgroup {
+  key: string
+  tag: string | null
+  models: string[]
+}
+
+export interface VendorChannelSummary {
+  subgroups: ModelChannelSubgroup[]
+  tags: string[]
+  hasMultipleChannels: boolean
+}
+
+const KNOWN_MODEL_WORD_CASING: Readonly<Record<string, string>> = {
+  claude: 'Claude',
+  opus: 'Opus',
+  sonnet: 'Sonnet',
+  haiku: 'Haiku',
+  fable: 'Fable',
+  mythos: 'Mythos',
+  gpt: 'GPT',
+  codex: 'Codex',
+  openai: 'OpenAI',
+  gemini: 'Gemini',
+  gemma: 'Gemma',
+  deepseek: 'DeepSeek',
+  kimi: 'Kimi',
+  glm: 'GLM',
+  grok: 'Grok',
+  qwen: 'Qwen',
+  qwq: 'QwQ',
+  llama: 'Llama',
+  mistral: 'Mistral',
+  mixtral: 'Mixtral',
+  codestral: 'Codestral',
+  astra: 'Astra',
+  sol: 'Sol',
+  terra: 'Terra',
+  luna: 'Luna',
+  carbon: 'Carbon',
+  hydrogen: 'Hydrogen',
+  helium: 'Helium',
+  neon: 'Neon',
+  argon: 'Argon',
+  pro: 'Pro',
+  flash: 'Flash',
+  lite: 'Lite',
+  mini: 'Mini',
+  nano: 'Nano',
+  ultra: 'Ultra',
+  max: 'Max',
+  plus: 'Plus',
+  air: 'Air',
+  turbo: 'Turbo',
+  fast: 'Fast',
+  chat: 'Chat',
+  code: 'Code',
+  coder: 'Coder',
+  reasoner: 'Reasoner',
+  thinking: 'Thinking',
+  preview: 'Preview',
+  tiered: 'Tiered',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  auto: 'Auto',
+  review: 'Review',
+  special: 'Special',
+  instruct: 'Instruct',
+  maverick: 'Maverick',
+  scout: 'Scout',
+}
+
+const CHANNEL_TAG_ORDER: readonly string[] = [
+  'default',
+  'kiro',
+  'max',
+  '20x',
+  'normal',
+  'plus',
+  'own-plus',
+  'plus-012',
+  'plus-007',
+  '040',
+  'ultra',
+  'official',
+  'external',
+  'special',
+  '1017',
+  'unfiltered',
+]
+
+const CHANNEL_TAG_PRIORITY = new Map<string, number>(CHANNEL_TAG_ORDER.map((k, i) => [k, i]))
+
+function formatModelToken(token: string): string {
+  const lower = token.toLowerCase()
+  const known = KNOWN_MODEL_WORD_CASING[lower]
+  if (known) return known
+  if (/^\d+(?:\.\d+)*$/.test(lower)) return lower
+  if (/^4o$/i.test(lower)) return '4o'
+  if (/^o[134]$/i.test(lower)) return lower
+  const vkr = /^([vkr])(\d+(?:\.\d+)*)$/i.exec(lower)
+  if (vkr) return `${vkr[1]!.toUpperCase()}${vkr[2]!}`
+  const qwenNum = /^qwen(\d+(?:\.\d+)*)$/i.exec(lower)
+  if (qwenNum) return `Qwen${qwenNum[1]!}`
+  const paramB = /^(\d+(?:\.\d+)?)b$/i.exec(lower)
+  if (paramB) return `${paramB[1]!}B`
+  return token.charAt(0).toUpperCase() + token.slice(1)
+}
+
+function stripKnownSuffix(
+  core: string,
+  suffixes: readonly { suffix: string; tag: string }[],
+): { stem: string; tag: string | null } {
+  const lower = core.toLowerCase()
+  for (const entry of suffixes) {
+    if (lower.endsWith(entry.suffix) && core.length > entry.suffix.length) {
+      return { stem: core.slice(0, core.length - entry.suffix.length), tag: entry.tag }
+    }
+  }
+  return { stem: core, tag: null }
+}
+
+function extractAtriumCloudChannel(core: string, vendorId: string): { stem: string; tag: string | null } {
+  const lower = core.toLowerCase()
+
+  if (lower.endsWith('-abliterated-fast') && core.length > '-abliterated-fast'.length) {
+    return {
+      stem: `${core.slice(0, core.length - '-abliterated-fast'.length)}-fast`,
+      tag: 'unfiltered',
+    }
+  }
+  if (lower.endsWith('-abliterated') && core.length > '-abliterated'.length) {
+    return {
+      stem: core.slice(0, core.length - '-abliterated'.length),
+      tag: 'unfiltered',
+    }
+  }
+
+  if (vendorId === 'claude') {
+    return stripKnownSuffix(core, [
+      { suffix: '-external', tag: 'external' },
+      { suffix: '-kiro', tag: 'kiro' },
+      { suffix: '-max', tag: 'max' },
+    ])
+  }
+
+  if (vendorId === 'gpt') {
+    return stripKnownSuffix(core, [
+      { suffix: '-own-plus', tag: 'own-plus' },
+      { suffix: '-plus-012', tag: 'plus-012' },
+      { suffix: '-plus-007', tag: 'plus-007' },
+      { suffix: '-normal', tag: 'normal' },
+      { suffix: '-plus', tag: 'plus' },
+      { suffix: '-20x', tag: '20x' },
+      { suffix: '-040', tag: '040' },
+    ])
+  }
+
+  if (vendorId === 'gemini') {
+    if (lower.endsWith('-official') && core.length > '-official'.length) {
+      return { stem: core.slice(0, core.length - '-official'.length), tag: 'official' }
+    }
+    // Only strip "-ultra" when a variant/tier already precedes it (e.g. gemini-4-carbon-ultra,
+    // gemini-3.5-flash-ultra), keeping standalone "gemini-4-ultra" intact as "Gemini 4 Ultra".
+    if (/^gemini-[\d.]+-.+-ultra$/i.test(core)) {
+      return { stem: core.slice(0, core.length - '-ultra'.length), tag: 'ultra' }
+    }
+    return { stem: core, tag: null }
+  }
+
+  if (vendorId === 'deepseek') {
+    return stripKnownSuffix(core, [
+      { suffix: '-bailian-1017', tag: '1017' },
+      { suffix: '-1017', tag: '1017' },
+      { suffix: '-max', tag: 'max' },
+    ])
+  }
+
+  if (vendorId === 'kimi' || vendorId === 'zhipu') {
+    return stripKnownSuffix(core, [{ suffix: '-max', tag: 'max' }])
+  }
+
+  if (vendorId === 'grok') {
+    return stripKnownSuffix(core, [{ suffix: '-special', tag: 'special' }])
+  }
+
+  return stripKnownSuffix(core, [
+    { suffix: '-external', tag: 'external' },
+    { suffix: '-kiro', tag: 'kiro' },
+  ])
+}
+
+function formatAtriumCloudStem(stem: string, vendorId: string): string {
+  const clean = stem.trim()
+  if (!clean) return ''
+  if (clean.includes(' ')) return clean
+  if (/^gemini4argon$/i.test(clean)) return 'Gemini 4 Argon'
+
+  const rawTokens = clean.split('-').filter(Boolean)
+  if (rawTokens.length === 0) return clean
+
+  if (vendorId === 'claude') {
+    const tokens = [...rawTokens]
+    if (tokens.length > 2 && /^\d{8}$/.test(tokens[tokens.length - 1]!)) {
+      tokens.pop()
+    }
+    const merged: string[] = []
+    for (let i = 0; i < tokens.length; i++) {
+      const cur = tokens[i]!
+      const next = tokens[i + 1]
+      if (/^\d{1,2}$/.test(cur) && next && /^\d{1,2}$/.test(next)) {
+        merged.push(`${cur}.${next}`)
+        i++
+      } else {
+        merged.push(cur)
+      }
+    }
+    return merged.map(formatModelToken).join(' ')
+  }
+
+  const head = rawTokens[0]!.toLowerCase()
+  if ((head === 'gpt' || head === 'glm') && rawTokens.length >= 2) {
+    const brand = head.toUpperCase()
+    const version = /^4o$/i.test(rawTokens[1]!) ? '4o' : formatModelToken(rawTokens[1]!)
+    const rest = rawTokens.slice(2).map(formatModelToken)
+    return rest.length > 0 ? `${brand}-${version} ${rest.join(' ')}` : `${brand}-${version}`
+  }
+
+  return rawTokens.map(formatModelToken).join(' ')
+}
+
+/**
+ * Formats an Atrium Cloud model ID into its canonical display name and concise channel sub-tag.
+ * Example: "claude-opus-5-5-kiro" -> { displayName: "Claude Opus 5.5", channelTag: "kiro" }
+ */
+export function parseAtriumCloudModel(modelId: string): ParsedModelDisplay {
+  const id = modelId.trim()
+  if (!id) {
+    return { id: '', displayName: '', channelTag: null, channelKey: 'default', isCloudFormatted: false }
+  }
+  const slash = id.lastIndexOf('/')
+  const core = slash >= 0 && slash < id.length - 1 ? id.slice(slash + 1) : id
+  if (core.includes(' ')) {
+    return { id, displayName: core, channelTag: null, channelKey: 'default', isCloudFormatted: true }
+  }
+  const vendor = classifyModelVendor(core)
+  const { stem, tag } = extractAtriumCloudChannel(core, vendor.id)
+  const displayName = formatAtriumCloudStem(stem, vendor.id) || core
+  return {
+    id,
+    displayName,
+    channelTag: tag,
+    channelKey: tag ?? 'default',
+    isCloudFormatted: true,
+  }
+}
+
+export function formatModelForProvider(
+  modelId: string,
+  providerOrCloud?: Pick<ProviderConfig, 'managedBy' | 'baseUrl'> | boolean | null,
+): ParsedModelDisplay {
+  const id = modelId.trim()
+  const isCloud =
+    typeof providerOrCloud === 'boolean' ? providerOrCloud : isAtriumCloudProvider(providerOrCloud)
+  if (isCloud) {
+    return parseAtriumCloudModel(id)
+  }
+  return {
+    id,
+    displayName: id,
+    channelTag: null,
+    channelKey: 'default',
+    isCloudFormatted: false,
+  }
+}
+
+export function formatModelCompactLabel(
+  modelId: string,
+  providerOrCloud?: Pick<ProviderConfig, 'managedBy' | 'baseUrl'> | boolean | null,
+): string {
+  const parsed = formatModelForProvider(modelId, providerOrCloud)
+  if (parsed.isCloudFormatted) return parsed.displayName
+  const slash = parsed.id.lastIndexOf('/')
+  return slash >= 0 && slash < parsed.id.length - 1 ? parsed.id.slice(slash + 1) : parsed.id
+}
+
+const CLOUD_ONLY_MODEL_HINT_RE =
+  /(?:-(?:kiro|own-plus|plus-012|plus-007|20x|040|abliterated(?:-fast)?|bailian-1017|1017|external|official|special)$|^claude-fable-|^gpt-6(?:\.\d+)?-(?:astra|sol)|^gpt-5\.6-(?:sol|terra|luna)|^gemini-4-(?:carbon|hydrogen|helium|neon)|^gemini-3\.[678]-flash|^kimi-k3\.[12]-)/i
+
+export function resolveModelDisplay(
+  modelId: string,
+  providers?: readonly Pick<ProviderConfig, 'id' | 'managedBy' | 'baseUrl' | 'model' | 'models'>[] | null,
+  providerId?: string | null,
+): ParsedModelDisplay {
+  const clean = modelId.trim()
+  if (!clean) {
+    return { id: '', displayName: '', channelTag: null, channelKey: 'default', isCloudFormatted: false }
+  }
+  if (providers && providers.length > 0) {
+    if (providerId) {
+      const exact = providers.find((p) => p.id === providerId)
+      if (exact) return formatModelForProvider(clean, exact)
+    }
+    const cloudProviders = providers.filter((p) => isAtriumCloudProvider(p))
+    if (cloudProviders.length > 0) {
+      const matchedCloud = cloudProviders.some(
+        (p) => p.model.trim() === clean || Boolean(p.models?.some((m) => m.trim() === clean)),
+      )
+      if (matchedCloud || CLOUD_ONLY_MODEL_HINT_RE.test(clean)) {
+        return parseAtriumCloudModel(clean)
+      }
+    }
+  }
+  return formatModelForProvider(clean, false)
+}
+
+export function matchesModelQuery(
+  modelId: string,
+  rawQuery: string,
+  opts?: { isCloud?: boolean; extra?: readonly (string | undefined | null)[] },
+): boolean {
+  const q = rawQuery.trim().toLowerCase()
+  if (!q) return true
+  const parsed = formatModelForProvider(modelId, Boolean(opts?.isCloud))
+  const haystack = [
+    parsed.id,
+    parsed.displayName,
+    parsed.channelTag ?? '',
+    ...(opts?.extra ?? []),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+  if (haystack.includes(q)) return true
+  const tokens = q.split(/\s+/).filter(Boolean)
+  return tokens.length > 1 && tokens.every((tok) => haystack.includes(tok))
+}
+
+export function summarizeVendorChannels(
+  models: readonly string[],
+  isCloud: boolean,
+): VendorChannelSummary {
+  const clean = models.map((m) => m.trim()).filter(Boolean)
+  if (!isCloud) {
+    return {
+      subgroups: clean.length > 0 ? [{ key: 'default', tag: null, models: clean }] : [],
+      tags: [],
+      hasMultipleChannels: false,
+    }
+  }
+  const byKey = new Map<string, ModelChannelSubgroup>()
+  for (const m of clean) {
+    const parsed = parseAtriumCloudModel(m)
+    let sg = byKey.get(parsed.channelKey)
+    if (!sg) {
+      sg = { key: parsed.channelKey, tag: parsed.channelTag, models: [] }
+      byKey.set(parsed.channelKey, sg)
+    }
+    sg.models.push(m)
+  }
+  const subgroups = [...byKey.values()].sort((a, b) => {
+    const pa = CHANNEL_TAG_PRIORITY.get(a.key) ?? 999
+    const pb = CHANNEL_TAG_PRIORITY.get(b.key) ?? 999
+    return pa - pb
+  })
+  const tags = subgroups.map((sg) => sg.tag).filter((t): t is string => Boolean(t))
+  return {
+    subgroups,
+    tags,
+    hasMultipleChannels: subgroups.length > 1,
+  }
 }

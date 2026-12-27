@@ -65,7 +65,7 @@ export function resolveAgentModelDisplay(
   agent: PlatformAgentProfile,
   fallbackLabel: string,
   overrideRaw?: string,
-): { label: string; full: string; isOverride: boolean } {
+): { label: string; full: string; channelTag?: string; isOverride: boolean } {
   const raw = (overrideRaw || agent.modelOverride || agent.defaultModel || '').trim()
   const isOverride = Boolean(agent.modelOverride && (!overrideRaw || overrideRaw === agent.modelOverride))
   if (!raw) {
@@ -80,9 +80,12 @@ export function resolveAgentModelDisplay(
         (m.id === raw || (m.label && m.label.trim().toLowerCase() === lower)),
     ) ?? list.find((m) => m.id === raw || (m.label && m.label.trim().toLowerCase() === lower))
   const resolvedLabel = matched?.label?.trim() || raw
+  const channelTag =
+    agent.kind === 'atrium' && matched?.label && matched.label.trim() !== matched.id ? matched.hint?.trim() : undefined
   return {
     label: resolvedLabel,
     full: matched?.label && matched.label !== matched.id ? `${matched.label} (${matched.id})` : resolvedLabel,
+    channelTag: channelTag || undefined,
     isOverride,
   }
 }
@@ -234,9 +237,16 @@ export function PlatformModelPicker({
     return [...map.entries()].map(([key, options]) => ({ key, label: key, options }))
   }, [agent.kind, useAccordionVendors, filteredModels])
 
-  const defaultOptionLabel = agent.defaultModel
-    ? ft('platform.modelDefaultOption', { model: agent.defaultModel })
-    : ft('platform.modelDefaultGeneric')
+  const defaultOptionLabel = useMemo(() => {
+    if (!agent.defaultModel) return ft('platform.modelDefaultGeneric')
+    const matched = models.find((m) => m.id === agent.defaultModel)
+    const label = matched?.label?.trim()
+      ? agent.kind === 'atrium' && matched.hint
+        ? `${matched.label.trim()} (${matched.hint})`
+        : matched.label.trim()
+      : agent.defaultModel
+    return ft('platform.modelDefaultOption', { model: label })
+  }, [agent.defaultModel, agent.kind, models, ft])
 
   const showDefaultRow = useMemo(() => {
     if (!q) return true
@@ -411,8 +421,10 @@ export function PlatformModelPicker({
       agent.defaultModel && optionMatchesValue(opt, agent.defaultModel),
     )
     const primary = opt.label?.trim() || opt.id
-    const secondary =
-      opt.label && opt.label.trim() !== opt.id
+    const isAtriumCloudFormatted = Boolean(agent.kind === 'atrium' && opt.label && opt.label.trim() !== opt.id)
+    const secondary = isAtriumCloudFormatted
+      ? undefined
+      : opt.label && opt.label.trim() !== opt.id
         ? opt.hint && opt.group === 'Aliases'
           ? `${opt.id} ${opt.hint}`
           : opt.id
@@ -424,7 +436,7 @@ export function PlatformModelPicker({
         key={`${keyPrefix}${opt.providerId ?? ''}:${opt.id}`}
         type="button"
         className={`orch-picker-option platform-model-option${selected ? ' active' : ''}`}
-        title={secondary ? `${primary} (${secondary})` : primary}
+        title={isAtriumCloudFormatted ? `${primary} (${opt.id})` : secondary ? `${primary} (${secondary})` : primary}
         onClick={() =>
           commitSelection({
             model: opt.id,
@@ -435,7 +447,7 @@ export function PlatformModelPicker({
       >
         <span className="orch-picker-dot" aria-hidden />
         <span className="platform-model-opt-main">
-          <span className="orch-picker-model">{primary}</span>
+          <span className={`orch-picker-model${isAtriumCloudFormatted ? ' is-formatted' : ''}`}>{primary}</span>
           {secondary && <span className="platform-model-opt-sub">{secondary}</span>}
         </span>
         {isLocalDefault && (
@@ -465,6 +477,7 @@ export function PlatformModelPicker({
         >
           <Cpu size={10} aria-hidden />
           <span className="platform-model-pill-text">{conciseModelBadge(display.label)}</span>
+          {display.channelTag && <span className="model-channel-tag">{display.channelTag}</span>}
           {agent.supportsReasoningEffort && effectiveEffort !== 'auto' && (
             <EffortMeter level={effectiveEffort} size="sm" className="platform-pill-effort" />
           )}
@@ -488,6 +501,7 @@ export function PlatformModelPicker({
           }}
         >
           <span>{conciseModelBadge(display.label)}</span>
+          {display.channelTag && <span className="model-channel-tag">{display.channelTag}</span>}
           {agent.supportsReasoningEffort && effectiveEffort !== 'auto' && (
             <EffortMeter level={effectiveEffort} size="sm" className="platform-pill-effort" />
           )}
@@ -510,6 +524,7 @@ export function PlatformModelPicker({
           >
             <span className="studio-select-value">
               <span className="studio-select-value-label">{display.label}</span>
+              {display.channelTag && <span className="model-channel-tag">{display.channelTag}</span>}
               <span className="studio-select-value-badge">
                 {display.isOverride ? ft('platform.modelOverrideBadge') : ft('platform.modelDefaultBadge')}
               </span>
@@ -662,7 +677,7 @@ export function PlatformModelPicker({
                         <span className="model-group-right">
                           {providerHasSelected && !isGroupOpen && agent.modelOverride && (
                             <span className="model-group-active" title={agent.modelOverride}>
-                              {shortModelLabel(agent.modelOverride)}
+                              {conciseModelBadge(display.label)}
                             </span>
                           )}
                           <span className="model-group-count">{pb.totalCount}</span>
@@ -680,6 +695,25 @@ export function PlatformModelPicker({
                                   optionMatchesValue(opt, agent.modelOverride, agent.modelProviderOverride),
                                 ),
                             )
+                            const isCloudVendor = vb.options.some(
+                              (opt) => Boolean(opt.label && opt.label.trim() !== opt.id),
+                            )
+                            const channelGroups = (() => {
+                              if (!isCloudVendor) return [] as Array<{ key: string; tag: string | null; options: PlatformModelOption[] }>
+                              const byKey = new Map<string, { key: string; tag: string | null; options: PlatformModelOption[] }>()
+                              for (const opt of vb.options) {
+                                const tag = opt.hint?.trim() || null
+                                const key = tag ?? 'default'
+                                let entry = byKey.get(key)
+                                if (!entry) {
+                                  entry = { key, tag, options: [] }
+                                  byKey.set(key, entry)
+                                }
+                                entry.options.push(opt)
+                              }
+                              return [...byKey.values()]
+                            })()
+                            const vbTags = channelGroups.map((g) => g.tag).filter((t): t is string => Boolean(t))
                             return (
                               <div key={vb.id} className="model-subgroup">
                                 <button
@@ -701,6 +735,18 @@ export function PlatformModelPicker({
                                     )}
                                     <Tile name={vb.tileName} />
                                     <span>{vb.label}</span>
+                                    {vbTags.length > 0 && (
+                                      <span className="model-vendor-tags">
+                                        {vbTags.slice(0, 2).map((tag) => (
+                                          <span key={tag} className="model-channel-tag">
+                                            {tag}
+                                          </span>
+                                        ))}
+                                        {vbTags.length > 2 && (
+                                          <span className="model-channel-tag is-more">+{vbTags.length - 2}</span>
+                                        )}
+                                      </span>
+                                    )}
                                   </span>
                                   <span className="model-group-right">
                                     <span className="model-group-count">{vb.options.length}</span>
@@ -708,7 +754,19 @@ export function PlatformModelPicker({
                                 </button>
                                 {isSubOpen && (
                                   <div className="model-subgroup-items">
-                                    {vb.options.map((opt) => renderModelOptionRow(opt, pb.providerId))}
+                                    {channelGroups.length > 1
+                                      ? channelGroups.map((cg) => (
+                                          <div key={cg.key} className="model-channel-group">
+                                            <div className="model-channel-subhead">
+                                              <span className={`model-channel-tag${cg.tag ? '' : ' is-default'}`}>
+                                                {cg.tag ?? ft('modelChannel.standard')}
+                                              </span>
+                                              <span className="model-channel-subcount">{cg.options.length}</span>
+                                            </div>
+                                            {cg.options.map((opt) => renderModelOptionRow(opt, pb.providerId))}
+                                          </div>
+                                        ))
+                                      : vb.options.map((opt) => renderModelOptionRow(opt, pb.providerId))}
                                   </div>
                                 )}
                               </div>

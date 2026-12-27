@@ -6696,6 +6696,9 @@ html[data-skydive-window='1'] #root {
 }
 
 .live-model-vendor-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   padding: 3px 10px 2px;
   font-size: 10px;
   font-weight: 600;
@@ -6764,6 +6767,11 @@ html[data-skydive-window='1'] #root {
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+.live-model-item-id.is-formatted {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .live-model-check {
