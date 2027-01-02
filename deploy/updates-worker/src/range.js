@@ -751,6 +751,10 @@ export async function handleUpdateRequest(request, store, options = {}) {
     }
 
     if (isLatestManifestFilename(filename)) {
+      // KV is the release publisher's source of truth. Read its manifest metadata
+      // before consulting GitHub so a freshly published KV release is not hidden
+      // behind an older GitHub Release or the GitHub API cache.
+      const kvMeta = store ? await store.getJson(`meta:${platform}:${filename}`) : null
       const releasesResult = await fetchPublishedReleases(cleanRepo, store, fetchImpl, githubToken)
       if (releasesResult.ok) {
         if (releasesResult.releases.length > 0) {
@@ -758,7 +762,14 @@ export async function handleUpdateRequest(request, store, options = {}) {
         }
         const match = findHighestReleaseForManifest(releasesResult.releases, filename, cleanRepo)
         if (!match && releasesResult.releases.length > 0) {
+          if (kvMeta) {
+            return serveFromKv(request, method, filename, kvMeta, store, platform)
+          }
           return new Response('Not Found', { status: 404 })
+        }
+        const kvVersion = typeof kvMeta?.version === 'string' ? kvMeta.version : null
+        if (kvMeta && (!match || (kvVersion && compareSemver(kvVersion, match.version) >= 0))) {
+          return serveFromKv(request, method, filename, kvMeta, store, platform)
         }
         if (match) {
           try {

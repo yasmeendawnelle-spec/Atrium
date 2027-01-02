@@ -563,3 +563,47 @@ test('Worker resolves highest SemVer release per platform, skips drafts/prerelea
   assert.deepEqual(healthJson.platforms, { win: '1.0.0', linux: '1.0.1', mac: null })
   assert.equal(apiCalls, 1)
 })
+
+test('Worker serves a newer KV-published manifest when GitHub still reports an older release', async () => {
+  const kvYml = 'version: 1.3.4\npath: Atrium-Setup-1.3.4.exe\n'
+  const store = createMockStore({
+    'meta:win:latest.yml': JSON.stringify({
+      kind: 'inline',
+      contentType: 'text/yaml; charset=utf-8',
+      size: Buffer.byteLength(kvYml),
+      version: '1.3.4',
+    }),
+    'blob:win:latest.yml': kvYml,
+  })
+
+  const mockFetch = async (url: string) => {
+    if (url === 'https://api.github.com/repos/yasmeendawnelle-spec/Atrium/releases?per_page=25') {
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: 'v1.3.3',
+            draft: false,
+            prerelease: false,
+            published_at: '2026-12-31T00:00:00Z',
+            body: 'Previous release',
+            assets: [{
+              name: 'latest.yml',
+              browser_download_url: 'https://github.com/yasmeendawnelle-spec/Atrium/releases/download/v1.3.3/latest.yml',
+            }],
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+    throw new Error(`Unexpected upstream request: ${url}`)
+  }
+
+  const response = await handleUpdateRequest(
+    new Request('https://updates.rpulse.top/win/latest.yml'),
+    store,
+    { githubRepo: 'yasmeendawnelle-spec/Atrium', fetchImpl: mockFetch },
+  )
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('x-atrium-source'), 'kv')
+  assert.equal(await response.text(), kvYml)
+})
