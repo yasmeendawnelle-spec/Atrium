@@ -1437,7 +1437,7 @@ public static class AtriumDesktopHost {
           q.Enqueue(new KeyValuePair<AutomationElement, int>(root, 0));
           HashSet<string> seen = new HashSet<string>();
           int visited = 0;
-          while (q.Count > 0 && visited < 500 && sw.ElapsedMilliseconds < 260) {
+          while (q.Count > 0 && visited < 500 && sw.ElapsedMilliseconds < 700) {
             int curCount;
             lock (listLock) { curCount = outList.Count; }
             if (curCount >= limit) break;
@@ -1489,12 +1489,12 @@ public static class AtriumDesktopHost {
                   }
                 }
               }
-              if (depth < 12 && sw.ElapsedMilliseconds < 260 && (depth == 0 || !IsLeafUiControlType(ct))) {
+              if (depth < 12 && sw.ElapsedMilliseconds < 700 && (depth == 0 || !IsLeafUiControlType(ct))) {
                 AutomationElement expanded = depth == 0 ? el : el.GetUpdatedCache(cr);
                 AutomationElementCollection children = expanded != null ? expanded.CachedChildren : null;
                 if (children != null) {
                   int childLimit = Math.Min(children.Count, 80);
-                  for (int ci = 0; ci < childLimit && sw.ElapsedMilliseconds < 260; ci++) {
+                  for (int ci = 0; ci < childLimit && sw.ElapsedMilliseconds < 700; ci++) {
                     q.Enqueue(new KeyValuePair<AutomationElement, int>(children[ci], depth + 1));
                   }
                 }
@@ -1510,7 +1510,7 @@ public static class AtriumDesktopHost {
     });
     t.IsBackground = true;
     t.Start();
-    t.Join(350);
+    t.Join(800);
 
     AtriumElementInfo[] snapshot;
     lock (listLock) {

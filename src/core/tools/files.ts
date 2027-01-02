@@ -98,8 +98,12 @@ export async function runReadTool(
   workspace: string,
   name: string,
   input: Record<string, unknown>,
-  opts?: { extraReadDirs?: string[] },
+  opts?: { extraReadDirs?: string[]; extraReadFiles?: string[] },
 ): Promise<FileToolResult> {
+  if (name === 'read_file' && opts?.extraReadFiles?.length) {
+    const attached = await tryReadAttachedFile(str(input, 'path'), input, opts.extraReadFiles)
+    if (attached !== null) return { output: attached, isError: false }
+  }
   if (name === 'read_file' && opts?.extraReadDirs?.length) {
     const extra = await tryReadFromExtraDirs(str(input, 'path'), input, opts.extraReadDirs)
     if (extra !== null) {
@@ -133,6 +137,38 @@ export async function runReadTool(
   } catch (err) {
     return { output: err instanceof WorkspaceError ? err.message : (err as Error).message, isError: true }
   }
+}
+
+async function tryReadAttachedFile(
+  requested: string,
+  input: Record<string, unknown>,
+  extraReadFiles: string[],
+): Promise<string | null> {
+  const clean = requested.trim()
+  if (!clean || !isAbsolute(clean)) return null
+  let realFile: string
+  try {
+    realFile = await realpath(clean)
+  } catch {
+    return null
+  }
+  const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p)
+  const allowed = await Promise.any(
+    extraReadFiles.map(async (candidate) => {
+      const realCandidate = await realpath(candidate)
+      if (norm(realCandidate) !== norm(realFile)) throw new Error('not the selected file')
+      return true
+    }),
+  ).catch(() => false)
+  if (!allowed) return null
+  const info = await stat(realFile)
+  if (!info.isFile()) return null
+  const loaded = await loadReadableContent(realFile, info.size, 5_000_000)
+  const all = loaded.text.split(/\r?\n/)
+  const offset = Math.max(1, Number(input.offset) || 1)
+  const limit = Math.min(all.length, Number(input.limit) || all.length)
+  const slice = all.slice(offset - 1, offset - 1 + limit).join('\n')
+  return slice.length > READ_LIMIT ? `${slice.slice(0, READ_LIMIT)}\n… truncated` : slice
 }
 
 async function tryReadFromExtraDirs(

@@ -8,7 +8,7 @@ import type { CoreEvent, CoreMethods } from '../shared/ipc.ts'
 import { derivePlanFromMessages } from '../shared/plan.ts'
 import { resolveConversationTarget } from '../shared/orchestrator.ts'
 import { DEFAULT_SKYDIVE_SHORTCUT, inferAppLiveHints, parseInstantLiveCommand } from '../shared/skydive.ts'
-import type { DocumentAttachment, ImageAttachment, ProviderConfig, ProviderDraft } from '../shared/types.ts'
+import type { DocumentAttachment, FileAttachment, ImageAttachment, ProviderConfig, ProviderDraft } from '../shared/types.ts'
 import { bindSecrets, type HostCall } from './secrets.ts'
 import { RelayPulseAccountManager } from './account.ts'
 import { systemPrompt } from './prompt.ts'
@@ -1007,17 +1007,17 @@ async function main(): Promise<void> {
       }
       return res
     },
-    'agent.send': async (conversationId, text, images, documents) => {
+    'agent.send': async (conversationId, text, images, documents, files) => {
       requireAccount()
       await syncRelayPulseForConversation(conversationId)
-      return send(chats, agent, conversationId, text, images, documents)
+      return send(chats, agent, conversationId, text, images, documents, files)
     },
-    'agent.enqueue': async (conversationId, text, images, documents) => {
+    'agent.enqueue': async (conversationId, text, images, documents, files) => {
       requireAccount()
       await syncRelayPulseForConversation(conversationId)
       const conversation = await chats.get(conversationId)
       if (!conversation) throw new Error(`No chat with id "${conversationId}".`)
-      return agent.enqueue(conversation, text, images, documents)
+      return agent.enqueue(conversation, text, images, documents, undefined, files)
     },
     'agent.cancelQueued': (conversationId, queuedId) => agent.cancelQueued(conversationId, queuedId),
     'agent.steerQueued': async (conversationId, queuedId) => {
@@ -1781,13 +1781,14 @@ async function send(
   text: string,
   images?: ImageAttachment[],
   documents?: DocumentAttachment[],
+  files?: FileAttachment[],
 ): Promise<void> {
   const conversation = await chats.get(conversationId)
   if (!conversation) throw new Error(`No chat with id "${conversationId}".`)
   if (agent.busy(conversationId)) throw new Error('This chat is already working on something.')
   // Runs in the background; progress arrives as events. This resolves once
   // the turn has been accepted, not when it finishes.
-  void agent.run(conversation, text, images, documents).catch((err) => {
+  void agent.run(conversation, text, images, documents, undefined, files).catch((err) => {
     process.stderr.write(`agent run failed: ${errorText(err)}\n`)
   })
 }

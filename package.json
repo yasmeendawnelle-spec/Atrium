@@ -63,7 +63,7 @@
     "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^6.3.0",
     "electron": "^45.3.0",
-    "electron-builder": "^26.18.0",
+    "electron-builder": "^26.18.1",
     "electron-vite": "^6.0.0",
     "i18next": "^27.1.1",
     "lucide-react": "^1.72.0",
@@ -76,5 +76,17 @@
     "rolldown": "^1.2.19",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "dompurify": "3.5.3",
+    "hono": "4.13.28",
+    "js-yaml": "4.3.3",
+    "electron-updater": {
+      "semver": "7.8.6"
+    },
+    "minimatch": "11.0.33",
+    "semver": "7.8.6",
+    "tar": "8.2.5"
   }
 }

@@ -18,6 +18,7 @@ import {
   type CustomAgentInfo,
   type DesktopSnapshot,
   type DocumentAttachment,
+  type FileAttachment,
   type ExecMode,
   type ImageAttachment,
   type Message,
@@ -129,6 +130,12 @@ const ORCHESTRATOR_MIN_ROUNDS = 50
 const OUTPUT_LIMIT = 30_000
 const READ_ONLY_FILE_TOOLS = new Set(['list_dir', 'read_file', 'search'])
 const READ_ONLY_WEB_TOOLS = new Set(['web_search', 'web_fetch'])
+
+function attachedFilePaths(conversation: Conversation): string[] {
+  return conversation.messages.flatMap((message) =>
+    message.role === 'user' ? (message.files ?? []).map((file: FileAttachment) => file.path) : [],
+  )
+}
 
 const MCP_LIST_RESOURCES_TOOL: ToolDef = {
   name: 'mcp_list_resources',
@@ -825,18 +832,18 @@ export class AgentLoop {
     conversation: Conversation,
     text: string,
     images?: ImageAttachment[],
-    opts?: { skydiveMode?: SkydiveMode; turnContext?: string },
+    opts?: { skydiveMode?: SkydiveMode; turnContext?: string; files?: FileAttachment[] },
   ): { steered: boolean } {
     if (opts?.skydiveMode) {
       this.setSkydiveMode(conversation.id, opts.skydiveMode)
     }
     const cleanText = text.trim()
-    if (!cleanText && !images?.length) return { steered: false }
+    if (!cleanText && !images?.length && !opts?.files?.length) return { steered: false }
     if (!this.running.has(conversation.id)) {
-      void this.run(conversation, cleanText, images, undefined, opts?.turnContext)
+      void this.run(conversation, cleanText, images, undefined, opts?.turnContext, opts?.files)
       return { steered: false }
     }
-    const items = this.enqueue(conversation, cleanText, images, undefined, opts?.turnContext)
+    const items = this.enqueue(conversation, cleanText, images, undefined, opts?.turnContext, opts?.files)
     const added = items[items.length - 1]
     if (added) {
       this.steerQueued(conversation, added.id)
@@ -850,13 +857,14 @@ export class AgentLoop {
     images?: ImageAttachment[],
     documents?: DocumentAttachment[],
     turnContext?: string,
+    files?: FileAttachment[],
   ): QueuedMessage[] {
     const cleanText = text.trim()
-    if (!cleanText && !images?.length && !documents?.length) {
+    if (!cleanText && !images?.length && !documents?.length && !files?.length) {
       return this.queuedFor(conversation.id)
     }
     if (!this.running.has(conversation.id)) {
-      void this.run(conversation, cleanText, images, documents, turnContext)
+      void this.run(conversation, cleanText, images, documents, turnContext, files)
       return this.queuedFor(conversation.id)
     }
     const item: QueuedMessage = {
@@ -864,6 +872,7 @@ export class AgentLoop {
       text: cleanText,
       ...(images?.length ? { images } : {}),
       ...(documents?.length ? { documents } : {}),
+      ...(files?.length ? { files } : {}),
       ...(turnContext?.trim() ? { turnContext: turnContext.trim() } : {}),
       createdAt: Date.now(),
     }
@@ -927,6 +936,7 @@ export class AgentLoop {
         text: item.text,
         ...(item.images?.length ? { images: item.images } : {}),
         ...(item.documents?.length ? { documents: item.documents } : {}),
+        ...(item.files?.length ? { files: item.files } : {}),
         ...(item.turnContext ? { turnContext: item.turnContext } : {}),
       }
       conversation.messages.push(msg)
@@ -944,7 +954,7 @@ export class AgentLoop {
       const next = cur.shift()!
       if (cur.length === 0) this.queues.delete(conversation.id)
       this.deps.emit({ type: 'queue_sync', conversationId: conversation.id, items: [...(this.queues.get(conversation.id) ?? [])] })
-      void this.run(conversation, next.text, next.images, next.documents, next.turnContext)
+      void this.run(conversation, next.text, next.images, next.documents, next.turnContext, next.files)
     })
   }
 
@@ -981,7 +991,7 @@ export class AgentLoop {
   private async executeTurnLoop(
     conversation: Conversation,
     action:
-      | { kind: 'send'; text: string; images?: ImageAttachment[]; documents?: DocumentAttachment[]; turnContext?: string }
+      | { kind: 'send'; text: string; images?: ImageAttachment[]; documents?: DocumentAttachment[]; files?: FileAttachment[]; turnContext?: string }
       | { kind: 'regenerate' },
   ): Promise<void> {
     const controller = new AbortController()
@@ -1041,9 +1051,10 @@ export class AgentLoop {
     images?: ImageAttachment[],
     documents?: DocumentAttachment[],
     turnContext?: string,
+    files?: FileAttachment[],
   ): Promise<void> {
     if (this.running.has(conversation.id)) throw new Error('This chat is already working on something.')
-    await this.executeTurnLoop(conversation, { kind: 'send', text, images, documents, turnContext })
+    await this.executeTurnLoop(conversation, { kind: 'send', text, images, documents, files, turnContext })
   }
 
   async regenerate(conversation: Conversation): Promise<void> {
@@ -1264,7 +1275,7 @@ export class AgentLoop {
   private async turn(
     conversation: Conversation,
     action:
-      | { kind: 'send'; text: string; images?: ImageAttachment[]; documents?: DocumentAttachment[]; turnContext?: string }
+      | { kind: 'send'; text: string; images?: ImageAttachment[]; documents?: DocumentAttachment[]; files?: FileAttachment[]; turnContext?: string }
       | { kind: 'regenerate' },
     signal: AbortSignal,
   ): Promise<'done' | 'aborted' | 'max_rounds' | 'truncated'> {
@@ -1328,6 +1339,7 @@ export class AgentLoop {
         text: action.text,
         ...(action.images?.length ? { images: action.images } : {}),
         ...(action.documents?.length ? { documents: action.documents } : {}),
+        ...(action.files?.length ? { files: action.files } : {}),
         ...(mergedTurnContext ? { turnContext: mergedTurnContext } : {}),
       }
       conversation.messages.push(userMessage)
@@ -2365,11 +2377,19 @@ export class AgentLoop {
     if (call.name === 'run_subagent') {
       return this.executeSubagent(conversation, call, workspace, signal, mode, turnIndex, turnCustomAgents)
     }
+    const attachedFiles = attachedFilePaths(conversation)
+    if (!workspace && call.name === 'read_file' && attachedFiles.length > 0) {
+      return runReadTool(attachedFiles[0]!, call.name, call.input, { extraReadFiles: attachedFiles })
+    }
     if (!workspace) {
       return { output: 'No workspace folder is set. Ask the user to pick one in Settings.', isError: true }
     }
     const extraReadDirs = this.deps.dataDir ? [toolSpillDir(this.deps.dataDir)] : undefined
-    return runReadTool(workspace, call.name, call.input, extraReadDirs ? { extraReadDirs } : undefined)
+    const extraReadFiles = attachedFiles
+    return runReadTool(workspace, call.name, call.input, {
+      ...(extraReadDirs ? { extraReadDirs } : {}),
+      ...(extraReadFiles.length ? { extraReadFiles } : {}),
+    })
   }
 
   private isWorkspaceTrustedForHooks(workspace: string | undefined, conversation?: Conversation): boolean {
@@ -3098,7 +3118,13 @@ export class AgentLoop {
       }
       if (FILE_TOOLS.some((t) => t.name === call.name)) {
         const extraReadDirs = this.deps.dataDir ? [toolSpillDir(this.deps.dataDir)] : undefined
-        return runReadTool(workspace!, call.name, call.input, extraReadDirs ? { extraReadDirs } : undefined)
+        const extraReadFiles = attachedFilePaths(conversation)
+        const readWorkspace = workspace ?? (call.name === 'read_file' ? extraReadFiles[0] : undefined)
+        if (!readWorkspace) return { output: 'No workspace folder is set. Ask the user to pick one in Settings.', isError: true }
+        return runReadTool(readWorkspace, call.name, call.input, {
+          ...(extraReadDirs ? { extraReadDirs } : {}),
+          ...(extraReadFiles.length ? { extraReadFiles } : {}),
+        })
       }
       if (serverId) {
         this.activateMcpToolForConversation(conversation.id, call.name)
@@ -3601,7 +3627,8 @@ function formatForSummary(messages: Message[]): string {
     if (m.role === 'user') {
       const imgs = m.images?.length ? ` [+${m.images.length} image(s)]` : ''
       const docs = m.documents?.length ? ` [+${m.documents.length} doc(s): ${m.documents.map((d) => d.name).join(', ')}]` : ''
-      lines.push(`USER${imgs}${docs}: ${m.text.slice(0, 2000)}`)
+      const files = m.files?.length ? ` [+${m.files.length} file(s): ${m.files.map((f) => f.relativePath ?? f.path).join(', ')}]` : ''
+      lines.push(`USER${imgs}${docs}${files}: ${m.text.slice(0, 2000)}`)
     } else if (m.role === 'assistant') {
       const calls = m.toolCalls.map((c) => `${c.name}(${JSON.stringify(c.input).slice(0, 120)})`).join(', ')
       if (m.text.trim()) lines.push(`ASSISTANT: ${m.text.slice(0, 2000)}`)

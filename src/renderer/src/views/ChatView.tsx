@@ -31,6 +31,7 @@ import {
   type CodeReviewResult,
   type DiffReviewComment,
   type DocumentAttachment,
+  type FileAttachment,
   type GitHubPrStatus,
   type GitRepoStatus,
   type ImageAttachment,
@@ -1247,6 +1248,7 @@ export function ChatView() {
       images: [...cur.images, ...(item.images ?? [])].slice(0, 6),
       externalFiles: [
         ...cur.externalFiles,
+        ...(item.files ?? []).map((file) => ({ ...file, content: undefined })),
         ...(item.documents ?? []).map((doc) => ({
           id: doc.id,
           name: doc.name,
@@ -1262,6 +1264,15 @@ export function ChatView() {
         })),
       ].slice(0, 6),
     }))
+  }
+
+  const openAttachedFile = async (file: FileAttachment) => {
+    try {
+      const absolute = /^[A-Za-z]:[\\/]/.test(file.path) || file.path.startsWith('/')
+      await shell.openPath(file.path, !absolute && file.relativePath ? workspace : undefined)
+    } catch (err) {
+      toast(errorMessage(err), 'error')
+    }
   }
 
   const makeComposer = (direction: 'up' | 'down') => (
@@ -1381,9 +1392,9 @@ export function ChatView() {
           <ModelPicker direction={direction} />
         </>
       }
-      onSend={(text, images, documents: DocumentAttachment[]) => {
+      onSend={(text, images, files: FileAttachment[], documents: DocumentAttachment[]) => {
         const btwMatch = /^\/btw(?:\s+([\s\S]+))?$/i.exec(text.trim())
-        if (btwMatch && images.length === 0 && documents.length === 0) {
+        if (btwMatch && images.length === 0 && files.length === 0 && documents.length === 0) {
           const q = (btwMatch[1] ?? '').trim()
           if (!q) {
             toast(ft('btw.hint'))
@@ -1398,7 +1409,7 @@ export function ChatView() {
           return
         }
         updateDraft(chatId, () => EMPTY_DRAFT)
-        void sendMessage(text, images, documents)
+        void sendMessage(text, images, documents, files)
       }}
       onSlashCommand={(action) => void handleSlash(action)}
       onStop={() => chatId && void stopChat(chatId)}
@@ -1586,10 +1597,11 @@ export function ChatView() {
     const target = conversation.messages[messageIndex]
     const imgs = target?.role === 'user' ? target.images : undefined
     const docs = target?.role === 'user' ? target.documents : undefined
+    const files = target?.role === 'user' ? target.files : undefined
     const ok = await rewindChatTurn(chatId, messageIndex, false)
     if (!ok) return
     updateDraft(chatId, (cur) => ({ ...cur, text: '' }))
-    await sendMessage(nextText, imgs, docs)
+    await sendMessage(nextText, imgs, docs, files)
   }
 
   const handleMergeWorktree = async (opts: { commitMessage?: string; cleanupWorktree: boolean }): Promise<boolean> => {
@@ -2250,6 +2262,7 @@ export function ChatView() {
               searchQuery={searchOpen ? chatSearch : undefined}
               activeSearchMatchIndex={searchOpen ? activeSearchMatchIdx : null}
               onOpenArtifact={openArtifactCanvas}
+              onOpenFile={(file) => void openAttachedFile(file)}
               onRegenerate={chatId && !live.busy ? handleListRegenerate : undefined}
               onEditUser={chatId && !live.busy ? handleListEditUser : undefined}
               onContinue={!live.busy ? handleListContinue : undefined}

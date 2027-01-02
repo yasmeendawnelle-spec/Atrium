@@ -36,6 +36,7 @@ import type {
   DesktopSnapshot,
   DesktopWindowInput,
   DocumentAttachment,
+  FileAttachment,
   ExternalSessionImportTarget,
   ExternalSessionScanResult,
   GitCommitResult,
@@ -224,8 +225,20 @@ export interface CoreMethods {
     items: ExternalSessionImportTarget[],
     opts?: { workspaceOverride?: string; overwriteExisting?: boolean },
   ) => SessionImportResult
-  'agent.send': (conversationId: string, text: string, images?: ImageAttachment[], documents?: DocumentAttachment[]) => void
-  'agent.enqueue': (conversationId: string, text: string, images?: ImageAttachment[], documents?: DocumentAttachment[]) => QueuedMessage[]
+  'agent.send': (
+    conversationId: string,
+    text: string,
+    images?: ImageAttachment[],
+    documents?: DocumentAttachment[],
+    files?: FileAttachment[],
+  ) => void
+  'agent.enqueue': (
+    conversationId: string,
+    text: string,
+    images?: ImageAttachment[],
+    documents?: DocumentAttachment[],
+    files?: FileAttachment[],
+  ) => QueuedMessage[]
   'agent.cancelQueued': (conversationId: string, queuedId: string) => QueuedMessage[]
   'agent.steerQueued': (conversationId: string, queuedId: string) => void
   'agent.queueList': (conversationId: string) => QueuedMessage[]
@@ -756,6 +769,7 @@ export interface ShellMethods {
   'app.pickFiles': (workspace?: string) => PickedFileResult[]
   'app.inspectFiles': (paths: string[], workspace?: string) => PickedFileResult[]
   'app.openExternal': (url: string) => void
+  'app.openPath': (targetPath: string, workspace?: string) => void
   'app.revealPath': (targetPath: string, workspace?: string) => void
   'app.openInEditor': (targetPath: string, workspace?: string) => { editor: string }
   'app.stageArtifact': (html: string) => string
@@ -799,6 +813,7 @@ export interface AtriumApi {
     pickFiles: ShellMethods['app.pickFiles']
     inspectFiles: ShellMethods['app.inspectFiles']
     openExternal: ShellMethods['app.openExternal']
+    openPath: ShellMethods['app.openPath']
     revealPath: ShellMethods['app.revealPath']
     openInEditor: ShellMethods['app.openInEditor']
     stageArtifact: ShellMethods['app.stageArtifact']

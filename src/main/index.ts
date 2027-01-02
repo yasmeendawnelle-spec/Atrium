@@ -24,9 +24,7 @@ import {
 } from 'electron'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { open, stat } from 'node:fs/promises'
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
-import { classifyDocumentExt, extractDocument, MAX_DOCUMENT_BYTES } from '../core/tools/documents.ts'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { RpcPeer } from '../shared/rpc.ts'
 import { defaultBrowserModeForLocale } from '../shared/browserUrl.ts'
 import type { PickedFileResult } from '../shared/types.ts'
@@ -41,6 +39,7 @@ import { SecretStore } from './secrets.ts'
 import { prepareScreenshots, runScreenshots } from './screenshots.ts'
 import { SkydiveController } from './skydive.ts'
 import { AppUpdaterController, loadElectronAutoUpdater } from './updater.ts'
+import { inspectLocalFiles } from './fileInspector.ts'
 
 const isDev = Boolean(process.env.ELECTRON_RENDERER_URL)
 let core: UtilityProcess | null = null
@@ -847,157 +846,6 @@ ipcMain.handle('app.pickFolder', async (event) => {
   return result.canceled ? null : (result.filePaths[0] ?? null)
 })
 
-const PICKED_IMAGE_MIMES: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.bmp': 'image/bmp',
-}
-const MAX_PICKED_IMAGE_BYTES = 12 * 1024 * 1024
-const MAX_PICKED_TEXT_BYTES = 120 * 1024
-
-async function readFileBounded(filePath: string, maxBytes: number): Promise<Buffer> {
-  if (maxBytes <= 0) return Buffer.alloc(0)
-  const fh = await open(filePath, 'r')
-  try {
-    const buf = Buffer.allocUnsafe(maxBytes)
-    let offset = 0
-    while (offset < maxBytes) {
-      const { bytesRead } = await fh.read(buf, offset, maxBytes - offset, offset)
-      if (bytesRead <= 0) break
-      offset += bytesRead
-    }
-    return buf.subarray(0, offset)
-  } finally {
-    await fh.close()
-  }
-}
-
-async function inspectLocalFiles(rawPaths: string[], workspace?: unknown): Promise<PickedFileResult[]> {
-  const ws = typeof workspace === 'string' && workspace.trim() ? resolve(workspace.trim()) : ''
-  const items: PickedFileResult[] = []
-  for (const rawPath of rawPaths.slice(0, 12)) {
-    if (typeof rawPath !== 'string' || !rawPath.trim()) continue
-    const filePath = resolve(rawPath)
-    const name = basename(filePath)
-    const ext = extname(filePath).toLowerCase()
-    const mimeType = PICKED_IMAGE_MIMES[ext]
-    let size = 0
-    try {
-      const st = await stat(filePath)
-      if (!st.isFile()) continue
-      size = st.size
-    } catch {
-      continue
-    }
-
-    if (mimeType) {
-      if (size > MAX_PICKED_IMAGE_BYTES) {
-        items.push({ kind: 'file', name, path: filePath, tooLarge: true })
-        continue
-      }
-      let buf: Buffer
-      try {
-        buf = await readFileBounded(filePath, MAX_PICKED_IMAGE_BYTES + 1)
-      } catch {
-        continue
-      }
-      if (buf.byteLength > MAX_PICKED_IMAGE_BYTES) {
-        items.push({ kind: 'file', name, path: filePath, tooLarge: true })
-        continue
-      }
-      items.push({
-        kind: 'image',
-        name,
-        mimeType,
-        dataUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
-        byteSize: buf.byteLength,
-      })
-      continue
-    }
-
-    const rel = (() => {
-      if (!ws) return undefined
-      const r = relative(ws, filePath)
-      return r && !r.startsWith('..') && !isAbsolute(r) ? r.replace(/\\/g, '/') : undefined
-    })()
-
-    const docKind = classifyDocumentExt(filePath)
-    if (docKind === 'legacy_office') {
-      items.push({ kind: 'file', name, path: filePath, ...(rel ? { relativePath: rel } : {}), legacyOffice: true })
-      continue
-    }
-    if (docKind) {
-      if (size > MAX_DOCUMENT_BYTES) {
-        items.push({ kind: 'file', name, path: filePath, ...(rel ? { relativePath: rel } : {}), tooLarge: true })
-        continue
-      }
-      try {
-        const docBuf = await readFileBounded(filePath, MAX_DOCUMENT_BYTES + 1)
-        if (docBuf.byteLength > MAX_DOCUMENT_BYTES) {
-          items.push({ kind: 'file', name, path: filePath, ...(rel ? { relativePath: rel } : {}), tooLarge: true })
-          continue
-        }
-        const extracted = await extractDocument(filePath, docBuf)
-        items.push({
-          kind: 'document',
-          name,
-          path: filePath,
-          ...(rel ? { relativePath: rel } : {}),
-          docKind: extracted.docKind,
-          content: extracted.content,
-          truncated: extracted.truncated,
-          byteSize: extracted.byteSize,
-          pageCount: extracted.pageCount,
-          sheetCount: extracted.sheetCount,
-          slideCount: extracted.slideCount,
-          sheetNames: extracted.sheetNames,
-        })
-      } catch (err) {
-        items.push({
-          kind: 'document',
-          name,
-          path: filePath,
-          ...(rel ? { relativePath: rel } : {}),
-          docKind,
-          content: '',
-          byteSize: size,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
-      continue
-    }
-
-    if (rel) {
-      items.push({
-        kind: 'file',
-        name,
-        path: filePath,
-        relativePath: rel,
-      })
-      continue
-    }
-
-    const maxRead = Math.min(size, MAX_PICKED_TEXT_BYTES + 1)
-    let buf: Buffer
-    try {
-      buf = await readFileBounded(filePath, maxRead)
-    } catch {
-      continue
-    }
-    if (buf.subarray(0, 8192).includes(0)) {
-      items.push({ kind: 'file', name, path: filePath, binary: true })
-      continue
-    }
-    const truncated = size > MAX_PICKED_TEXT_BYTES || buf.byteLength > MAX_PICKED_TEXT_BYTES
-    const content = (buf.byteLength > MAX_PICKED_TEXT_BYTES ? buf.subarray(0, MAX_PICKED_TEXT_BYTES) : buf).toString('utf8')
-    items.push({ kind: 'file', name, path: filePath, content, truncated })
-  }
-  return items
-}
-
 ipcMain.handle('app.pickFiles', async (event, workspace?: unknown): Promise<PickedFileResult[]> => {
   const win = BrowserWindow.fromWebContents(event.sender)
   const ws = typeof workspace === 'string' && workspace.trim() ? resolve(workspace.trim()) : ''
@@ -1183,6 +1031,12 @@ ipcMain.handle('app.revealPath', async (_event, targetPath: unknown, workspace?:
   } else {
     shell.showItemInFolder(resolvedPath)
   }
+})
+
+ipcMain.handle('app.openPath', async (_event, targetPath: unknown, workspace?: unknown) => {
+  const resolvedPath = resolveValidatedPath(targetPath, workspace)
+  const errMsg = await shell.openPath(resolvedPath)
+  if (errMsg) throw new Error(errMsg)
 })
 
 ipcMain.handle('app.openInEditor', async (_event, targetPath: unknown, workspace?: unknown) => {

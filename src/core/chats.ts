@@ -890,6 +890,7 @@ export function titleFrom(conversation: Conversation): string {
     proseLines[0] ||
     codeLines[0] ||
     first.documents?.[0]?.name ||
+    first.files?.[0]?.name ||
     first.images?.[0]?.name ||
     ''
   return raw.length > 42 ? `${raw.slice(0, 42)}…` : raw || 'New chat'

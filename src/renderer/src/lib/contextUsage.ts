@@ -53,6 +53,9 @@ function measureMessages(messages: Message[]): {
       if (m.documents?.length) {
         for (const d of m.documents) messagesChars += d.content?.length ?? 0
       }
+      if (m.files?.length) {
+        for (const f of m.files) messagesChars += (f.relativePath ?? f.path).length + f.name.length + 80
+      }
     } else if (m.role === 'assistant') {
       messagesChars += m.text.length
       if (m.reasoning) reasoningChars += m.reasoning.length

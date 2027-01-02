@@ -1,4 +1,10 @@
-import { isEmptyChatStub, type DocumentAttachment, type ImageAttachment } from '@shared/types.ts'
+import {
+  isEmptyChatStub,
+  type AttachedExternalFile,
+  type DocumentAttachment,
+  type FileAttachment,
+  type ImageAttachment,
+} from '@shared/types.ts'
 import { call, errorMessage } from './api.ts'
 import { draftKey, EMPTY_DRAFT, getState, navigate, refreshKnowledgeAndMemory, setState, toast, updateDraft } from './store.ts'
 
@@ -169,13 +175,15 @@ export async function sendMessage(
   text: string,
   images?: ImageAttachment[],
   documents?: DocumentAttachment[],
+  files?: FileAttachment[],
 ): Promise<void> {
   const trimmed = text.trim()
-  if (!trimmed && !images?.length && !documents?.length) return
+  if (!trimmed && !images?.length && !documents?.length && !files?.length) return
   let createdFreshId: string | null = null
   try {
     const cleanImgs = images?.length ? images : undefined
     const cleanDocs = documents?.length ? documents : undefined
+    const cleanFiles = files?.length ? files : undefined
     let id = getState().activeChatId
     if (!id) {
       const ws = getState().settings?.workspace
@@ -193,19 +201,36 @@ export async function sendMessage(
       navigate({ view: 'chat', chatId: created.id }, { replace: true })
     }
     if (getState().live[id]?.busy) {
-      const items = await call('agent.enqueue', id, trimmed, cleanImgs, cleanDocs)
+      const items = await call('agent.enqueue', id, trimmed, cleanImgs, cleanDocs, cleanFiles)
       setState((s) => ({ queued: { ...s.queued, [id]: items } }))
       return
     }
-    await call('agent.send', id, trimmed, cleanImgs, cleanDocs)
+    await call('agent.send', id, trimmed, cleanImgs, cleanDocs, cleanFiles)
   } catch (err) {
     if (createdFreshId) {
       await deleteChat(createdFreshId).catch(() => undefined)
       navigate({ view: 'chat', chatId: null }, { replace: true })
+      const restoredWorkspaceFiles = (files ?? [])
+        .filter((file) => file.id.startsWith('workspace_'))
+        .map((file) => file.relativePath ?? file.path)
+      const restoredExternalFiles: AttachedExternalFile[] = (files ?? [])
+        .filter((file) => !file.id.startsWith('workspace_'))
+        .map((file) => ({
+          id: file.id,
+          name: file.name,
+          path: file.path,
+          relativePath: file.relativePath,
+          docKind: file.docKind,
+          byteSize: file.byteSize,
+          mimeType: file.mimeType,
+          binary: file.binary,
+        }))
       updateDraft(null, (cur) => ({
         ...cur,
         text,
         images: images?.length ? images : cur.images,
+        files: restoredWorkspaceFiles.length ? restoredWorkspaceFiles : cur.files,
+        externalFiles: restoredExternalFiles.length ? restoredExternalFiles : cur.externalFiles,
       }))
     }
     toast(errorMessage(err), 'error')

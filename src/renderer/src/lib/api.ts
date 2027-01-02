@@ -37,6 +37,7 @@ export const shell = {
   pickFiles: (workspace?: string) => window.atrium.shell.pickFiles(workspace),
   inspectFiles: (paths: string[], workspace?: string) => window.atrium.shell.inspectFiles(paths, workspace),
   openExternal: (url: string) => window.atrium.shell.openExternal(url),
+  openPath: (targetPath: string, workspace?: string) => window.atrium.shell.openPath(targetPath, workspace),
   revealPath: (targetPath: string, workspace?: string) => window.atrium.shell.revealPath(targetPath, workspace),
   openInEditor: (targetPath: string, workspace?: string) => window.atrium.shell.openInEditor(targetPath, workspace),
   info: () => window.atrium.shell.info(),

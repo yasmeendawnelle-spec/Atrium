@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import {
   hasEnabledPluginFeature,
   type DocumentAttachment,
+  type FileAttachment,
   type ImageAttachment,
   type Message,
   type OrchestratorPhase,
@@ -334,6 +335,7 @@ const SavedUserRow = memo(function SavedUserRow({
   isEditing,
   onPreviewImage,
   onPreviewDoc,
+  onOpenFile,
   onStartEdit,
   onCancelEdit,
   onCommitEdit,
@@ -347,6 +349,7 @@ const SavedUserRow = memo(function SavedUserRow({
   isEditing: boolean
   onPreviewImage: (img: ImageAttachment) => void
   onPreviewDoc: (doc: DocumentAttachment) => void
+  onOpenFile: (file: FileAttachment) => void
   onStartEdit?: (index: number, currentText: string) => void
   onCancelEdit: () => void
   onCommitEdit?: (index: number, nextText: string) => void
@@ -385,6 +388,13 @@ const SavedUserRow = memo(function SavedUserRow({
             ))}
           </div>
         )}
+        {Boolean(m.files?.length) && (
+          <div className="msg-user-docs">
+            {m.files!.map((file) => (
+              <DocumentChip key={file.id} doc={file} onOpenOriginal={() => onOpenFile(file)} />
+            ))}
+          </div>
+        )}
         {isEditing ? (
           <div className="msg-user-editor">
             <textarea
@@ -401,7 +411,7 @@ const SavedUserRow = memo(function SavedUserRow({
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault()
                   const trimmed = editDraft.trim()
-                  if (!trimmed && !m.images?.length && !m.documents?.length) return
+                  if (!trimmed && !m.images?.length && !m.documents?.length && !m.files?.length) return
                   onCommitEdit?.(index, trimmed)
                 }
               }}
@@ -413,7 +423,7 @@ const SavedUserRow = memo(function SavedUserRow({
               <button
                 type="button"
                 className="btn btn-small btn-primary"
-                disabled={!editDraft.trim() && !m.images?.length && !m.documents?.length}
+                disabled={!editDraft.trim() && !m.images?.length && !m.documents?.length && !m.files?.length}
                 onClick={() => onCommitEdit?.(index, editDraft.trim())}
               >
                 {t('chat.saveAndResend')}
@@ -813,6 +823,7 @@ export const MessageList = memo(function MessageList({
   searchQuery,
   activeSearchMatchIndex,
   onOpenArtifact,
+  onOpenFile,
   onRegenerate,
   onContinue,
   onApprovePlan,
@@ -832,6 +843,7 @@ export const MessageList = memo(function MessageList({
   searchQuery?: string
   activeSearchMatchIndex?: number | null
   onOpenArtifact?: (uid: string) => void
+  onOpenFile?: (file: FileAttachment) => void
   onRegenerate?: () => void
   onContinue?: () => void
   onApprovePlan?: () => void
@@ -864,10 +876,11 @@ export const MessageList = memo(function MessageList({
     }
   }, [activeSearchMatchIndex, messages.length, visibleLimit])
 
-  const cbRef = useRef({ onOpenArtifact, onRegenerate, onApprovePlan, onEditUser, onRewind, onFork })
-  cbRef.current = { onOpenArtifact, onRegenerate, onApprovePlan, onEditUser, onRewind, onFork }
+  const cbRef = useRef({ onOpenArtifact, onOpenFile, onRegenerate, onApprovePlan, onEditUser, onRewind, onFork })
+  cbRef.current = { onOpenArtifact, onOpenFile, onRegenerate, onApprovePlan, onEditUser, onRewind, onFork }
 
   const stableOpenArtifact = useCallback((uid: string) => cbRef.current.onOpenArtifact?.(uid), [])
+  const stableOpenFile = useCallback((file: FileAttachment) => cbRef.current.onOpenFile?.(file), [])
   const stableRegenerate = useCallback(() => cbRef.current.onRegenerate?.(), [])
   const stableApprovePlan = useCallback(() => cbRef.current.onApprovePlan?.(), [])
   const stableFork = useCallback((idx: number) => cbRef.current.onFork?.(idx), [])
@@ -1054,6 +1067,7 @@ export const MessageList = memo(function MessageList({
               isEditing={editingIdx === i}
               onPreviewImage={setPreviewImg}
               onPreviewDoc={setPreviewDoc}
+              onOpenFile={stableOpenFile}
               onStartEdit={onEditUser ? stableStartEdit : undefined}
               onCancelEdit={stableCancelEdit}
               onCommitEdit={onEditUser ? stableCommitEdit : undefined}

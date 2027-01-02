@@ -87,6 +87,7 @@ const api: AtriumApi = {
     pickFiles: (workspace?: string) => ipcRenderer.invoke('app.pickFiles', workspace),
     inspectFiles: (paths: string[], workspace?: string) => ipcRenderer.invoke('app.inspectFiles', paths, workspace),
     openExternal: (url: string) => ipcRenderer.invoke('app.openExternal', url),
+    openPath: (targetPath: string, workspace?: string) => ipcRenderer.invoke('app.openPath', targetPath, workspace),
     revealPath: (targetPath: string, workspace?: string) => ipcRenderer.invoke('app.revealPath', targetPath, workspace),
     openInEditor: (targetPath: string, workspace?: string) => ipcRenderer.invoke('app.openInEditor', targetPath, workspace),
     stageArtifact: (html: string) => ipcRenderer.invoke('app.stageArtifact', html),
@@ -126,10 +127,14 @@ const api: AtriumApi = {
     setTitleBarTheme: (dark: boolean) => ipcRenderer.send('app.titleBarTheme', dark),
     pathForFile: (file: unknown) => {
       try {
-        return file ? webUtils.getPathForFile(file as never) : ''
+        const nativePath = file ? webUtils.getPathForFile(file as never) : ''
+        if (nativePath) return nativePath
       } catch {
-        return ''
+        /* Fall through to the legacy Electron File.path property when present. */
       }
+      if (!file || typeof file !== 'object') return ''
+      const legacyPath = (file as { path?: unknown }).path
+      return typeof legacyPath === 'string' ? legacyPath : ''
     },
   },
   onEvent(listener) {

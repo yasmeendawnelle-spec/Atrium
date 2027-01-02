@@ -22,10 +22,12 @@ export function formatDocMeta(doc: Partial<DocumentAttachment>, t: TFunction): s
 export function DocumentChip({
   doc,
   onPreview,
+  onOpenOriginal,
   onRemove,
 }: {
   doc: Partial<DocumentAttachment> & { id: string; name: string }
   onPreview?: () => void
+  onOpenOriginal?: () => void
   onRemove?: () => void
 }) {
   const { t } = useTranslation()
@@ -35,9 +37,9 @@ export function DocumentChip({
       <button
         type="button"
         className="doc-chip-open"
-        onClick={onPreview}
-        disabled={!onPreview}
-        title={doc.path || doc.name}
+        onClick={onOpenOriginal ?? onPreview}
+        disabled={!onOpenOriginal && !onPreview}
+        title={onOpenOriginal ? t('chat.openOriginalFile') : doc.path || doc.name}
       >
         <DocumentIcon kind={doc.docKind} size={12} />
         <span className="doc-chip-name">{doc.name}</span>

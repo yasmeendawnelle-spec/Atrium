@@ -259,6 +259,7 @@ test('P0 #7: SecretStore.load() caches a single in-flight promise so concurrent 
 
 test('P0 #6, #8, #9c, P2 #4a: main/index.ts hardens permissions, bounded async file inspection, shutdown restart guard, and Windows editor lookup', async (t) => {
   const indexSrc = await readFile(join(repoRoot, 'src/main/index.ts'), 'utf8')
+  const inspectorSrc = await readFile(join(repoRoot, 'src/main/fileInspector.ts'), 'utf8')
 
   // P0 #6: atrium-artifact:// removed from isTrustedAppOrigin & frame origin evaluated before webContents.getURL()
   const trustStart = indexSrc.indexOf('const isTrustedAppOrigin')
@@ -282,10 +283,9 @@ test('P0 #6, #8, #9c, P2 #4a: main/index.ts hardens permissions, bounded async f
   )
 
   // P0 #8: inspectLocalFiles uses bounded async open() instead of whole-file readFileSync
-  const inspectBlock = indexSrc.slice(indexSrc.indexOf('async function readFileBounded'), indexSrc.indexOf("ipcMain.handle('app.pickFiles'"))
-  assert.equal(inspectBlock.includes('readFileSync'), false, 'inspectLocalFiles must not use unbounded readFileSync')
-  assert.match(inspectBlock, /await open\(filePath, 'r'\)/)
-  assert.match(inspectBlock, /Math\.min\(size, MAX_PICKED_TEXT_BYTES \+ 1\)/)
+  assert.equal(inspectorSrc.includes('readFileSync'), false, 'inspectLocalFiles must not use unbounded readFileSync')
+  assert.match(inspectorSrc, /await open\(filePath, 'r'\)/)
+  assert.match(inspectorSrc, /Math\.min\(size, MAX_PICKED_TEXT_BYTES \+ 1\)/)
 
   // Verify bounded read semantics on an oversized file
   const dir = await mkdtemp(join(tmpdir(), 'atrium-bounded-read-'))

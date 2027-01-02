@@ -34,6 +34,7 @@ import type {
   AgentMode,
   AttachedExternalFile,
   DocumentAttachment,
+  FileAttachment,
   ImageAttachment,
   McpPromptInfo,
   McpResourceInfo,
@@ -44,6 +45,7 @@ import type {
 } from '@shared/types.ts'
 import { rankFuzzyPaths } from '@shared/fuzzy.ts'
 import { call, errorMessage, shell } from '../lib/api.ts'
+import { buildAttachmentPayload } from '../lib/attachmentPayload.ts'
 import { fileToImageAttachment, normalizeImageDataUrl } from '../lib/images.ts'
 import { getState, toast, useStore } from '../lib/store.ts'
 import type { ContextBreakdown } from '../lib/contextUsage.ts'
@@ -52,7 +54,7 @@ import { useVoiceDictation } from '../lib/useVoiceDictation.ts'
 import { ComposerPlusMenu } from './ComposerPlusMenu.tsx'
 import { ContextWindowPicker } from './ContextWindowPicker.tsx'
 import { Dialog } from './Dialog.tsx'
-import { DocumentChip, DocumentPreviewModal } from './DocumentChip.tsx'
+import { DocumentChip } from './DocumentChip.tsx'
 import { PermissionPicker } from './PermissionPicker.tsx'
 
 export type SlashAction =
@@ -107,7 +109,7 @@ interface Props {
   onCompact?: () => void
   leading?: ReactNode
   trailing?: ReactNode
-  onSend: (text: string, images: ImageAttachment[], documents: DocumentAttachment[]) => void
+  onSend: (text: string, images: ImageAttachment[], files: FileAttachment[], documents: DocumentAttachment[]) => void
   onSlashCommand?: (action: SlashAction) => void
   onStop: () => void
 }
@@ -177,7 +179,6 @@ export function Composer({
   const [activeIdx, setActiveIdx] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [previewImg, setPreviewImg] = useState<ImageAttachment | null>(null)
-  const [previewDoc, setPreviewDoc] = useState<DocumentAttachment | null>(null)
   const [pendingPrompt, setPendingPrompt] = useState<{
     serverId: string
     serverName: string
@@ -730,7 +731,6 @@ export function Composer({
 
   const ingestPickedFiles = async (picked: PickedFileResult[]) => {
     const imgs: ImageAttachment[] = []
-    const relFiles: string[] = []
     const extDocs: AttachedExternalFile[] = []
     for (const item of picked) {
       if (item.kind === 'image') {
@@ -739,45 +739,20 @@ export function Composer({
         } catch (err) {
           toast(err instanceof Error ? err.message : String(err), 'error')
         }
-      } else if (item.kind === 'document') {
-        if (item.error) {
-          toast(item.error, 'error')
-        } else {
-          extDocs.push({
-            id: `doc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-            name: item.name,
-            path: item.relativePath ?? item.path,
-            docKind: item.docKind,
-            content: item.content,
-            truncated: item.truncated,
-            byteSize: item.byteSize,
-            pageCount: item.pageCount,
-            sheetCount: item.sheetCount,
-            slideCount: item.slideCount,
-            sheetNames: item.sheetNames,
-          })
-        }
-      } else if (item.relativePath) {
-        relFiles.push(item.relativePath)
-      } else if (item.legacyOffice) {
-        toast(t('chat.plusExternalLegacyOffice', { name: item.name }), 'error')
-      } else if (item.tooLarge) {
-        toast(t('chat.plusExternalTooLarge', { name: item.name }), 'error')
-      } else if (item.binary) {
-        toast(t('chat.plusExternalBinary', { name: item.name }), 'error')
-      } else if (item.content !== undefined) {
-        extDocs.push({
-          id: `doc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-          name: item.name,
-          path: item.path,
-          docKind: 'text',
-          content: item.content,
-          truncated: item.truncated,
-        })
+        continue
       }
+      extDocs.push({
+        id: `${item.kind === 'document' ? 'doc' : 'file'}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        name: item.name,
+        path: item.path,
+        relativePath: item.relativePath,
+        docKind: item.docKind,
+        byteSize: item.byteSize,
+        mimeType: item.kind === 'file' ? item.mimeType : undefined,
+        binary: item.kind === 'file' ? item.binary : undefined,
+      })
     }
     if (imgs.length) onAddImages(imgs)
-    if (relFiles.length) onAddFiles?.(relFiles)
     if (extDocs.length) onAddExternalFiles?.(extDocs)
   }
 
@@ -833,40 +808,40 @@ export function Composer({
 
   const handleDroppedFiles = async (fileList: FileList | File[]) => {
     const all = Array.from(fileList)
-    const nativePaths = all.map((f) => shell.pathForFile(f)).filter(Boolean)
-    if (nativePaths.length > 0) {
+    const entries = all.map((file) => ({ file, path: shell.pathForFile(file).trim() }))
+    const inspectable = entries.filter((entry) => entry.path)
+    const pathless = entries.filter((entry) => !entry.path)
+    const inspectedPaths = new Set<string>()
+    // Windows paths are case-insensitive. POSIX paths must preserve case so two
+    // distinct files such as `/tmp/Readme` and `/tmp/readme` are not merged.
+    const normalizePath = (path: string) => (/^[A-Za-z]:[\\/]/.test(path) ? path.toLowerCase() : path)
+    if (inspectable.length > 0) {
       try {
-        const inspected = await shell.inspectFiles(nativePaths, workspace)
+        const inspected = await shell.inspectFiles(inspectable.map((entry) => entry.path), workspace)
         if (inspected.length > 0) {
           await ingestPickedFiles(inspected)
-          return
+          for (const item of inspected) {
+            if ('path' in item && item.path) inspectedPaths.add(normalizePath(item.path))
+          }
         }
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), 'error')
       }
     }
-    const imgFiles = all.filter((f) => f.type.startsWith('image/'))
-    if (imgFiles.length > 0) await handleImageFiles(imgFiles)
-    const docs: AttachedExternalFile[] = []
-    for (const f of all.filter((item) => !item.type.startsWith('image/')).slice(0, 6)) {
-      if (f.size > 120 * 1024) {
-        toast(t('chat.plusExternalTooLarge', { name: f.name }), 'error')
-        continue
-      }
-      const txt = await f.text().catch(() => '')
-      if (txt.includes('\u0000')) {
-        toast(t('chat.plusExternalBinary', { name: f.name }), 'error')
-        continue
-      }
-      docs.push({
-        id: `doc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        name: f.name,
-        path: f.name,
-        docKind: 'text',
-        content: txt,
-      })
+    const inspectionFailed = inspectable.filter((entry) => !inspectedPaths.has(normalizePath(entry.path)))
+    if (inspectionFailed.length > 0) {
+      toast(t('chat.plusExternalPathUnavailable', { name: inspectionFailed.map((entry) => entry.file.name).join(', ') }), 'error')
     }
-    if (docs.length) onAddExternalFiles?.(docs)
+    const imgFiles = pathless.map((entry) => entry.file).filter((file) => file.type.startsWith('image/'))
+    if (imgFiles.length > 0) await handleImageFiles(imgFiles)
+    if (pathless.some((entry) => !entry.file.type.startsWith('image/'))) {
+      toast(
+        t('chat.plusExternalPathUnavailable', {
+          name: pathless.filter((entry) => !entry.file.type.startsWith('image/')).map((entry) => entry.file.name).join(', '),
+        }),
+        'error',
+      )
+    }
   }
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -881,30 +856,25 @@ export function Composer({
   const canSend =
     !disabled && (Boolean(value.trim()) || images.length > 0 || attachedFiles.length > 0 || externalFiles.length > 0)
 
+  const openOriginalFile = async (path: string, relativePath?: string) => {
+    const absolute = /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('/')
+    try {
+      await shell.openPath(path, !absolute && relativePath ? workspace : undefined)
+    } catch (err) {
+      toast(errorMessage(err), 'error')
+    }
+  }
+
   const submit = () => {
     if (!canSend) return
     setMention(null)
     setSlashQuery(null)
     const refPrefix = attachedFiles.length
-      ? `[Referenced files: ${attachedFiles.map((f) => `\`${f}\``).join(', ')}]\n\n`
+      ? `[Referenced files: ${attachedFiles.map((f) => `\`${f}\``).join(', ')}]\nThese paths are available inside the active Atrium workspace. Use the workspace file tools to inspect them before answering.\n\n`
       : ''
-    const documents: DocumentAttachment[] = externalFiles.map((doc) => ({
-      id: doc.id,
-      name: doc.name,
-      path: doc.path,
-      docKind: doc.docKind ?? 'text',
-      content: doc.content,
-      truncated: doc.truncated,
-      byteSize: doc.byteSize,
-      pageCount: doc.pageCount,
-      sheetCount: doc.sheetCount,
-      slideCount: doc.slideCount,
-      sheetNames: doc.sheetNames,
-    }))
-    const body =
-      value.trim() ||
-      (images.length && !documents.length ? 'Please inspect the attached image(s).' : '')
-    onSend(`${refPrefix}${body}`, images, documents)
+    const { files, documents } = buildAttachmentPayload(attachedFiles, externalFiles)
+    const body = value.trim() || (images.length && !files.length ? 'Please inspect the attached image(s).' : '')
+    onSend(`${refPrefix}${body}`, images, files, documents)
   }
 
   const showMention = Boolean(mention && canMention)
@@ -1054,12 +1024,14 @@ export function Composer({
           const previewText =
             item.text ||
             [
+              item.files?.length ? item.files.map((f) => f.name).join(', ') : '',
               item.documents?.length ? item.documents.map((d) => d.name).join(', ') : '',
               item.images?.length ? `${item.images.length} image(s)` : '',
             ]
               .filter(Boolean)
               .join(' · ')
           const badges = [
+            item.files?.length ? `${item.files.length} file` : '',
             item.documents?.length ? `${item.documents.length} doc` : '',
             item.images?.length ? `${item.images.length} img` : '',
           ]
@@ -1151,21 +1123,7 @@ export function Composer({
         <DocumentChip
           key={doc.id}
           doc={doc}
-          onPreview={() =>
-            setPreviewDoc({
-              id: doc.id,
-              name: doc.name,
-              path: doc.path,
-              docKind: doc.docKind ?? 'text',
-              content: doc.content,
-              truncated: doc.truncated,
-              byteSize: doc.byteSize,
-              pageCount: doc.pageCount,
-              sheetCount: doc.sheetCount,
-              slideCount: doc.slideCount,
-              sheetNames: doc.sheetNames,
-            })
-          }
+          onOpenOriginal={() => void openOriginalFile(doc.path, doc.relativePath)}
           onRemove={onRemoveExternalFile ? () => onRemoveExternalFile(doc.id) : undefined}
         />
       ))}
@@ -1344,7 +1302,6 @@ export function Composer({
         </Dialog>
       )}
 
-      <DocumentPreviewModal doc={previewDoc} onClose={() => setPreviewDoc(null)} />
 
       {pendingPrompt && (
         <Dialog

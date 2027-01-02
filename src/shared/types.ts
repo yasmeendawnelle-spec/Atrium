@@ -303,11 +303,24 @@ export interface DocumentAttachment {
   sheetNames?: string[]
 }
 
+/** A user-selected original file. The model receives its path and metadata, not parsed contents. */
+export interface FileAttachment {
+  id: string
+  name: string
+  path: string
+  relativePath?: string
+  byteSize?: number
+  mimeType?: string
+  docKind?: DocumentKind
+  binary?: boolean
+}
+
 export interface QueuedMessage {
   id: string
   text: string
   images?: ImageAttachment[]
   documents?: DocumentAttachment[]
+  files?: FileAttachment[]
   turnContext?: string
   createdAt: number
 }
@@ -320,6 +333,7 @@ export type Message =
       text: string
       images?: ImageAttachment[]
       documents?: DocumentAttachment[]
+      files?: FileAttachment[]
       /** Ephemeral-to-UI turn context (e.g. live IDE snapshot) kept on this turn so earlier prefixes stay cache-stable. */
       turnContext?: string
       isSummary?: boolean
@@ -628,18 +642,21 @@ export interface AttachedExternalFile {
   id: string
   name: string
   path: string
+  relativePath?: string
   docKind?: DocumentKind
-  content: string
+  content?: string
   truncated?: boolean
   byteSize?: number
   pageCount?: number
   sheetCount?: number
   slideCount?: number
   sheetNames?: string[]
+  mimeType?: string
+  binary?: boolean
 }
 
 export type PickedFileResult =
-  | { kind: 'image'; name: string; mimeType: string; dataUrl: string; byteSize: number }
+  | { kind: 'image'; name: string; path?: string; mimeType: string; dataUrl: string; byteSize: number }
   | {
       kind: 'document'
       name: string
@@ -660,6 +677,9 @@ export type PickedFileResult =
       name: string
       path: string
       relativePath?: string
+      docKind?: DocumentKind
+      byteSize?: number
+      mimeType?: string
       content?: string
       truncated?: boolean
       binary?: boolean

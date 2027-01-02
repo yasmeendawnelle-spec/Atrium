@@ -144,10 +144,10 @@ export function joinUrl(base: string, path: string): string {
   return `${base.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`
 }
 
-/** Formats a user message with any turn context and attached parsed documents for model APIs. */
+/** Formats a user message with turn context, parsed legacy documents, and original file references. */
 export function formatUserMessagePrompt(m: Extract<Message, { role: 'user' }>): string {
   const turnCtx = m.turnContext?.trim()
-  if (!turnCtx && !m.documents?.length) return m.text
+  if (!turnCtx && !m.documents?.length && !m.files?.length) return m.text
   const docBlocks = (m.documents ?? []).map((doc) => {
     const attrs = [
       `name="${doc.name.replace(/"/g, "'")}"`,
@@ -160,7 +160,18 @@ export function formatUserMessagePrompt(m: Extract<Message, { role: 'user' }>): 
     ].join(' ')
     return `<attached_document ${attrs}>\n${doc.content}\n</attached_document>`
   })
-  return [turnCtx, ...docBlocks, m.text.trim()].filter(Boolean).join('\n\n')
+  const fileBlocks = (m.files ?? []).map((file) => {
+    const attrs = [
+      `name="${file.name.replace(/"/g, "'")}"`,
+      `path="${(file.relativePath ?? file.path).replace(/"/g, "'")}"`,
+      ...(file.docKind ? [`kind="${file.docKind}"`] : []),
+      ...(file.byteSize !== undefined ? [`bytes="${file.byteSize}"`] : []),
+      ...(file.mimeType ? [`mime="${file.mimeType}"`] : []),
+      ...(file.binary ? ['binary="true"'] : []),
+    ].join(' ')
+    return `<attached_file ${attrs} />`
+  })
+  return [turnCtx, ...docBlocks, ...fileBlocks, m.text.trim()].filter(Boolean).join('\n\n')
 }
 
 /** Extracts media type and base64 payload from an `ImageAttachment.dataUrl`. */
