@@ -607,3 +607,51 @@ test('Worker serves a newer KV-published manifest when GitHub still reports an o
   assert.equal(response.headers.get('x-atrium-source'), 'kv')
   assert.equal(await response.text(), kvYml)
 })
+
+test('Worker uses the GitHub manifest when KV and GitHub report the same release version', async () => {
+  const kvYml = 'version: 1.3.4\npath: Atrium-Setup-1.3.4.exe\nsize: 173453112\n'
+  const githubYml = 'version: 1.3.4\npath: Atrium-Setup-1.3.4.exe\nsize: 173453110\n'
+  const store = createMockStore({
+    'meta:win:latest.yml': JSON.stringify({
+      kind: 'inline',
+      contentType: 'text/yaml; charset=utf-8',
+      size: Buffer.byteLength(kvYml),
+      version: '1.3.4',
+    }),
+    'blob:win:latest.yml': kvYml,
+  })
+
+  const mockFetch = async (url: string) => {
+    if (url === 'https://api.github.com/repos/yasmeendawnelle-spec/Atrium/releases?per_page=25') {
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: 'v1.3.4',
+            draft: false,
+            prerelease: false,
+            published_at: '2027-01-02T11:51:09Z',
+            body: 'Atrium v1.3.4',
+            assets: [{
+              name: 'latest.yml',
+              browser_download_url: 'https://github.com/yasmeendawnelle-spec/Atrium/releases/download/v1.3.4/latest.yml',
+            }],
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+    if (url === 'https://github.com/yasmeendawnelle-spec/Atrium/releases/download/v1.3.4/latest.yml') {
+      return new Response(githubYml, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
+    }
+    throw new Error(`Unexpected upstream request: ${url}`)
+  }
+
+  const response = await handleUpdateRequest(
+    new Request('https://updates.rpulse.top/win/latest.yml'),
+    store,
+    { githubRepo: 'yasmeendawnelle-spec/Atrium', fetchImpl: mockFetch },
+  )
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('x-atrium-source'), 'github-releases')
+  assert.equal(await response.text(), `${githubYml}releaseNotes: |\n  Atrium v1.3.4\n`)
+})

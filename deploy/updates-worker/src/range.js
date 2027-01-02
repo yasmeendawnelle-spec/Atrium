@@ -768,7 +768,7 @@ export async function handleUpdateRequest(request, store, options = {}) {
           return new Response('Not Found', { status: 404 })
         }
         const kvVersion = typeof kvMeta?.version === 'string' ? kvMeta.version : null
-        if (kvMeta && (!match || (kvVersion && compareSemver(kvVersion, match.version) >= 0))) {
+        if (kvMeta && (!match || (kvVersion && compareSemver(kvVersion, match.version) > 0))) {
           return serveFromKv(request, method, filename, kvMeta, store, platform)
         }
         if (match) {
